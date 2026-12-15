@@ -1,0 +1,76 @@
+# Super Files by Dom Pelley
+
+**A fast, keyboard-first file manager for Windows, macOS, and Linux — with the same macOS-style design on every platform.**
+
+Super Files by Dom Pelley aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
+
+> **Status: v0.0.1 — foundation.** The repository, license, tooling, and porting plan are in place. The cross-platform app itself is being rebuilt (see [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md)). There is no public download yet; the first release will ship Windows, macOS, and Linux installers together.
+
+- License: **GNU GPL-3.0** — © 2026 Dom Pelley (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
+- Platforms: **Windows · macOS · Linux**
+- Origin: rebuilt and renamed from the free-software macOS file manager [Strata Files](https://github.com/cristipufu/strata-files) by Cristian Pufu (MIT), with attribution retained
+
+---
+
+## What it is
+
+Super Files is a rebuild of a proven macOS file-manager design as a single cross-platform app. One codebase, one design, three operating systems:
+
+| Platform | Planned download |
+| --- | --- |
+| Windows | `SuperFiles-Setup.exe` (installer) |
+| macOS | `SuperFiles.dmg` |
+| Linux | `SuperFiles.AppImage` / `SuperFiles.deb` |
+
+Every release publishes all three from one tag, with `SHA256SUMS.txt` checksums. See [the porting plan](docs/PORTING_PLAN.md) for the release pipeline.
+
+## Design goal: the same app everywhere
+
+- Rounded window corners and traffic-light close/minimize/zoom controls, custom-drawn the same way on Windows, macOS, and Linux
+- One sidebar, one toolbar/path bar, one set of views — Icons, List, Columns, Gallery, Disk Usage — with the same keyboard shortcuts everywhere (`Ctrl`/`⌘` + `1`–`5`)
+- Light and dark palettes plus the original macOS theme presets (Graphite, Blue, Teal, Sand, Purple, and more), ported as data, not re-invented
+- Native touches per platform where they belong underneath: Recycle Bin on Windows, Trash on macOS, freedesktop Trash on Linux; system search integration per OS
+
+## Target features (parity = the original, rebuilt)
+
+The rebuild targets feature-for-feature parity with the original macOS app. Status is tracked in [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md); nothing below is claimed as shipped until its phase lands.
+
+- **Browse:** five views (Icons, List, Columns, Gallery, Disk Usage treemap), Dual Pane, tabs, sidebar favourites, path bar, recents, shelf
+- **Find:** instant indexed search as you type, plain-English and filter queries, live folder sizes, disk-usage map, large-files and duplicates finders
+- **Command palette:** one shortcut (`Ctrl`/`⌘K`) to jump to folders, files, and commands
+- **Files safely:** copy queue with pause/resume, side-by-side conflict review, undoable history, batch rename with live preview, archives (browse and extract)
+- **Look inside:** Space-key preview for text, code, Markdown, JSON, CSV, images, PDF, audio/video, archives, and more, following the original's format list
+- **For developers:** Git status beside files, project inspector, open-in-terminal/editor, SSH/SFTP and cloud server browsing
+
+## Origin and attribution
+
+Super Files by Dom Pelley is a renamed, relicensed rebuild based on [Strata Files](https://github.com/cristipufu/strata-files) by **Cristian Pufu**, published under the MIT License. That attribution and the MIT notice are retained in [NOTICE.md](NOTICE.md) and must stay in any distribution. All new work in this repository is © 2026 Dom Pelley and is licensed under GPL-3.0. Super Files is not affiliated with or endorsed by the original project or by Apple.
+
+## Build from source
+
+Tooling lives in [`tools/`](tools/README.md) — every helper script for this project is kept there.
+
+```powershell
+# 1. Check the toolchain (git, Node, Rust, .NET, Python, 100x, gh)
+.\tools\check-env.ps1
+
+# 2. Fetch the upstream macOS reference sources (for the port) into upstream/
+.\tools\clone-upstream.ps1
+
+# 3. Verify the project foundation (license, attribution, docs)
+python .\tools\verify-foundation.py
+```
+
+The app build/run commands land with the first core slice; see [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+
+## License
+
+Super Files by Dom Pelley (new work) is free software under the **GNU General Public License v3.0** — see [LICENSE](LICENSE). Upstream-derived material remains under its original MIT terms — see [NOTICE.md](NOTICE.md). This program is distributed without any warranty.
+
+## Contributing
+
+Issues and pull requests are welcome once the first core slice is up. Until then, the fastest way to help is to review the [porting plan](docs/PORTING_PLAN.md) and the parity matrix in it.
+
+---
+
+Author and maintainer: **Dom Pelley**

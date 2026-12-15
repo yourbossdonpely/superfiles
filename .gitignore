@@ -1,0 +1,20 @@
+# Super Files by Dom Pelley — local/derived state, never committed
+
+# Upstream macOS reference sources (fetch with tools/clone-upstream.ps1)
+upstream/
+
+# Downloaded toolchains and binaries (see tools/README.md)
+tools/sdk/
+tools/bin/
+
+# Node / app build output
+node_modules/
+dist/
+out/
+*.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,30 @@
+# tools/ — every working tool for this project lives here
+
+Rule for this repo: **all helper scripts, downloaded tools, and one-off utilities go in `tools/`.** Nothing tool-like gets scattered in the repo root, `docs/`, or `upstream/`. If a script moves, it moves here.
+
+## Scripts
+
+| Script | What it does |
+| --- | --- |
+| `check-env.ps1` | Checks the local toolchain (git, Node, npm, Rust, cargo, .NET, Python, `100x`, gh) and prints versions or what is missing. Run first on any new machine. |
+| `clone-upstream.ps1` | Clones (or with `-Update`, fast-forwards) the upstream Strata Files macOS sources into `upstream/strata-files/` for porting reference. `upstream/` is git-ignored local reference material, not part of this repo's history. |
+| `fetch-gpl3.ps1` | Downloads the verbatim GPL-3.0 text from gnu.org into the root `LICENSE` file and verifies it. Re-run only if LICENSE needs refreshing. |
+| `verify-foundation.py` | Checks the non-negotiables: project name, GPL-3.0 LICENSE present and intact, upstream MIT attribution retained, porting plan present, tooling present. Exits non-zero on any failure. |
+
+## Run them
+
+```powershell
+.\tools\check-env.ps1
+.\tools\clone-upstream.ps1
+python .\tools\verify-foundation.py
+```
+
+## Downloaded toolchains (SDKs)
+
+Large downloaded toolchains (for example a Flutter SDK, if one is ever adopted) go under `tools\sdk\` and downloaded binaries under `tools\bin\`. Both folders are git-ignored — they are local machine state, reproducible from the scripts above and the porting plan. Small, reviewed helper scripts are tracked in git like normal source.
+
+## Conventions
+
+- PowerShell scripts target Windows PowerShell 5.1+ and pwsh 7; keep them dependency-free (built-in cmdlets only).
+- Python helpers target Python 3.11+ standard library only.
+- A new tool is added here with a row in the table above in the same commit.
