@@ -290,9 +290,21 @@ fn ensure_parent_exists(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Validate the final component of `path` as a usable single file name.
+fn validate_path_file_name(path: &Path) -> Result<(), String> {
+    match path.file_name().and_then(|s| s.to_str()) {
+        Some(name) => validate_new_name(name),
+        None => Err(format!(
+            "'{}' does not end with a usable file name.",
+            path.display()
+        )),
+    }
+}
+
 /// Create a single new folder at `path`. Refuses if anything already
 /// exists there; the parent folder must already exist.
 pub fn create_dir(path: &Path) -> Result<Entry, String> {
+    validate_path_file_name(path)?;
     ensure_not_exists(path)?;
     ensure_parent_exists(path)?;
     fs::create_dir(path).map_err(|e| {
@@ -308,6 +320,7 @@ pub fn create_dir(path: &Path) -> Result<Entry, String> {
 /// Create a new empty file at `path`, exclusively. Refuses if anything
 /// already exists there.
 pub fn create_file(path: &Path) -> Result<Entry, String> {
+    validate_path_file_name(path)?;
     ensure_not_exists(path)?;
     ensure_parent_exists(path)?;
     let file = fs::OpenOptions::new()
@@ -325,8 +338,21 @@ pub fn create_file(path: &Path) -> Result<Entry, String> {
     entry_for(path)
 }
 
+/// Create a folder named `name` inside `dir`. `name` must be a single
+/// valid file name (no separators) — the UI passes the raw user-typed name.
+pub fn create_dir_in(dir: &Path, name: &str) -> Result<Entry, String> {
+    validate_new_name(name)?;
+    create_dir(&dir.join(name))
+}
+
+/// Create an empty file named `name` inside `dir`, exclusively.
+pub fn create_file_in(dir: &Path, name: &str) -> Result<Entry, String> {
+    validate_new_name(name)?;
+    create_file(&dir.join(name))
+}
+
 /// Check that `new_name` is a single, usable file name.
-fn validate_new_name(new_name: &str) -> Result<(), String> {
+pub fn validate_new_name(new_name: &str) -> Result<(), String> {
     if new_name.is_empty() {
         return Err("New name cannot be empty.".to_string());
     }
@@ -378,9 +404,31 @@ fn validate_new_name(new_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn unique_temp_sibling(dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = dir.join(format!(
+            ".superfiles-rename-tmp-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            n
+        ));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
 /// Rename `old` to `new_name` within the same folder. `new_name` must be
-/// a single valid file name, and the target must not already exist:
-/// renaming never overwrites anything.
+/// a single valid file name, and the target must not already exist
+/// (a case-only rename of the same file is allowed): renaming never
+/// overwrites anything else.
 pub fn rename_path(old: &Path, new_name: &str) -> Result<Entry, String> {
     validate_new_name(new_name)?;
 
@@ -402,16 +450,62 @@ pub fn rename_path(old: &Path, new_name: &str) -> Result<Entry, String> {
         }
     };
     let new_path = parent.join(new_name);
-    ensure_not_exists(&new_path)?;
 
-    fs::rename(old, &new_path).map_err(|e| {
-        format!(
-            "Could not rename '{}' to '{}': {}",
-            old.display(),
-            new_path.display(),
-            e
-        )
-    })?;
+    // Exact same name: nothing to do.
+    if old.file_name().and_then(|s| s.to_str()) == Some(new_name) {
+        return entry_for(old);
+    }
+
+    match fs::symlink_metadata(&new_path) {
+        Ok(_) => {
+            // Something is at the target. On a case-insensitive filesystem that
+            // "something" may be the file itself (case-only rename) — detect that
+            // by canonical identity and go via a temporary name. Anything else
+            // is a genuine conflict and is refused.
+            let same_file = matches!(
+                (fs::canonicalize(old), fs::canonicalize(&new_path)),
+                (Ok(a), Ok(b)) if a == b
+            );
+            if !same_file {
+                return Err(format!("'{}' already exists.", new_path.display()));
+            }
+            let tmp = unique_temp_sibling(parent);
+            fs::rename(old, &tmp).map_err(|e| {
+                format!(
+                    "Could not rename '{}' to '{}': {}",
+                    old.display(),
+                    new_path.display(),
+                    e
+                )
+            })?;
+            if let Err(e) = fs::rename(&tmp, &new_path) {
+                let _ = fs::rename(&tmp, old); // best-effort rollback
+                return Err(format!(
+                    "Could not rename '{}' to '{}': {}",
+                    old.display(),
+                    new_path.display(),
+                    e
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::rename(old, &new_path).map_err(|e| {
+                format!(
+                    "Could not rename '{}' to '{}': {}",
+                    old.display(),
+                    new_path.display(),
+                    e
+                )
+            })?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "Could not access '{}': {}",
+                new_path.display(),
+                e
+            ))
+        }
+    }
     entry_for(&new_path)
 }
 
@@ -680,6 +774,51 @@ mod tests {
         write_file(&root.join("afile.txt"), "x");
         assert!(create_dir(&root.join("afile.txt")).is_err());
         assert!(create_dir(&root.join("missing").join("nested")).is_err());
+
+        cleanup(&root);
+    }
+
+    #[test]
+    fn create_refuses_invalid_names_and_slashes() {
+        let root = temp_root("create_invalid_names");
+        for bad in ["CON.txt", "NUL", "trailing.", "trailing ", "bad/name", "bad\\name", ".", ".."] {
+            assert!(create_file_in(&root, bad).is_err(), "file_in should refuse {:?}", bad);
+            assert!(create_dir_in(&root, bad).is_err(), "dir_in should refuse {:?}", bad);
+            assert!(create_file(&root.join(bad)).is_err(), "create_file should refuse {:?}", bad);
+        }
+        // Nothing bogus was created.
+        assert!(list_dir(&root, true).unwrap().is_empty());
+
+        let f = create_file_in(&root, "ok.txt").unwrap();
+        assert_eq!(f.name, "ok.txt");
+        let d = create_dir_in(&root, "sub folder").unwrap();
+        assert!(d.is_dir);
+
+        cleanup(&root);
+    }
+
+    #[test]
+    fn rename_case_only_preserves_content() {
+        let root = temp_root("rename_case_only");
+        write_file(&root.join("Notes.txt"), "KEEP");
+        let renamed = rename_path(&root.join("Notes.txt"), "notes.txt").unwrap();
+        assert_eq!(renamed.name, "notes.txt");
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "KEEP");
+        // Directory listing shows exactly one entry, under the new name.
+        assert_eq!(names(&list_dir(&root, false).unwrap()), vec!["notes.txt"]);
+
+        cleanup(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_case_variant_of_a_different_file() {
+        let root = temp_root("rename_case_variant");
+        write_file(&root.join("a.txt"), "lower");
+        write_file(&root.join("A.txt"), "upper");
+        assert!(rename_path(&root.join("a.txt"), "A.txt").is_err());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "lower");
+        assert_eq!(fs::read_to_string(root.join("A.txt")).unwrap(), "upper");
 
         cleanup(&root);
     }

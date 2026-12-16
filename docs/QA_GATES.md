@@ -345,6 +345,12 @@ outside `.100x/`):
 | Date | Gate/TC ID | OS + build | App version/commit | Hardware (storage) | Tester | Result | Evidence | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | | PG-1 … PG-6, TC/TW/TM/TL/TX-… | | | | | Pass / Fail / N/A + reason | | |
+| 2026-12-16 | PG-1 (window component) | Windows, release 0.1.0 local build | 0cb8b16 + judge fixes | 24-core Windows dev machine (storage not recorded) | automated `tools/smoke.ps1` ×3 | Partial — window handle in 102–143 ms; first paint not measured | `.100x/shots/phase1-release.png` | Gate as written (cold start to interactive) still to run on release candidate |
+| 2026-12-16 | PG-6 (memory snapshot) | Windows, release 0.1.0 local | same | same | automated smoke | Partial — private 276 MB idle on fixture root (≤300), 316 MB shortly after opening 2,000-file folder; settled/growth/return-to-baseline not measured (working-set sums double-count shared WebView2 pages: ~350 MB) | smoke output | Re-measure settled after render + idle growth before tagging |
+| 2026-12-16 | PG-2 (engine component only) | Windows, debug engine | same | same | `tools/bench.ps1` median-of-3 | Partial — `list_dir` 2,000 files median 178 ms (debug, warm cache); UI first-paint/kb-navigable unmeasured; 2,000-row folder renders virtualised (screenshot) | `.100x/shots/phase1-2000files.png` | Measure through UI on release build |
+| 2026-12-16 | PG-3 (engine component only) | Windows, debug engine | same | same | bench median-of-3 + asserts | Component pass — exact 294,183 bytes / 2,623 files, median 240 ms (debug); shipped per-folder UI path unmeasured; gate applies Phase 2+ | bench output (asserts exit non-zero on mismatch) | |
+| 2026-12-16 | PG-4 (engine component only) | Windows, debug engine | same | same | bench median-of-3 + asserts | Partial — fixture-root search medians 221–235 ms incl. `café` accuracy probe (1 hit); shipped Home scope + debounce/IPC/render unmeasured; index is Phase 2 | bench output | |
+| 2026-12-16 | TW-01 / TX-04 (engine) | Windows, debug+release engine | same | same | `cargo test` 9/9 | Engine pass — create/rename refuse reserved names, trailing dot/space, separators; case-only rename preserves content (new tests). Manual UI TCs pending | test output | Run TC-01…09/TW/TX manually on candidates per OS |
 
 Release sign-off checklist (all boxes for the release's phase scope):
 

@@ -92,17 +92,17 @@ Effort: S small · M medium · L large · XL very large. Phases in the roadmap.
 | Dual Pane + tabs | AppKit | recreated UI | recreated UI | M | 2 |
 | Browse, open, create, rename, delete | NSFileManager | Node fs + shell open | Node fs + xdg-open | S–M | 1 |
 | Trash / Recycle Bin | macOS Trash | Recycle Bin API | freedesktop Trash spec | M | 1 |
-| Live folder sizes | custom scanner+cache | own scanner+cache | own scanner+cache | M | 2 |
+| Live folder sizes | custom scanner+cache | own scanner+cache (Phase 1 basic, capped walks) | own scanner+cache | M | 1 basic / 2 index-backed |
 | Instant search index | own index + Spotlight | own SQLite FTS index (+ Windows Search optional) | own SQLite FTS index (+ Tracker optional) | L | 2 |
-| Command palette (⌘K) | AppKit | recreated UI (Ctrl+K) | recreated UI (Ctrl+K) | M | 2 |
-| Copy queue: pause/resume, conflicts, verify | custom engine | Node engine + journal | Node engine + journal | L | 3 |
+| Command palette (⌘K) | AppKit | recreated UI (quick search Phase 1; palette Phase 2) | recreated UI (Ctrl+K) | M | 2 |
+| Copy queue: pause/resume, conflicts, verify | custom engine | Rust engine + journal (Phase 3, see COPY_QUEUE_SPEC) | Rust engine + journal | L | 3 |
 | History / undo after restart | OperationLog journal | journal file (same format) | journal file (same format) | M | 3 |
 | Batch rename with preview | AppKit sheet | recreated UI | recreated UI | M | 3 |
 | Archives: browse + extract | C parser + XPC sandbox | JS/libarchive + helper | JS/libarchive + helper | M | 3 |
 | Previews: text/code/MD/JSON/CSV/images | custom + Quick Look | JS renderers (same code) | JS renderers (same code) | M–L | 2–3 |
-| Previews: PDF, audio, video | native + workers | PDF.js / HTML5 media | PDF.js / HTML5 media | M | 3 |
+| Previews: PDF, audio, video | native + workers | webview embed / HTML5 media (basic Phase 1) | webview embed / HTML5 media | M | 1 basic / 3 full |
 | Previews: exotic (STL, GPX, certs, EPUB…) | custom C readers | web ports, incremental | web ports, incremental | XL | 4 |
-| Themes (17 presets + custom JSON) | `ColorTheme`/`ThemeCatalog` | port palettes as data | port palettes as data | S–M | 4 |
+| Themes (17 presets + custom JSON) | `ColorTheme`/`ThemeCatalog` | palettes ported Phase 1 (core tokens); all surfaces + custom JSON Phase 4 | same data | S–M | 1 palettes / 4 complete |
 | Localization (26 languages, JSON) | `Localization/*.json` | reuse catalogs | reuse catalogs | S | 4 |
 | Git status + project inspector | libgit/shell git | shell git | shell git | M | 4 |
 | Servers (SFTP/FTP/S3/Azure/GCS), Docker | native clients | JS/Rust clients, OS keychain per platform | same | XL | 5+ |
@@ -123,14 +123,19 @@ says so plainly per release.
   navigate/open, in-app create/rename, Trash/Recycle Bin with confirmation,
   live folder sizes, filename search (Home) + filter-in-folder, inspector
   previews (image/text/PDF/media), Space Quick Look, 18 ported themes.
-  Proof so far (2026-12-16, Windows): `cargo test` 7/7 engine tests pass;
-  debug app builds and launches on the QA fixture with live folder sizes
-  (`tools/smoke.ps1` screenshot); benchmarks via `tools/bench.ps1` (debug
-  build, gates in docs/QA_GATES.md): list 2,000 files 171 ms (PG-2 ≤500 ms),
-  exact fixture size walk 225 ms / 294,183 bytes (PG-3 ≤2 s), filename
-  search ~225 ms (PG-4 ≤500 ms/1 s). Remaining Phase 1 proof: release
-  `.exe` build + smoke of the release binary, then CI builds for macOS/Linux
-  once pushed to a remote.
+  Proof so far (2026-12-16, Windows): `cargo test` 9/9 engine tests pass
+  (incl. create-name validation + case-only rename); release NSIS `.exe`
+  (1.91 MiB) and `.msi` (2.90 MiB) built and the release binary smoke-tested
+  on the QA fixture (`tools/smoke.ps1`: window in 102–143 ms, private memory
+  276 MB idle incl. WebView2 children); engine component timings via
+  `tools/bench.ps1` median-of-3 with asserts (debug build): list 2,000 files
+  178 ms, exact fixture size walk 240 ms / 294,183 bytes verified, filename
+  search 221–235 ms incl. `café` probe. Full UI gate results (partial) are
+  logged in docs/QA_GATES.md §4 — PG-2 first-paint, PG-4 through the UI,
+  settled PG-6, and all manual TC/TW/TM/TL/TX remain before tagging.
+  Independent judge review: docs/JUDGE_PHASE1.md (verdict NO at 0cb8b16;
+  blockers B2–B8 fixed in the following commit, B1 remaining only for
+  macOS/Linux CI, which needs a pushed remote + tag to run).
 - **Phase 2 — Find:** live folder sizes, disk-usage treemap, search index +
   search UI, command palette, dual pane, basic previews (text/image/MD/JSON).
 - **Phase 3 — Files safely:** copy queue with pause/resume and conflict

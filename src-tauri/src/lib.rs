@@ -45,16 +45,8 @@ fn get_places() -> Vec<Place> {
     add("Music", dirs::audio_dir());
     add("Movies", dirs::video_dir());
 
-    // Locations: drives / volumes.
-    #[cfg(windows)]
-    {
-        for c in b'C'..=b'Z' {
-            let root = format!("{}:\\", c as char);
-            if let Some(pl) = place(&format!("{}:", c as char), PathBuf::from(&root), "drive") {
-                places.push(pl);
-            }
-        }
-    }
+    // Windows drives are enumerated separately (get_drives, off the UI thread):
+    // probing every letter with exists() can stall on a dead network drive.
     #[cfg(target_os = "macos")]
     {
         if let Some(pl) = place("Macintosh HD", PathBuf::from("/"), "drive") {
@@ -97,7 +89,35 @@ fn get_places() -> Vec<Place> {
 
 #[tauri::command]
 fn initial_path() -> Option<String> {
-    std::env::args().nth(1).filter(|a| !a.starts_with("--"))
+    std::env::args()
+        .nth(1)
+        .filter(|a| !a.starts_with("--") && Path::new(a).exists())
+        .and_then(|a| {
+            std::fs::canonicalize(&a)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+}
+
+/// Windows drive letters, probed off the UI thread. Returns empty elsewhere
+/// (macOS/Linux volumes come back inside get_places).
+#[tauri::command]
+async fn get_drives() -> Vec<Place> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut drives = Vec::new();
+        #[cfg(windows)]
+        {
+            for c in b'C'..=b'Z' {
+                let root = format!("{}:\\", c as char);
+                if let Some(pl) = place(&format!("{}:", c as char), PathBuf::from(&root), "drive") {
+                    drives.push(pl);
+                }
+            }
+        }
+        drives
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -128,27 +148,37 @@ async fn search_names(root: String, query: String, limit: usize) -> Result<Vec<E
 }
 
 #[tauri::command]
-fn create_dir(path: String) -> Result<Entry, String> {
-    fs_engine::create_dir(Path::new(&path))
+async fn create_dir(dir: String, name: String) -> Result<Entry, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_engine::create_dir_in(Path::new(&dir), &name))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn create_file(path: String) -> Result<Entry, String> {
-    fs_engine::create_file(Path::new(&path))
+async fn create_file(dir: String, name: String) -> Result<Entry, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_engine::create_file_in(Path::new(&dir), &name))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn rename_path(old_path: String, new_name: String) -> Result<Entry, String> {
-    fs_engine::rename_path(Path::new(&old_path), &new_name)
+async fn rename_path(old_path: String, new_name: String) -> Result<Entry, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_engine::rename_path(Path::new(&old_path), &new_name))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn trash_paths(paths: Vec<String>) -> Result<usize, String> {
-    let bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let plan = fs_engine::plan_trash(&bufs)?;
-    let count = plan.len();
-    trash::delete_all(plan).map_err(|e| format!("Could not move items to Trash: {e}"))?;
-    Ok(count)
+async fn trash_paths(paths: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let plan = fs_engine::plan_trash(&bufs)?;
+        let count = plan.len();
+        trash::delete_all(plan).map_err(|e| format!("Could not move items to Trash: {e}"))?;
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn spawn_detached(program: &str, args: &[&str]) -> Result<(), String> {
@@ -205,7 +235,13 @@ fn reveal_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn read_text(path: String, max_bytes: u64) -> Result<String, String> {
+async fn read_text(path: String, max_bytes: u64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_text_inner(&path, max_bytes))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn read_text_inner(path: &str, max_bytes: u64) -> Result<String, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("Could not read “{path}”: {e}"))?;
     if !meta.is_file() {
         return Err(format!("“{path}” is not a file."));
@@ -219,11 +255,35 @@ fn read_text(path: String, max_bytes: u64) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[tauri::command]
+fn win_close(window: tauri::Window) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn win_minimize(window: tauri::Window) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn win_toggle_maximize(window: tauri::Window) -> Result<(), String> {
+    if window.is_maximized().map_err(|e| e.to_string())? {
+        window.unmaximize()
+    } else {
+        window.maximize()
+    }
+    .map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             initial_path,
             get_places,
+            get_drives,
+            win_close,
+            win_minimize,
+            win_toggle_maximize,
             list_dir,
             entry_info,
             dir_size,

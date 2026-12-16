@@ -17,7 +17,7 @@ const convertFileSrc = (p) => core.convertFileSrc(p);
 
 const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || "");
 const MOD = IS_MAC ? "⌘" : "Ctrl";
-const ROW_H = 28;
+const ROW_H = 26;
 const LS_VIEW = "sf-view", LS_THEME = "sf-theme", LS_FAVS = "sf-favs", LS_RECENTS = "sf-recents";
 
 const S = {
@@ -39,6 +39,7 @@ const S = {
   sizes: new Map(),
   navId: 0,
   places: [],
+  trashPaths: [],
   home: "",
   qlIndex: -1,
   inspSeq: 0,
@@ -83,11 +84,12 @@ function baseName(p) {
 }
 function formatSize(bytes) {
   if (bytes === null || bytes === undefined) return "—";
-  if (bytes < 1000) return bytes === 1 ? "1 byte" : bytes + " bytes";
+  if (bytes < 1024) return bytes === 1 ? "1 byte" : bytes + " bytes";
   const units = ["KB", "MB", "GB", "TB", "PB"];
-  let v = bytes, u = "bytes";
-  for (const unit of units) { v /= 1000; u = unit; if (v < 1000) break; }
-  return v.toFixed(1).replace(/\.0$/, "") + " " + u;
+  let v = bytes, i = -1;
+  do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
+  if (parseFloat(v.toFixed(1)) >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 1 }) + " " + units[i];
 }
 function formatDate(ms) {
   if (!ms) return "—";
@@ -97,7 +99,7 @@ function formatDate(ms) {
   const y = new Date(now); y.setDate(y.getDate() - 1);
   if (day(d) === day(now)) return "Today at " + time;
   if (day(d) === day(y)) return "Yesterday at " + time;
-  return d.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }) + ", " + time;
+  return d.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
 }
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "heic", "avif", "tiff", "tif"]);
 const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "webm", "mkv", "avi"]);
@@ -120,7 +122,7 @@ function category(e) {
 function kindLabel(e) {
   if (e.is_dir) return "Folder";
   const x = extOf(e);
-  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text", log: "Log File", json: "JSON File", pdf: "PDF Document", zip: "ZIP Archive", tar: "TAR Archive", gz: "Gzip Archive", "7z": "7z Archive", rar: "RAR Archive", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation" };
+  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation" };
   return map[x] || (x ? x.toUpperCase() + " File" : "File");
 }
 
@@ -171,8 +173,8 @@ function sideIcon(name) {
 
 /* ---------------- themes ---------------- */
 const THEME_DEFAULTS = {
-  light: { accent: "#0a84ff", selection: "#0a84ff", sidebar: "#f2f2f4", window: "#ffffff", toolbar: "#fbfbfd", headerFill: "#fbfbfd", text: "#1d1d1f" },
-  dark: { accent: "#0a84ff", selection: "#0a84ff", sidebar: "#262628", window: "#1c1c1e", toolbar: "#2c2c2e", headerFill: "#2c2c2e", text: "#f5f5f7" },
+  light: { accent: "#0a84ff", selection: "#2962d9", sidebar: "#f2f2f4", window: "#ffffff", toolbar: "#fbfbfd", headerFill: "#fbfbfd", text: "#1d1d1f" },
+  dark: { accent: "#0a84ff", selection: "#2962d9", sidebar: "#262628", window: "#1c1c1e", toolbar: "#2c2c2e", headerFill: "#2c2c2e", text: "#f5f5f7" },
 };
 function resolveMode() {
   if (S.themeMode === "light" || S.themeMode === "dark") return S.themeMode;
@@ -192,6 +194,16 @@ function applyTheme() {
   root.setProperty("--text", pal.text);
   root.setProperty("--secondary", `color-mix(in srgb, ${pal.text} 62%, transparent)`);
   root.setProperty("--border", pal.border || `color-mix(in srgb, ${pal.accent} 22%, ${pal.text} 14%, transparent)`);
+  // Selected-row text must stay readable on pastel light-theme selections (judge M8):
+  // pick dark text when the selection colour is light, white text otherwise.
+  let selText = "#ffffff";
+  const selMatch = /^#?([0-9a-f]{6})$/i.exec(pal.selection || pal.accent || "");
+  if (selMatch) {
+    const n = parseInt(selMatch[1], 16);
+    const lum = 0.2126 * ((n >> 16) & 255) / 255 + 0.7152 * ((n >> 8) & 255) / 255 + 0.0722 * (n & 255) / 255;
+    if (lum > 0.45) selText = "#1c1c1e";
+  }
+  root.setProperty("--selection-text", selText);
   document.body.dataset.mode = mode;
   localStorage.setItem(LS_THEME, JSON.stringify({ id: S.themeId, mode: S.themeMode }));
 }
@@ -296,6 +308,14 @@ function findEntry(path) {
   for (const [p, kids] of S.children) { const hit = kids.find((k) => k.path === path); if (hit) return hit; }
   return null;
 }
+function isInTrashPath(p) {
+  if (!p) return false;
+  return S.trashPaths.some((t) => {
+    const s = sepOf(t);
+    const norm = t.endsWith(s) || t.endsWith("/") || t.endsWith("\\") ? t : t + s;
+    return p === t || p.startsWith(norm);
+  });
+}
 function selectedEntries() {
   const out = [];
   for (const p of S.selection) { const e = findEntry(p); if (e) out.push(e); }
@@ -306,6 +326,9 @@ function selectedEntries() {
 async function loadCurrent() {
   const token = ++S.navId;
   const path = S.path;
+  // Invalidate every cache a mutation could have made stale (judge B5):
+  // expanded children, search results and folder sizes are all re-read.
+  S.children.clear(); S.expanded.clear(); S.searchResults = null; S.sizes.clear();
   setStatus("Loading…");
   let entries;
   try {
@@ -334,6 +357,7 @@ async function navigate(path, record) {
   S.selection.clear(); S.anchor = null; S.focusIndex = -1;
   S.expanded.clear(); S.children.clear();
   S.searchResults = null;
+  S.searchMode = "folder"; S.searchQuery = ""; ++searchSeq;
   $("search").value = ""; S.filter = "";
   closeQuickLook();
   await loadCurrent();
@@ -352,8 +376,8 @@ async function startFolderSizes(folders, token) {
       try {
         const r = await invoke("dir_size", { path: f.path, maxEntries: 25000 });
         if (token !== S.navId) return;
-        S.sizes.set(f.path, r.complete ? r.size : null);
         if (r.complete) {
+          S.sizes.set(f.path, r.size);
           document.querySelectorAll(".frow").forEach((row) => {
             if (row.dataset.path === f.path) { const c = row.querySelector(".c-size"); if (c) c.textContent = formatSize(r.size); }
           });
@@ -471,11 +495,13 @@ function renderGrid() {
     if (category(entry) === "image") {
       const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
       img.src = convertFileSrc(entry.path);
-      img.onerror = () => { ic.innerHTML = svgKind(entry, 52); };
+      img.onerror = () => { ic.innerHTML = svgKind(entry, 88); };
       ic.appendChild(img);
-    } else ic.innerHTML = svgKind(entry, 52);
+    } else ic.innerHTML = svgKind(entry, 88);
     const nm = document.createElement("div"); nm.className = "gname"; nm.textContent = entry.name; nm.title = entry.name;
-    tile.append(ic, nm);
+    const det = document.createElement("div"); det.className = "gdetail";
+    det.textContent = entry.is_dir ? (S.sizes.has(entry.path) && S.sizes.get(entry.path) !== null ? formatSize(S.sizes.get(entry.path)) : "Folder") : formatSize(entry.size);
+    tile.append(ic, nm, det);
     inner.appendChild(tile);
   }
   if (items.length > cap) {
@@ -551,9 +577,12 @@ function renderStatus() {
   if (S.filter && S.searchMode === "folder") {
     note.hidden = false;
     note.textContent = `Filtering this folder for “${S.filter}” — ${baseEntries().length} match${baseEntries().length === 1 ? "" : "es"}. Press Esc or clear search to reset.`;
+  } else if (S.searchMode === "all" && S.searchQuery.length === 1) {
+    note.hidden = false;
+    note.textContent = "Type at least 2 characters to search all files in Home.";
   } else if (S.searchMode === "all" && S.searchResults) {
     note.hidden = false;
-    note.textContent = `Search results for “${S.searchQuery}” across Home — filename search. Press Esc to return to ${baseName(S.path)}.`;
+    note.textContent = `Search results for “${S.searchQuery}” across Home — filename search.${S.searchResults.length >= 500 ? " Showing the first 500 (cap) — refine your search to narrow results." : ""} Press Esc to return to ${baseName(S.path)}.`;
   } else note.hidden = true;
 }
 
@@ -568,8 +597,12 @@ function handleRowClick(entry, ev) {
   const idx = (S.rows || []).findIndex((r) => r.entry.path === entry.path);
   if (ev.shiftKey && S.anchor !== null) {
     const a = (S.rows || []).findIndex((r) => r.entry.path === S.anchor);
-    const lo = Math.min(a, idx), hi = Math.max(a, idx);
-    S.selection = new Set((S.rows || []).slice(lo, hi + 1).map((r) => r.entry.path));
+    if (a < 0) {
+      selectOnly(entry.path);
+    } else {
+      const lo = Math.min(a, idx), hi = Math.max(a, idx);
+      S.selection = new Set((S.rows || []).slice(lo, hi + 1).map((r) => r.entry.path));
+    }
   } else if (ev.metaKey || ev.ctrlKey) {
     if (S.selection.has(entry.path)) S.selection.delete(entry.path); else S.selection.add(entry.path);
     S.anchor = entry.path;
@@ -635,7 +668,7 @@ async function renderInspector() {
   if (entry.is_dir) {
     invoke("dir_size", { path: entry.path, maxEntries: 250000 }).then((r) => {
       if (seq !== S.inspSeq) return;
-      S.sizes.set(entry.path, r.complete ? r.size : null);
+      if (r.complete) S.sizes.set(entry.path, r.size);
       sizeVal.textContent = r.complete ? formatSize(r.size) : formatSize(r.size) + " (partial)";
     }).catch(() => { if (seq === S.inspSeq) sizeVal.textContent = "—"; });
   }
@@ -655,12 +688,17 @@ function openQuickLook(entry) {
   renderQuickLook();
   $("quicklook").hidden = false;
 }
-function closeQuickLook() { $("quicklook").hidden = true; }
+function closeQuickLook() {
+  const wasOpen = !$("quicklook").hidden;
+  $("quicklook").hidden = true;
+  if (wasOpen) { renderAll(); renderInspector(); }
+}
 function renderQuickLook() {
   const row = (S.rows || [])[S.qlIndex];
   if (!row) { closeQuickLook(); return; }
   const entry = row.entry;
   selectOnly(entry.path);
+  if ((S.rows || []).length) { renderAll(); renderInspector(); }
   $("ql-title").textContent = entry.name;
   const body = $("ql-body"); body.innerHTML = "";
   body.appendChild(previewContent(entry, true));
@@ -701,20 +739,33 @@ function showContextMenu(x, y, items) {
   ctxCleanup = () => { document.removeEventListener("mousedown", onDown, true); document.removeEventListener("keydown", onKey, true); };
 }
 function entryContextItems(entry) {
+  // Commands act on the full selection when the clicked item is part of it
+  // (upstream rule: every view hands commands exactly its selection).
+  const inMulti = S.selection.has(entry.path) && S.selection.size > 1;
+  const targets = inMulti ? selectedEntries() : [entry];
+  const revealLabel = IS_MAC ? "Reveal in Finder" : (/Win/i.test(navigator.platform || "") ? "Reveal in Explorer" : "Reveal in Files");
   const items = [
-    { label: "Open", hint: "Enter", action: () => openEntry(entry) },
+    { label: inMulti ? `Open ${targets.length} Items` : "Open", hint: "Enter", action: () => openEntries(targets) },
   ];
-  if (!entry.is_dir) items.push({ label: "Quick Look", hint: "Space", action: () => openQuickLook(entry) });
+  if (!entry.is_dir && !inMulti) items.push({ label: "Quick Look", hint: "Space", action: () => openQuickLook(entry) });
   items.push(
-    { label: "Reveal in File Explorer" , action: () => invoke("reveal_path", { path: entry.path }).catch((e) => toast(String(e), true)) },
+    { label: revealLabel, action: () => invoke("reveal_path", { path: targets[0].path }).catch((e) => toast(String(e), true)) },
     { sep: true },
-    { label: "Rename…", hint: "F2", action: () => renameEntry(entry) },
-    { label: "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries([entry]) },
+    { label: "Rename…", hint: "F2", action: () => { if (inMulti) toast("Select one item to rename (batch rename arrives in Phase 3)."); else renameEntry(entry); } },
+    { label: inMulti ? `Move ${targets.length} Items to Trash` : "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries(targets) },
     { sep: true },
-    { label: "Copy Path", action: () => { navigator.clipboard.writeText(entry.path).then(() => toast("Path copied")).catch(() => toast("Could not copy path", true)); } },
-    { label: "Get Info", action: () => { selectOnly(entry.path); renderAll(); renderInspector(); if (document.body.classList.contains("no-inspector")) $("btn-inspector").click(); } },
+    { label: inMulti ? "Copy Paths" : "Copy Path", action: () => { navigator.clipboard.writeText(targets.map((t) => t.path).join("\n")).then(() => toast(inMulti ? "Paths copied" : "Path copied")).catch(() => toast("Could not copy path", true)); } },
+    { label: "Get Info", action: () => { renderAll(); renderInspector(); if (document.body.classList.contains("no-inspector")) $("btn-inspector").click(); } },
   );
   return items;
+}
+async function openEntries(list) {
+  if (!list.length) return;
+  if (list.length === 1) return openEntry(list[0]);
+  for (const e of list) {
+    try { await invoke("open_path", { path: e.path }); }
+    catch (err) { toast(String(err), true); break; }
+  }
 }
 function blankContextItems() {
   return [
@@ -753,7 +804,7 @@ function promptModal({ title, label, value, confirmLabel, danger }) {
     closeModal._resolve = resolve;
     const card = modalShell(title);
     const form = document.createElement("form");
-    form.addEventListener("submit", (ev) => { ev.preventDefault(); closeModal(input.value.trim()); });
+    form.addEventListener("submit", (ev) => { ev.preventDefault(); closeModal(input.value); });
     const lab = document.createElement("label"); lab.className = "modal-label"; lab.textContent = label;
     const input = document.createElement("input"); input.className = "modal-input"; input.value = value || ""; input.spellcheck = false;
     const btns = document.createElement("div"); btns.className = "modal-btns";
@@ -794,7 +845,7 @@ function shortcutsModal() {
     const card = modalShell("Keyboard Shortcuts");
     const rows = [
       [`${MOD}+K`, "Search (this folder, or all files with the scope toggle)"],
-      [`${MOD}+1 / ${MOD}+2`, "List view / Icons view"],
+      [`${MOD}+1…5`, "Icons / List / Columns* / Gallery* / Disk Usage* (*Phase 2)"],
       [`${MOD}+↑`, "Open parent folder"],
       ["Alt+← / Alt+→", "Back / Forward"],
       ["Enter", "Open selected file or folder"],
@@ -804,7 +855,7 @@ function shortcutsModal() {
       [`${MOD}+A`, "Select all"],
       ["F2", "Rename selected item"],
       [`${MOD}+Shift+N`, "New Folder"],
-      ["Delete", `Move selected item(s) to ${IS_MAC ? "Trash" : "Recycle Bin"}`],
+      ["Delete / ⌫", `Move selected item(s) to ${IS_MAC ? "Trash" : "Recycle Bin"}`],
       ["F5", "Refresh folder"],
       ["Esc", "Close preview / menus, or clear search"],
     ];
@@ -836,6 +887,7 @@ async function refreshKeepingSelection(selectPath) {
 }
 async function newItem(kind) {
   const isDir = kind === "dir";
+  if (isInTrashPath(S.path)) { toast("Items in Trash can't be created here — restore or empty Trash from your system Trash first.", true); return; }
   const name = await promptModal({
     title: isDir ? "New Folder" : "New File",
     label: isDir ? "Folder name" : "File name",
@@ -843,18 +895,20 @@ async function newItem(kind) {
     confirmLabel: "Create",
   });
   if (!name) return;
-  const path = joinPath(S.path, name);
+  if (!name.trim()) { toast("Name cannot be empty.", true); return; }
   try {
-    if (isDir) await invoke("create_dir", { path }); else await invoke("create_file", { path });
+    const created = isDir ? await invoke("create_dir", { dir: S.path, name }) : await invoke("create_file", { dir: S.path, name });
     toast((isDir ? "Folder" : "File") + " created");
-    await refreshKeepingSelection(path);
+    await refreshKeepingSelection(created.path);
   } catch (e) { toast(String(e), true); }
 }
 async function renameEntry(entry) {
   const target = entry || selectedEntries()[0];
   if (!target) { toast("Select an item to rename first."); return; }
+  if (isInTrashPath(target.path)) { toast("Items in Trash can't be renamed here.", true); return; }
   const name = await promptModal({ title: "Rename", label: "New name for “" + target.name + "”", value: target.name, confirmLabel: "Rename" });
-  if (!name || name === target.name) return;
+  if (name === target.name) return;
+  if (!name || !name.trim()) { toast("New name cannot be empty.", true); return; }
   try {
     const updated = await invoke("rename_path", { oldPath: target.path, newName: name });
     toast("Renamed to “" + updated.name + "”");
@@ -864,6 +918,7 @@ async function renameEntry(entry) {
 async function trashEntries(entries) {
   const list = entries && entries.length ? entries : selectedEntries();
   if (!list.length) { toast("Select an item first."); return; }
+  if (list.some((e) => isInTrashPath(e.path))) { toast("Items already in Trash can't be moved again here.", true); return; }
   const place = IS_MAC ? "Trash" : (isWinPath(S.path) ? "Recycle Bin" : "Trash");
   const ok = await confirmModal({
     title: `Move ${list.length === 1 ? "“" + list[0].name + "”" : list.length + " items"} to ${place}?`,
@@ -879,7 +934,12 @@ async function trashEntries(entries) {
     await loadCurrent();
     S.selection = keep;
     renderAll(); renderInspector();
-  } catch (e) { toast(String(e), true); }
+  } catch (e) {
+    // A batch trash can partially succeed (e.g. one locked file): reload so the
+    // list never shows ghosts of items already in the Trash.
+    await loadCurrent();
+    toast(String(e), true);
+  }
 }
 
 /* ---------------- search ---------------- */
@@ -1010,6 +1070,8 @@ $("btn-fav-current").addEventListener("click", () => {
   toast(favs.some((f) => f.path === S.path) ? "Added to Favorites" : "Removed from Favorites");
 });
 $("btn-shortcuts").addEventListener("click", () => shortcutsModal());
+$("insight-large").addEventListener("click", () => toast("Large Files arrives with the search index in Phase 2."));
+$("insight-dup").addEventListener("click", () => toast("Duplicates finder arrives with the search index in Phase 2."));
 $("btn-theme").addEventListener("click", (ev) => toggleThemeMenu(ev.currentTarget));
 $("btn-scope").addEventListener("click", () => {
   S.searchMode = S.searchMode === "all" ? "folder" : "all";
@@ -1023,7 +1085,10 @@ $("search").addEventListener("input", onSearchInput);
 $("search").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") {
     ev.preventDefault();
-    if (S.searchMode === "all" && S.searchResults && S.searchResults.length) openEntry(S.searchResults[0]);
+    if (S.searchMode === "all" && S.searchResults && S.searchResults.length) {
+      const sel = selectedEntries();
+      if (sel.length) openEntries(sel); else openEntry(S.searchResults[0]);
+    }
     else if (S.rows && S.rows.length) { const first = S.rows.find((r) => S.selection.has(r.entry.path)) || S.rows[0]; if (first) openEntry(first.entry); }
   } else if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); $("search").blur(); }
 });
@@ -1037,23 +1102,43 @@ async function updateMaximized() {
   try { document.body.classList.toggle("maximized", await mainWindow.isMaximized()); } catch (e) { /* ignore */ }
 }
 if (mainWindow && mainWindow.onResized) mainWindow.onResized(() => updateMaximized()).catch(() => {});
-$("win-close").addEventListener("click", () => { if (mainWindow) mainWindow.close().catch(() => {}); });
-$("win-min").addEventListener("click", () => { if (mainWindow) mainWindow.minimize().catch(() => {}); });
-$("win-max").addEventListener("click", () => { if (mainWindow) mainWindow.toggleMaximize().then(updateMaximized).catch(() => {}); });
+$("win-close").addEventListener("click", () => { invoke("win_close").catch((e) => toast("Could not close window: " + e, true)); });
+$("win-min").addEventListener("click", () => { invoke("win_minimize").catch((e) => toast("Could not minimize window: " + e, true)); });
+$("win-max").addEventListener("click", () => { invoke("win_toggle_maximize").then(updateMaximized).catch((e) => toast("Could not zoom window: " + e, true)); });
 
 /* ---------------- keyboard ---------------- */
 let typeBuffer = "", typeTimer = null;
-function moveSelection(delta) {
+function scrollGridTo(path) {
+  if (S.view !== "grid") return;
+  const el = document.querySelector(`.grow[data-path="${CSS.escape(path)}"]`);
+  if (el) el.scrollIntoView({ block: "nearest" });
+}
+function moveSelection(delta, extend) {
   const rows = S.rows || [];
   if (!rows.length) return;
   let idx = S.focusIndex;
   if (idx < 0 || idx >= rows.length) idx = delta > 0 ? 0 : rows.length - 1;
   else idx = Math.max(0, Math.min(rows.length - 1, idx + delta));
+  if (extend) {
+    if (!S.anchor || !rows.some((r) => r.entry.path === S.anchor)) {
+      const cur = rows[Math.max(0, Math.min(rows.length - 1, S.focusIndex))];
+      S.anchor = cur ? cur.entry.path : rows[idx].entry.path;
+    }
+    const a = rows.findIndex((r) => r.entry.path === S.anchor);
+    const lo = Math.min(a, idx), hi = Math.max(a, idx);
+    S.selection = new Set(rows.slice(lo, hi + 1).map((r) => r.entry.path));
+    S.focusIndex = idx;
+    ensureVisible(idx);
+    renderAll(); renderInspector();
+    scrollGridTo(rows[idx].entry.path);
+    return;
+  }
   S.focusIndex = idx;
   selectOnly(rows[idx].entry.path);
   S.focusIndex = idx;
   ensureVisible(idx);
   renderAll(); renderInspector();
+  scrollGridTo(rows[idx].entry.path);
 }
 document.addEventListener("keydown", (ev) => {
   if (modalOpen) {
@@ -1063,16 +1148,25 @@ document.addEventListener("keydown", (ev) => {
   const inSearch = ev.target === $("search");
   const inInput = ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA";
   const mod = ev.metaKey || ev.ctrlKey;
-  if (mod && ev.key.toLowerCase() === "k") { ev.preventDefault(); $("search").focus(); $("search").select(); return; }
+  if (mod && ev.key.toLowerCase() === "k") {
+    ev.preventDefault();
+    if (S.searchMode !== "all") { S.searchMode = "all"; S.searchResults = null; S.filter = ""; updateChrome(); renderAll(); }
+    $("search").focus(); $("search").select();
+    return;
+  }
   if (inSearch) return;
   if (inInput) return;
-  if (mod && ev.key === "1") { ev.preventDefault(); S.view = "list"; localStorage.setItem(LS_VIEW, "list"); renderAll(); return; }
-  if (mod && ev.key === "2") { ev.preventDefault(); S.view = "grid"; localStorage.setItem(LS_VIEW, "grid"); renderAll(); return; }
+  if (mod && ev.key === "1") { ev.preventDefault(); S.view = "grid"; localStorage.setItem(LS_VIEW, "grid"); renderAll(); return; }
+  if (mod && ev.key === "2") { ev.preventDefault(); S.view = "list"; localStorage.setItem(LS_VIEW, "list"); renderAll(); return; }
+  if (mod && ev.key === "3") { ev.preventDefault(); toast("Columns view arrives in Phase 2."); return; }
+  if (mod && ev.key === "4") { ev.preventDefault(); toast("Gallery view arrives in Phase 2."); return; }
+  if (mod && ev.key === "5") { ev.preventDefault(); toast("Disk Usage view arrives in Phase 2."); return; }
   if (mod && ev.key.toLowerCase() === "a") { ev.preventDefault(); selectAll(); return; }
   if (mod && ev.shiftKey && ev.key.toLowerCase() === "n") { ev.preventDefault(); newItem("dir"); return; }
   if (mod && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (ev.altKey && ev.key === "ArrowLeft") { ev.preventDefault(); goBack(); return; }
   if (ev.altKey && ev.key === "ArrowRight") { ev.preventDefault(); goForward(); return; }
+  if (ev.altKey && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (ev.key === "F5") { ev.preventDefault(); loadCurrent(); return; }
   if (ev.key === "F2") { ev.preventDefault(); renameEntry(); return; }
   const qlOpen = !$("quicklook").hidden;
@@ -1086,20 +1180,37 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") { closeContextMenu(); if (S.filter || S.searchResults) clearSearch(); return; }
   if (ev.code === "Space" && !ev.target.closest("button")) {
     const sel = selectedEntries();
-    if (sel.length === 1) { ev.preventDefault(); openQuickLook(sel[0]); }
+    if (sel.length >= 1) { ev.preventDefault(); openQuickLook(sel[0]); }
     return;
   }
   if (ev.key === "Enter") {
     const sel = selectedEntries();
-    if (sel.length === 1) { ev.preventDefault(); openEntry(sel[0]); }
+    if (sel.length >= 1) { ev.preventDefault(); openEntries(sel); }
     return;
   }
-  if (ev.key === "ArrowDown") { ev.preventDefault(); moveSelection(1); return; }
-  if (ev.key === "ArrowUp") { ev.preventDefault(); moveSelection(-1); return; }
-  if (ev.key === "ArrowRight" && S.view === "grid") { ev.preventDefault(); moveSelection(1); return; }
-  if (ev.key === "ArrowLeft" && S.view === "grid") { ev.preventDefault(); moveSelection(-1); return; }
-  if ((ev.key === "Delete" || ev.key === "Backspace") && ev.key === "Delete") { ev.preventDefault(); trashEntries(); return; }
-  if (ev.key === "Backspace" && !ev.target.closest("button")) { ev.preventDefault(); goParent(); return; }
+  if (ev.key === "ArrowDown") { ev.preventDefault(); moveSelection(1, ev.shiftKey); return; }
+  if (ev.key === "ArrowUp") { ev.preventDefault(); moveSelection(-1, ev.shiftKey); return; }
+  if (ev.key === "ArrowRight" && S.view === "list") {
+    ev.preventDefault();
+    const row = (S.rows || [])[S.focusIndex];
+    if (row && row.entry.is_dir && !S.expanded.has(row.entry.path)) { toggleExpand(row.entry); return; }
+    moveSelection(1, ev.shiftKey); return;
+  }
+  if (ev.key === "ArrowLeft" && S.view === "list") {
+    ev.preventDefault();
+    const rows = S.rows || [];
+    const row = rows[S.focusIndex];
+    if (!row) return;
+    if (row.entry.is_dir && S.expanded.has(row.entry.path)) { toggleExpand(row.entry); return; }
+    for (let i = S.focusIndex - 1; i >= 0; i--) {
+      if (rows[i].depth < row.depth) { selectOnly(rows[i].entry.path); S.focusIndex = i; ensureVisible(i); renderAll(); renderInspector(); break; }
+    }
+    return;
+  }
+  if (ev.key === "ArrowRight" && S.view === "grid") { ev.preventDefault(); moveSelection(1, ev.shiftKey); return; }
+  if (ev.key === "ArrowLeft" && S.view === "grid") { ev.preventDefault(); moveSelection(-1, ev.shiftKey); return; }
+  // Delete (Win/Linux) and Backspace (macOS ⌫) both mean Move to Trash in a file list.
+  if ((ev.key === "Delete" || ev.key === "Backspace") && !ev.target.closest("button")) { ev.preventDefault(); trashEntries(); return; }
   if (ev.key === "Home") { ev.preventDefault(); S.focusIndex = -1; moveSelection(1); if ((S.rows || []).length) { S.focusIndex = 0; selectOnly(S.rows[0].entry.path); ensureVisible(0); renderAll(); renderInspector(); } return; }
   if (ev.key === "End") { ev.preventDefault(); const rows = S.rows || []; if (rows.length) { selectOnly(rows[rows.length - 1].entry.path); S.focusIndex = rows.length - 1; ensureVisible(S.focusIndex); renderAll(); renderInspector(); } return; }
   if (ev.key.length === 1 && !mod && !ev.altKey && ev.key !== " ") {
@@ -1107,7 +1218,7 @@ document.addEventListener("keydown", (ev) => {
     typeBuffer += ev.key.toLowerCase();
     typeTimer = setTimeout(() => { typeBuffer = ""; }, 800);
     const rows = S.rows || [];
-    const start = Math.max(0, S.focusIndex);
+    const start = rows.length ? ((S.focusIndex + 1) % rows.length) : 0;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[(start + i) % rows.length];
       if (r.entry.name.toLowerCase().startsWith(typeBuffer)) {
@@ -1129,7 +1240,15 @@ document.addEventListener("keydown", (ev) => {
   } catch (e) { S.places = []; }
   const homePlace = S.places.find((p) => p.name === "Home");
   S.home = homePlace ? homePlace.path : "";
+  S.trashPaths = S.places.filter((p) => p.kind === "trash").map((p) => p.path);
   renderSidebar();
+  // Windows drives arrive separately so a dead network drive can't stall first paint.
+  invoke("get_drives").then((drives) => {
+    if (drives && drives.length) {
+      S.places = S.places.concat(drives.filter((d) => !S.places.some((p) => p.path === d.path)));
+      renderSidebar();
+    }
+  }).catch(() => {});
   let start = null;
   try { start = await invoke("initial_path"); } catch (e) { /* ignore */ }
   updateMaximized();

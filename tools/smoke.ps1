@@ -25,7 +25,19 @@ $startPath = if ($ArgPath) { $ArgPath } elseif (Test-Path $fixture) { $fixture }
 
 $proc = Start-Process -FilePath $Exe -ArgumentList @($startPath) -PassThru
 try {
-    Start-Sleep -Seconds $WaitSeconds
+    # PG-1 component: poll for the main window instead of sleeping a fixed time.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $readyMs = -1
+    while ($sw.Elapsed.TotalSeconds -lt $WaitSeconds) {
+        Start-Sleep -Milliseconds 100
+        $proc.Refresh()
+        if ($proc.HasExited) { throw "App exited early with code $($proc.ExitCode) (crash on startup?)." }
+        if ($proc.MainWindowHandle -ne 0) { $readyMs = [int]$sw.Elapsed.TotalMilliseconds; break }
+    }
+    $sw.Stop()
+    if ($readyMs -lt 0) { throw "No main window appeared within ${WaitSeconds}s." }
+    Write-Host "Window ready in ${readyMs} ms (PG-1 window component; includes process start + webview init)"
+    Start-Sleep -Seconds 2
     $proc.Refresh()
     if (-not $proc.MainWindowHandle -or $proc.MainWindowHandle -eq 0) {
         throw 'App process has no main window after startup (did it crash? check by running the exe directly).'
@@ -68,6 +80,17 @@ public static class Win32Smoke {
     $bmp.Save($Shot, [System.Drawing.Imaging.ImageFormat]::Png)
     $g.Dispose(); $bmp.Dispose()
     $len = (Get-Item $Shot).Length
+    $proc.Refresh()
+    # PG-6: total working set of the app process tree (includes WebView2 children).
+    $pids = @($proc.Id)
+    for ($i = 0; $i -lt $pids.Count; $i++) {
+        $kids = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($pids[$i])" -ErrorAction SilentlyContinue
+        foreach ($k in $kids) { $pids += [int]$k.ProcessId }
+    }
+    $procs = Get-Process -Id $pids -ErrorAction SilentlyContinue
+    $wsMb = [math]::Round((($procs | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
+    $privMb = [math]::Round((($procs | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB, 1)
+    Write-Host "Memory across $($pids.Count) process(es) incl. WebView2: working set ${wsMb} MB (shared pages double-counted), private ${privMb} MB (PG-6 settled approx. after render)"
     Write-Host "Screenshot: $Shot ($w x $h, $len bytes)"
     if ($len -lt 10000) { throw 'Screenshot is suspiciously small (likely blank).' }
     Write-Host 'SMOKE PASS'

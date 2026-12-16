@@ -18,16 +18,18 @@ Super Files is a rebuild of a proven macOS file-manager design as a single cross
 
 | Platform | Planned download |
 | --- | --- |
-| Windows | `SuperFiles-Setup.exe` (installer) |
-| macOS | `SuperFiles.dmg` |
-| Linux | `SuperFiles.AppImage` / `SuperFiles.deb` |
+| Windows | `SuperFiles_0.1.0_x64-setup.exe` (NSIS) + `SuperFiles_0.1.0_x64_en-US.msi` |
+| macOS | `SuperFiles_0.1.0_x64.dmg` |
+| Linux | `SuperFiles_0.1.0_amd64.AppImage` / `SuperFiles_0.1.0_amd64.deb` |
+
+v1 installers are unsigned: expect Windows SmartScreen and macOS Gatekeeper (right-click → Open) warnings until signing certificates are added.
 
 Every release publishes all three from one tag, with `SHA256SUMS.txt` checksums. See [the porting plan](docs/PORTING_PLAN.md) for the release pipeline.
 
 ## Design goal: the same app everywhere
 
 - Rounded window corners and traffic-light close/minimize/zoom controls, custom-drawn the same way on Windows, macOS, and Linux
-- One sidebar, one toolbar/path bar, one set of views — Icons, List, Columns, Gallery, Disk Usage — with the same keyboard shortcuts everywhere (`Ctrl`/`⌘` + `1`–`5`)
+- One sidebar, one toolbar/path bar, one set of views — Icons, List, Columns, Gallery, Disk Usage (parity target: `Ctrl`/`⌘1` Icons, `2` List, `3` Columns, `4` Gallery, `5` Disk Usage; shipped today: Icons and List)
 - Light and dark palettes plus the original macOS theme presets (Graphite, Blue, Teal, Sand, Purple, and more), ported as data, not re-invented
 - Native touches per platform where they belong underneath: Recycle Bin on Windows, Trash on macOS, freedesktop Trash on Linux; system search integration per OS
 
@@ -35,7 +37,7 @@ Every release publishes all three from one tag, with `SHA256SUMS.txt` checksums.
 
 The rebuild targets feature-for-feature parity with the original macOS app. Status is tracked in [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
 
-**Implemented in the Phase 1 core slice** (Windows debug build runs and is screenshot-verified on the QA fixture; release installer build in progress — measured on the fixture, debug build: 2,000-file listing 171 ms, exact total size walk 225 ms, filename search ~225 ms): custom rounded window with traffic-light controls drawn identically on all platforms; sidebar (Favorites, Recent, Locations/drives); List view (virtualised, expandable folders, sortable columns) and Icons view; live folder sizes computed by the Rust engine; filename search across Home plus instant filter-in-folder; command-palette-style quick search (`Ctrl`/`⌘K`); inspector with previews for images, text/Markdown/code, PDF, audio and video; Quick Look overlay on `Space`; create/rename in-app; move-to-Trash/Recycle Bin with confirmation (never silent permanent delete, never overwrite); 18 colour themes ported from upstream (System + 17 presets, light/dark).
+**Implemented in the Phase 1 core slice** (Windows release `.exe`/`.msi` built and smoke-tested; Rust engine component timings on the fixture, debug build: listing 2,000 files 171 ms, size walk 225 ms, search ~225 ms — full UI gates PG-1/2/4/6 are measured via `tools/smoke.ps1` + `tools/bench.ps1`, see `docs/QA_GATES.md`): custom rounded window with traffic-light controls drawn from one UI codebase on all platforms; sidebar (Favorites, Recent, Insights placeholders, Locations/drives); List view (virtualised, expandable folders, sortable columns) and Icons view; live folder sizes computed by the Rust engine; filename search across Home plus instant filter-in-folder and quick search (`Ctrl`/`⌘K` focuses all-files search — the full command palette is Phase 2); inspector with basic previews (images; text/code/Markdown as text; PDF/media via the OS webview where supported); Quick Look overlay on `Space`; create/rename in-app; move-to-Trash/Recycle Bin with confirmation (never silent permanent delete, never overwrite); 18 upstream theme palettes (System + 17 presets, light/dark, core surface tokens).
 
 - **Browse:** five views (Icons, List, Columns, Gallery, Disk Usage treemap), Dual Pane, tabs, sidebar favourites, path bar, recents, shelf
 - **Find:** instant indexed search as you type, plain-English and filter queries, live folder sizes, disk-usage map, large-files and duplicates finders
