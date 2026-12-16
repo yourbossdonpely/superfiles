@@ -10,6 +10,8 @@ tools/bin/
 # Node / app build output
 node_modules/
 dist/
+target/
+src-tauri/target/
 out/
 *.log
 

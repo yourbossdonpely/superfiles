@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Least privilege by default; only the publish job below may write to the repo.
+permissions:
+  contents: read
+
+# One release run per tag/ref at a time; never cancel a release in progress.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows
+            build-script: build:win
+          - os: macos-latest
+            label: macos
+            build-script: build:mac
+          - os: ubuntu-latest
+            label: linux
+            build-script: build:linux
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # dtolnay/rust-toolchain installs/manages the toolchain via rustup.
+      - name: Install Rust stable (rustup)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Tauri 2 on Linux needs the webkit2gtk-4.1 / GTK3 dev libraries
+      # (plus ayatana-appindicator, librsvg, xdo, ssl) to compile and bundle
+      # the AppImage/.deb targets.
+      - name: Install Tauri Linux dependencies
+        if: matrix.label == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file patchelf \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev
+
+      - name: Install dependencies
+        run: npm ci
+
+      # macOS signing/notarization is OPTIONAL for v1: an unsigned (ad-hoc
+      # signed) .dmg is acceptable. To enable Developer ID signing +
+      # notarization later, add these repository secrets:
+      #   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, KEYCHAIN_PASSWORD,
+      #   APPLE_SIGNING_IDENTITY,
+      #   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
+      # Guard: the step below only exports a secret into the build
+      # environment when it is actually set (non-empty). When the secrets
+      # are unset, none of these variables are present in the Tauri build
+      # environment at all, so the unsigned build still succeeds.
+      - name: Configure optional macOS signing
+        if: matrix.label == 'macos'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD \
+                      KEYCHAIN_PASSWORD APPLE_SIGNING_IDENTITY \
+                      APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            value="${!name}"
+            if [ -n "$value" ]; then
+              echo "$name=$value" >> "$GITHUB_ENV"
+            fi
+          done
+
+      # package.json scripts wrap `tauri build` with the per-OS bundle
+      # targets: NSIS + MSI (Windows), DMG (macOS), AppImage + DEB (Linux).
+      - name: Build (${{ matrix.label }})
+        run: npm run ${{ matrix.build-script }}
+
+      # Tauri bundler output lands in src-tauri/target/release/bundle/**.
+      - name: Upload bundles (${{ matrix.label }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: super-files-${{ github.ref_name }}-${{ matrix.label }}
+          path: src-tauri/target/release/bundle/**
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    # Only an actual v* tag push publishes a release; workflow_dispatch
+    # runs build all three installers but stop before this job.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: super-files-*-*
+          merge-multiple: false
+
+      - name: Collect installers and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          # Flatten artifacts/<os>/.../bundle/<kind>/<installer> into
+          # release-assets/ so every installer from all three OSes sits
+          # side by side in the release.
+          find artifacts -type f \
+            \( -iname '*.exe' -o -iname '*.msi' -o -iname '*.dmg' \
+               -o -iname '*.AppImage' -o -iname '*.deb' -o -iname '*.rpm' \
+               -o -iname '*.zip' -o -iname '*.tar.gz' \) \
+            -exec cp -v {} release-assets/ \;
+          if [ -z "$(find release-assets -maxdepth 1 -type f | head -n 1)" ]; then
+            echo "::error::No installers were collected from the build artifacts."
+            exit 1
+          fi
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          echo "----- SHA256SUMS.txt -----"
+          cat SHA256SUMS.txt
+          echo "----- release-assets -----"
+          ls -lh
+
+      - name: Publish GitHub Release with installers
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Super Files ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*

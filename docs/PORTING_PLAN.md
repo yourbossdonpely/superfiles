@@ -63,15 +63,18 @@ draws its own chrome identically everywhere:
 | Local machine today | Node 22 **present** | Rust 1.99 **present** | **Not installed** (~1 GB into `tools/sdk/`) |
 | GPL-3.0 compatibility | Fine (MIT/BSD deps; Chromium LGPL) | Fine | Fine |
 
-**Recommendation: Electron for v1.** The owner's first requirement is the
-identical design on all three platforms, and the preview-heavy feature set
-maps best onto the JS ecosystem. Chromium guarantees the same layout, fonts,
-and rounding everywhere, and electron-builder produces the Windows installer,
-macOS `.dmg`, and Linux AppImage/.deb from one GitHub Actions matrix. The
-cost — installer size — is acceptable for v1; a Rust indexing sidecar can be
-added behind the same interface if search speed ever needs it. Tauri is the
-close second if native size/perf outranks preview speed later. **This is the
-one open decision — see the question at the end of the kickoff report.**
+**Decision (owner, 2026-12-16): Rust from the get-go — Tauri 2.** The owner
+asked why Electron was proposed now and Rust “later”, and directed: if Rust
+is better, use Rust. It is, for this app: a file manager lives or dies in its
+filesystem engine (listing, recursive folder sizes, search walks/indexing,
+copying, watching), and that engine is now compiled Rust from day one
+(`src-tauri/src/fs_engine.rs` + command layer in `src-tauri/src/lib.rs`).
+The UI remains one HTML/CSS/JS layer (`ui/`) — in Tauri it renders in each
+OS's webview (WebView2 / WKWebView / WebKitGTK) with identical layout,
+verified by window screenshots per OS; custom chrome means the design does
+not depend on native window decorations. Electron is kept in the table above
+only as the rejected alternative (Chromium pixel-identity, at the cost of a
+~150 MB runtime, higher memory, and a JS filesystem core we'd later replace).
 
 Qt/.NET MAUI were ruled out: heavier rewrite with no identical-rendering or
 preview-ecosystem advantage for this feature set.
@@ -114,10 +117,20 @@ says so plainly per release.
 
 - **Phase 0 — Foundation (this commit):** repo down (`upstream/`), README,
   GPL-3.0 LICENSE, NOTICE attribution, `tools/` everything, this plan. ✅
-- **Phase 1 — Core slice:** Electron app shell — custom rounded window with
-  traffic lights, sidebar, toolbar/path bar, List + Icons views, navigate,
-  open/create/rename/delete, Trash/Recycle Bin, in the macOS look, running
-  on Windows here and built for all three OSes in CI.
+- **Phase 1 — Core slice (code written 2026-12-16, verification in progress):**
+  Tauri/Rust app — custom rounded window with traffic lights, sidebar,
+  toolbar/path bar, virtualised List + Icons views with expandable folders,
+  navigate/open, in-app create/rename, Trash/Recycle Bin with confirmation,
+  live folder sizes, filename search (Home) + filter-in-folder, inspector
+  previews (image/text/PDF/media), Space Quick Look, 18 ported themes.
+  Proof so far (2026-12-16, Windows): `cargo test` 7/7 engine tests pass;
+  debug app builds and launches on the QA fixture with live folder sizes
+  (`tools/smoke.ps1` screenshot); benchmarks via `tools/bench.ps1` (debug
+  build, gates in docs/QA_GATES.md): list 2,000 files 171 ms (PG-2 ≤500 ms),
+  exact fixture size walk 225 ms / 294,183 bytes (PG-3 ≤2 s), filename
+  search ~225 ms (PG-4 ≤500 ms/1 s). Remaining Phase 1 proof: release
+  `.exe` build + smoke of the release binary, then CI builds for macOS/Linux
+  once pushed to a remote.
 - **Phase 2 — Find:** live folder sizes, disk-usage treemap, search index +
   search UI, command palette, dual pane, basic previews (text/image/MD/JSON).
 - **Phase 3 — Files safely:** copy queue with pause/resume and conflict

@@ -1,0 +1,20 @@
+{
+  "name": "super-files-by-dom-pelley",
+  "version": "0.1.0",
+  "description": "Super Files by Dom Pelley — a fast, keyboard-first file manager for Windows, macOS and Linux.",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "author": "Dom Pelley",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:win": "tauri build --bundles nsis,msi",
+    "build:mac": "tauri build --bundles dmg",
+    "build:linux": "tauri build --bundles appimage,deb",
+    "test": "node --check ui/app.js && cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

@@ -10,6 +10,10 @@ Rule for this repo: **all helper scripts, downloaded tools, and one-off utilitie
 | `clone-upstream.ps1` | Clones (or with `-Update`, fast-forwards) the upstream Strata Files macOS sources into `upstream/strata-files/` for porting reference. `upstream/` is git-ignored local reference material, not part of this repo's history. |
 | `fetch-gpl3.ps1` | Downloads the verbatim GPL-3.0 text from gnu.org into the root `LICENSE` file and verifies it. Re-run only if LICENSE needs refreshing. |
 | `verify-foundation.py` | Checks the non-negotiables: project name, GPL-3.0 LICENSE present and intact, upstream MIT attribution retained, porting plan present, tooling present. Exits non-zero on any failure. |
+| `make-fixture.py` | Builds the deterministic QA demo tree (2,623 files: nested projects, photos, a 2,000-file perf folder, deep paths, unicode names) under `.100x/fixture/`. Safe: only ever deletes that folder. |
+| `make-icon.py` | Regenerates `assets/icon.png` (1024×1024) — the app icon source for `tauri icon`. Needs Pillow. |
+| `smoke.ps1` | Launches the built Windows app on the fixture, screenshots its window to `.100x/shots/phase1-window.png`, then stops it. The Phase 1 “it runs and looks right” proof. |
+| `bench.ps1` | Runs the Rust-engine performance gates (list 2,000 files, fixture size walk, filename search) from `src-tauri/examples/bench.rs` and prints timings. |
 
 ## Run them
 

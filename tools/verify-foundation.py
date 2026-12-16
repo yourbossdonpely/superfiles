@@ -58,8 +58,26 @@ check("PORTING_PLAN covers all three platforms",
 
 for rel in ("tools/check-env.ps1", "tools/clone-upstream.ps1",
             "tools/fetch-gpl3.ps1", "tools/verify-foundation.py",
+            "tools/make-fixture.py", "tools/make-icon.py", "tools/smoke.ps1",
             "tools/README.md"):
     check(f"{rel} exists", (ROOT / rel).exists())
+
+pkg = read("package.json")
+check("package.json is Super Files (Tauri scripts)",
+      '"super-files-by-dom-pelley"' in pkg and "tauri build" in pkg)
+cargo = read("src-tauri/Cargo.toml")
+check("Cargo project depends on tauri + trash (Rust core)",
+      "tauri" in cargo and "trash" in cargo)
+check("Rust filesystem engine present",
+      (ROOT / "src-tauri/src/fs_engine.rs").exists())
+check("Rust command layer present",
+      (ROOT / "src-tauri/src/lib.rs").exists())
+for rel in ("ui/index.html", "ui/styles.css", "ui/app.js", "ui/themes.json"):
+    check(f"{rel} exists", (ROOT / rel).exists())
+rel_yml = read(".github/workflows/release.yml")
+check("release workflow builds Windows, macOS and Linux",
+      all(w in rel_yml for w in ("windows", "macos", "ubuntu"))
+      and "build:win" in rel_yml and "build:mac" in rel_yml and "build:linux" in rel_yml)
 
 print()
 if failures:

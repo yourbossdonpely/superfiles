@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Super Files</title>
+  <desc id="desc">A white folder with a blue-to-teal lightning mark on a blue-to-teal rounded square.</desc>
+
+  <defs>
+    <!-- Blue-to-teal background: three close stops keep the diagonal smooth. -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#306fff"/>
+      <stop offset="0.52" stop-color="#0e9bd8"/>
+      <stop offset="1" stop-color="#00bfa6"/>
+    </linearGradient>
+
+    <!-- Soft light falling from the top edge. -->
+    <linearGradient id="topLight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Folder faces: near-white, front panel a touch cooler than the back. -->
+    <linearGradient id="backGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e8f3ff"/>
+    </linearGradient>
+    <linearGradient id="frontGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4faff"/>
+      <stop offset="1" stop-color="#d9ecff"/>
+    </linearGradient>
+
+    <!-- Bolt echoes the background blues so it reads as a cut-out emblem. -->
+    <linearGradient id="boltGrad" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#079e8f"/>
+    </linearGradient>
+
+    <!-- The whole folder casts a soft shadow onto the background. -->
+    <filter id="folderShadow" x="-20%" y="-20%" width="140%" height="170%">
+      <feDropShadow dx="0" dy="26" stdDeviation="26" flood-color="#04304f" flood-opacity="0.28"/>
+    </filter>
+
+    <!-- The front panel casts a faint shadow upward onto the back panel. -->
+    <filter id="frontShadow" x="-5%" y="-25%" width="110%" height="130%">
+      <feDropShadow dx="0" dy="-7" stdDeviation="9" flood-color="#0b4a73" flood-opacity="0.20"/>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="0" y="0" width="1024" height="1024" rx="225"/>
+    </clipPath>
+  </defs>
+
+  <!-- Squircle background, macOS-style corner radius (225 of 1024). -->
+  <rect x="0" y="0" width="1024" height="1024" rx="225" fill="url(#bgGrad)"/>
+
+  <g clip-path="url(#squircleClip)">
+    <rect x="0" y="0" width="1024" height="560" fill="url(#topLight)"/>
+  </g>
+
+  <!-- Folder glyph, centred. Back panel with tab, then the front panel. -->
+  <g filter="url(#folderShadow)">
+    <!-- Back panel and tab -->
+    <path d="M 260 288
+             H 428
+             Q 452 288 470 306
+             L 508 344
+             Q 522 368 552 368
+             H 764
+             Q 816 368 816 420
+             V 704
+             Q 816 756 764 756
+             H 260
+             Q 208 756 208 704
+             V 340
+             Q 208 288 260 288
+             Z" fill="url(#backGrad)"/>
+
+    <!-- Front panel, covering the lower part of the back panel -->
+    <g filter="url(#frontShadow)">
+      <path d="M 208 452
+               H 816
+               V 704
+               Q 816 756 764 756
+               H 260
+               Q 208 756 208 704
+               Z" fill="url(#frontGrad)"/>
+    </g>
+  </g>
+
+  <!-- Bold lightning mark for "Super", kept large enough to survive small sizes -->
+  <path d="M 600 480
+           L 432 614
+           H 504
+           L 448 704
+           L 592 560
+           H 520
+           Z" fill="url(#boltGrad)"/>
+
+  <!-- Thin inset rim so the squircle edge stays defined on any background -->
+  <rect x="14" y="14" width="996" height="996" rx="212" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
+</svg>

@@ -4,7 +4,7 @@
 
 Super Files by Dom Pelley aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
 
-> **Status: v0.0.1 — foundation.** The repository, license, tooling, and porting plan are in place. The cross-platform app itself is being rebuilt (see [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md)). There is no public download yet; the first release will ship Windows, macOS, and Linux installers together.
+> **Status: v0.1.0 in progress — Phase 1 core slice written** (Rust/Tauri backend + full macOS-style UI, see [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
 
 - License: **GNU GPL-3.0** — © 2026 Dom Pelley (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
 - Platforms: **Windows · macOS · Linux**
@@ -33,7 +33,9 @@ Every release publishes all three from one tag, with `SHA256SUMS.txt` checksums.
 
 ## Target features (parity = the original, rebuilt)
 
-The rebuild targets feature-for-feature parity with the original macOS app. Status is tracked in [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md); nothing below is claimed as shipped until its phase lands.
+The rebuild targets feature-for-feature parity with the original macOS app. Status is tracked in [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+
+**Implemented in the Phase 1 core slice** (pending final Windows smoke proof): custom rounded window with traffic-light controls drawn identically on all platforms; sidebar (Favorites, Recent, Locations/drives); List view (virtualised, expandable folders, sortable columns) and Icons view; live folder sizes computed by the Rust engine; filename search across Home plus instant filter-in-folder; command-palette-style quick search (`Ctrl`/`⌘K`); inspector with previews for images, text/Markdown/code, PDF, audio and video; Quick Look overlay on `Space`; create/rename in-app; move-to-Trash/Recycle Bin with confirmation (never silent permanent delete, never overwrite); 18 colour themes ported from upstream (System + 17 presets, light/dark).
 
 - **Browse:** five views (Icons, List, Columns, Gallery, Disk Usage treemap), Dual Pane, tabs, sidebar favourites, path bar, recents, shelf
 - **Find:** instant indexed search as you type, plain-English and filter queries, live folder sizes, disk-usage map, large-files and duplicates finders
@@ -51,17 +53,34 @@ Super Files by Dom Pelley is a renamed, relicensed rebuild based on [Strata File
 Tooling lives in [`tools/`](tools/README.md) — every helper script for this project is kept there.
 
 ```powershell
-# 1. Check the toolchain (git, Node, Rust, .NET, Python, 100x, gh)
+# 1. Check the toolchain (git, Node, Rust, Python, 100x, gh) — Windows also needs the MSVC build tools or MINGW gcc for Rust linking
 .\tools\check-env.ps1
 
 # 2. Fetch the upstream macOS reference sources (for the port) into upstream/
 .\tools\clone-upstream.ps1
 
-# 3. Verify the project foundation (license, attribution, docs)
+# 3. Verify the project foundation (license, attribution, Rust/Tauri scaffold)
 python .\tools\verify-foundation.py
+
+# 4. Install the Tauri CLI helper and run the app (Rust backend + web UI)
+npm install
+npm run dev
+
+# 5. Tests: Rust filesystem-engine tests + UI syntax check
+npm test
+
+# 6. Release builds (what CI runs per OS)
+npm run build:win     # Windows .exe (NSIS) + .msi
+npm run build:mac     # macOS .dmg (needs a Mac / macos CI runner)
+npm run build:linux   # Linux AppImage + .deb (needs a Linux / CI runner)
+
+# 7. Optional: build the QA fixture and screenshot-smoke the Windows app
+python .\tools\make-fixture.py
+cargo build --manifest-path src-tauri/Cargo.toml
+.\tools\smoke.ps1
 ```
 
-The app build/run commands land with the first core slice; see [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+Stack: **Tauri 2 + Rust** for everything that touches files (listing, sizes, search, trash — `src-tauri/src/fs_engine.rs`, 7 unit tests), one HTML/CSS/JS UI in `ui/` drawn identically on every platform. See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md) for why Rust from the start.
 
 ## License
 

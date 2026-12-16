@@ -1,0 +1,389 @@
+{
+  "defaultTheme": "system",
+  "themes": [
+    {
+      "id": "system",
+      "name": "System",
+      "light": {
+        "text": "#000000"
+      },
+      "dark": {
+        "text": "#FFFFFF"
+      }
+    },
+    {
+      "id": "graphite",
+      "name": "Graphite",
+      "light": {
+        "accent": "#4B4B4B",
+        "selection": "#C0C0C0",
+        "sidebar": "#DBDBDB",
+        "window": "#EBEBEB",
+        "toolbar": "#EBEBEB",
+        "text": "#000000",
+        "headerFill": "#EBEBEB"
+      },
+      "dark": {
+        "accent": "#EFEFEF",
+        "selection": "#5D5D5D",
+        "sidebar": "#363636",
+        "window": "#303030",
+        "toolbar": "#303030",
+        "text": "#FFFFFF",
+        "headerFill": "#303030"
+      }
+    },
+    {
+      "id": "blue",
+      "name": "Blue",
+      "light": {
+        "accent": "#404B72",
+        "selection": "#AFB6D1",
+        "sidebar": "#CDD3EA",
+        "window": "#E2E6F3",
+        "toolbar": "#E2E6F3",
+        "text": "#000000",
+        "headerFill": "#E2E6F3"
+      },
+      "dark": {
+        "accent": "#EEEFF4",
+        "selection": "#505D8E",
+        "sidebar": "#354069",
+        "window": "#323C62",
+        "toolbar": "#323C62",
+        "text": "#FFFFFF",
+        "headerFill": "#323C62"
+      }
+    },
+    {
+      "id": "green",
+      "name": "Green",
+      "light": {
+        "accent": "#395128",
+        "selection": "#BED1AF",
+        "sidebar": "#D9EACD",
+        "window": "#E9F3E2",
+        "toolbar": "#E9F3E2",
+        "text": "#000000",
+        "headerFill": "#E9F3E2"
+      },
+      "dark": {
+        "accent": "#EDF0EA",
+        "selection": "#486532",
+        "sidebar": "#4B6935",
+        "window": "#466232",
+        "toolbar": "#466232",
+        "text": "#FFFFFF",
+        "headerFill": "#466232"
+      }
+    },
+    {
+      "id": "purple",
+      "name": "Purple",
+      "light": {
+        "accent": "#5A3B79",
+        "selection": "#C0AFD1",
+        "sidebar": "#DBCDEA",
+        "window": "#EBE2F3",
+        "toolbar": "#EBE2F3",
+        "text": "#000000",
+        "headerFill": "#EBE2F3"
+      },
+      "dark": {
+        "accent": "#F1EDF5",
+        "selection": "#714A97",
+        "sidebar": "#4F3569",
+        "window": "#4A3262",
+        "toolbar": "#4A3262",
+        "text": "#FFFFFF",
+        "headerFill": "#4A3262"
+      }
+    },
+    {
+      "id": "sand",
+      "name": "Sand",
+      "light": {
+        "accent": "#67401C",
+        "selection": "#D1C0AF",
+        "sidebar": "#EADBCD",
+        "window": "#F3EAE2",
+        "toolbar": "#F3EAE2",
+        "text": "#000000",
+        "headerFill": "#F3EAE2"
+      },
+      "dark": {
+        "accent": "#F2EEE9",
+        "selection": "#815024",
+        "sidebar": "#694E35",
+        "window": "#624932",
+        "toolbar": "#624932",
+        "text": "#FFFFFF",
+        "headerFill": "#624932"
+      }
+    },
+    {
+      "id": "teal",
+      "name": "Teal",
+      "light": {
+        "accent": "#2D5356",
+        "selection": "#AFCFD1",
+        "sidebar": "#CDE7EA",
+        "window": "#E2F2F3",
+        "toolbar": "#E2F2F3",
+        "text": "#000000",
+        "headerFill": "#E2F2F3"
+      },
+      "dark": {
+        "accent": "#EBF0F0",
+        "selection": "#38686C",
+        "sidebar": "#356569",
+        "window": "#325F62",
+        "toolbar": "#325F62",
+        "text": "#FFFFFF",
+        "headerFill": "#325F62"
+      }
+    },
+    {
+      "id": "rose",
+      "name": "Rose",
+      "light": {
+        "accent": "#76363B",
+        "selection": "#D1AFB2",
+        "sidebar": "#EACDCF",
+        "window": "#F3E2E4",
+        "toolbar": "#F3E2E4",
+        "text": "#000000",
+        "headerFill": "#F3E2E4"
+      },
+      "dark": {
+        "accent": "#F4ECED",
+        "selection": "#93444A",
+        "sidebar": "#693539",
+        "window": "#623235",
+        "toolbar": "#623235",
+        "text": "#FFFFFF",
+        "headerFill": "#623235"
+      }
+    },
+    {
+      "id": "amber",
+      "name": "Amber",
+      "light": {
+        "accent": "#5F4A15",
+        "selection": "#D1C8AF",
+        "sidebar": "#EAE1CD",
+        "window": "#F3EEE2",
+        "toolbar": "#F3EEE2",
+        "text": "#000000",
+        "headerFill": "#F3EEE2"
+      },
+      "dark": {
+        "accent": "#F1EFE8",
+        "selection": "#775D1A",
+        "sidebar": "#695A35",
+        "window": "#625432",
+        "toolbar": "#625432",
+        "text": "#FFFFFF",
+        "headerFill": "#625432"
+      }
+    },
+    {
+      "id": "slate",
+      "name": "Slate",
+      "light": {
+        "accent": "#424E5D",
+        "selection": "#BCC0C5",
+        "sidebar": "#D8DBDF",
+        "window": "#E9EAED",
+        "toolbar": "#E9EAED",
+        "text": "#000000",
+        "headerFill": "#E9EAED"
+      },
+      "dark": {
+        "accent": "#EEEFF1",
+        "selection": "#536174",
+        "sidebar": "#3F444B",
+        "window": "#3A3F45",
+        "toolbar": "#3A3F45",
+        "text": "#FFFFFF",
+        "headerFill": "#3A3F45"
+      }
+    },
+    {
+      "id": "sage",
+      "name": "Sage",
+      "light": {
+        "accent": "#3D5042",
+        "selection": "#B9C8BD",
+        "sidebar": "#D5E2D9",
+        "window": "#E7EEE9",
+        "toolbar": "#E7EEE9",
+        "text": "#000000",
+        "headerFill": "#E7EEE9"
+      },
+      "dark": {
+        "accent": "#EDF0EE",
+        "selection": "#4C6453",
+        "sidebar": "#435B4A",
+        "window": "#3F5545",
+        "toolbar": "#3F5545",
+        "text": "#FFFFFF",
+        "headerFill": "#3F5545"
+      }
+    },
+    {
+      "id": "coral",
+      "name": "Coral",
+      "light": {
+        "accent": "#713D30",
+        "selection": "#CDB9B4",
+        "sidebar": "#E6D5D1",
+        "window": "#F1E7E4",
+        "toolbar": "#F1E7E4",
+        "text": "#000000",
+        "headerFill": "#F1E7E4"
+      },
+      "dark": {
+        "accent": "#F4EDEB",
+        "selection": "#8D4C3C",
+        "sidebar": "#63433B",
+        "window": "#5C3F38",
+        "toolbar": "#5C3F38",
+        "text": "#FFFFFF",
+        "headerFill": "#5C3F38"
+      }
+    },
+    {
+      "id": "plum",
+      "name": "Plum",
+      "light": {
+        "accent": "#673D5E",
+        "selection": "#CCB5C7",
+        "sidebar": "#E5D1E1",
+        "window": "#F0E5EE",
+        "toolbar": "#F0E5EE",
+        "text": "#000000",
+        "headerFill": "#F0E5EE"
+      },
+      "dark": {
+        "accent": "#F2EDF1",
+        "selection": "#804D75",
+        "sidebar": "#613D59",
+        "window": "#5B3954",
+        "toolbar": "#5B3954",
+        "text": "#FFFFFF",
+        "headerFill": "#5B3954"
+      }
+    },
+    {
+      "id": "ice",
+      "name": "Ice",
+      "light": {
+        "accent": "#285263",
+        "selection": "#BDC9CD",
+        "sidebar": "#DAE3E7",
+        "window": "#ECF1F3",
+        "toolbar": "#ECF1F3",
+        "text": "#000000",
+        "headerFill": "#ECF1F3"
+      },
+      "dark": {
+        "accent": "#EBF0F2",
+        "selection": "#33677C",
+        "sidebar": "#41555D",
+        "window": "#3D5057",
+        "toolbar": "#3D5057",
+        "text": "#FFFFFF",
+        "headerFill": "#3D5057"
+      }
+    },
+    {
+      "id": "midnight",
+      "name": "Midnight",
+      "light": {
+        "accent": "#2D3F66",
+        "selection": "#B5BFD5",
+        "sidebar": "#D4DCED",
+        "window": "#E9EDF6",
+        "toolbar": "#E9EDF6",
+        "text": "#000000",
+        "headerFill": "#E9EDF6"
+      },
+      "dark": {
+        "accent": "#EBEDF2",
+        "selection": "#384F80",
+        "sidebar": "#212D45",
+        "window": "#1E283E",
+        "toolbar": "#1E283E",
+        "text": "#FFFFFF",
+        "headerFill": "#1E283E"
+      }
+    },
+    {
+      "id": "catppuccin",
+      "name": "Catppuccin",
+      "light": {
+        "accent": "#702fc5",
+        "selection": "#d8c9f4",
+        "sidebar": "#e6e9ef",
+        "window": "#eff1f5",
+        "toolbar": "#eff1f5",
+        "text": "#000000",
+        "headerFill": "#eff1f5"
+      },
+      "dark": {
+        "accent": "#cba6f7",
+        "selection": "#5b4e74",
+        "sidebar": "#181825",
+        "window": "#1e1e2e",
+        "toolbar": "#1e1e2e",
+        "text": "#FFFFFF",
+        "headerFill": "#1e1e2e"
+      }
+    },
+    {
+      "id": "dracula",
+      "name": "Dracula",
+      "light": {
+        "accent": "#a3144d",
+        "selection": "#ebc8c8",
+        "sidebar": "#ece9df",
+        "window": "#fffbeb",
+        "toolbar": "#fffbeb",
+        "text": "#000000",
+        "headerFill": "#fffbeb"
+      },
+      "dark": {
+        "accent": "#ff79c6",
+        "selection": "#734668",
+        "sidebar": "#21222c",
+        "window": "#282a36",
+        "toolbar": "#282a36",
+        "text": "#FFFFFF",
+        "headerFill": "#282a36"
+      }
+    },
+    {
+      "id": "tokyo-night",
+      "name": "Tokyo Night",
+      "light": {
+        "accent": "#1d5095",
+        "selection": "#b7c1e3",
+        "sidebar": "#d0d5e3",
+        "window": "#e1e2e7",
+        "toolbar": "#e1e2e7",
+        "text": "#000000",
+        "headerFill": "#e1e2e7"
+      },
+      "dark": {
+        "accent": "#7aa2f7",
+        "selection": "#283457",
+        "sidebar": "#16161e",
+        "window": "#1a1b26",
+        "toolbar": "#1a1b26",
+        "text": "#FFFFFF",
+        "headerFill": "#1a1b26"
+      }
+    }
+  ]
+}

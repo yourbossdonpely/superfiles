@@ -1,0 +1,26 @@
+[package]
+name = "super-files"
+version = "0.1.0"
+description = "Super Files by Dom Pelley — a fast, keyboard-first file manager for Windows, macOS and Linux."
+authors = ["Dom Pelley"]
+license = "GPL-3.0-only"
+edition = "2021"
+
+[lib]
+name = "superfiles_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trash = "5"
+dirs = "6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
