@@ -52,7 +52,7 @@ Super Files by Dom Pelley is a renamed, relicensed rebuild based on [Strata File
 
 ## Build from source
 
-Tooling lives in [`tools/`](tools/README.md) — every helper script for this project is kept there.
+Tooling lives in [`tools/`](tools/README.md) — every helper script for this project is kept there. Working rules — including the hardcoded sub-agent gate (heavy/cumbersome jobs spawn parallel sub-agents; light jobs run sequentially) — are in [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 
 ```powershell
 # 1. Check the toolchain (git, Node, Rust, Python, 100x, gh) — Windows also needs the MSVC build tools or MINGW gcc for Rust linking

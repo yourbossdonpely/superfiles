@@ -74,6 +74,14 @@ check("Rust command layer present",
       (ROOT / "src-tauri/src/lib.rs").exists())
 for rel in ("ui/index.html", "ui/styles.css", "ui/app.js", "ui/themes.json"):
     check(f"{rel} exists", (ROOT / rel).exists())
+runbook = read("docs/RUNBOOK.md")
+check("RUNBOOK exists with the hardcoded sub-agent gate",
+      "Sub-agent gate (hardcoded)" in runbook
+      and "Heavy" in runbook and "Light" in runbook
+      and "spawn" in runbook.lower())
+check("RUNBOOK gate routes heavy jobs to sub-agents, light jobs sequential",
+      "sub-agents mandatory" in runbook and "sequentially" in runbook)
+
 rel_yml = read(".github/workflows/release.yml")
 check("release workflow builds Windows, macOS and Linux",
       all(w in rel_yml for w in ("windows", "macos", "ubuntu"))
