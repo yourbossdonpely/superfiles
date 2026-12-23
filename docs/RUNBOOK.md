@@ -41,6 +41,10 @@ Before starting any job beyond a trivial one-line edit, classify it **Heavy** or
 - [ ] If Light: done sequentially, no spawns (avoid overhead/conflicts)
 - [ ] Integration + central verification before any commit
 
+## 1b. Implementation ledger gate (hardcoded)
+
+**Rule (owner, 2026-12-23):** `docs/guide/implementation.md` is the curated implementation ledger. Every implementation change updates its row(s) in the same commit (status, upstream source, our code, evidence). `tools/verify-foundation.py` fails if the ledger or gate text disappears. Every unimplemented feature (Status = Not started/Partial) must have a GitHub issue once the remote exists (IMP-092): title `IMP-### — <feature>`, linking the ledger row; append the issue link to the row, never delete rows. Work proceeds one issue/row at a time through the 100x pipeline in ledger ID order within each phase. Until the remote exists, ledger rows are the issue record.
+
 ## 2. Standing project structure
 
 - `upstream/strata-files/` — cloned upstream macOS source (git-ignored reference; fetch with `tools/clone-upstream.ps1`). The port is one-to-one against it: same look, same features, tracked in `docs/PARITY_CHECKLIST.md` (158 features).

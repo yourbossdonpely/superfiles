@@ -84,6 +84,14 @@ check("RUNBOOK exists with the hardcoded sub-agent gate",
 check("RUNBOOK gate routes heavy jobs to sub-agents, light jobs sequential",
       "sub-agents mandatory" in runbook and "sequentially" in runbook)
 
+ledger = read("docs/guide/implementation.md")
+check("implementation ledger exists (hard gate, owner 2026-12-23)",
+      "Implementation ledger" in ledger
+      and "IMP-###" in ledger
+      and "GitHub issue" in ledger)
+check("implementation ledger tracks statuses for backlog",
+      "Not started" in ledger and "Partial" in ledger and "Done" in ledger)
+
 rel_yml = read(".github/workflows/release.yml")
 check("release workflow builds Windows, macOS and Linux",
       all(w in rel_yml for w in ("windows", "macos", "ubuntu"))
