@@ -105,8 +105,8 @@
     <div id="content-wrap">
       <div class="pane-tabstrip" id="tabstrip-0" hidden></div>
       <div class="pane-tabstrip" id="tabstrip-1" hidden></div>
-      <section id="content" aria-label="Files">
-        <div id="list-view">
+      <section id="content" data-pane="0" aria-label="Files">
+        <div id="list-view" data-view="list">
           <div class="list-head" id="list-head">
             <div class="col col-name sortable" data-sort="name">Name <span class="sort-arrow" data-sort-arrow="name"></span></div>
             <div class="col col-date sortable" data-sort="date">Date Modified <span class="sort-arrow" data-sort-arrow="date"></span></div>
@@ -115,12 +115,12 @@
           </div>
           <div id="list-scroll" tabindex="0"><div id="list-spacer"></div></div>
         </div>
-        <div id="grid-view" hidden></div>
-        <div id="columns-view" hidden>
+        <div id="grid-view" data-view="icons" hidden></div>
+        <div id="columns-view" data-view="columns" hidden>
           <div id="columns-scroll"></div>
           <div class="col-preview" id="col-preview" hidden></div>
         </div>
-        <div id="gallery-view" hidden>
+        <div id="gallery-view" data-view="gallery" hidden>
           <div class="gal-main">
             <div class="gal-preview" id="gal-preview"></div>
             <div class="gal-name" id="gal-name"></div>
@@ -128,7 +128,7 @@
           </div>
           <div class="gal-strip" id="gal-strip"></div>
         </div>
-        <div id="disk-view" hidden>
+        <div id="disk-view" data-view="disk" hidden>
           <div id="disk-map"></div>
           <div id="disk-legend"></div>
         </div>
@@ -141,7 +141,7 @@
         <div id="search-note" hidden></div>
       </section>
       <div id="pane-splitter" hidden></div>
-      <section id="content-2" class="pane2" hidden aria-label="Second pane"></section>
+      <section id="content-2" class="pane2" data-pane="1" hidden aria-label="Second pane"></section>
       <aside id="inspector" aria-label="Inspector">
         <div id="inspector-body">
           <div class="insp-empty">Select a file or folder<br>to see its details and preview.</div>

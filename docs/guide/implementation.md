@@ -35,9 +35,9 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 | IMP-026 | Group By (Kind) | Not started | `Browser/ListKindSections`, `Views/FileKindSections` | — | Headings = kind titles only; Phase 2 |
 | IMP-027 | Text/icon size (⌘+/⌘−), alternating rows, extension toggle | Partial | `App/StrataCommand`, `Settings/ViewSettings` | `ui/app.js` bumpSize, prefs | Alternating-rows CSS var wired; verify visually |
 | IMP-028 | Sidebar: Favorites/Recent/Locations, star toggle | Partial | `Sidebar/*`, `Model/Places` | `ui/app.js` renderSidebar, `lib.rs` get_places/get_drives | Drag-in/reorder, Frequent, Tags sections pending |
-| IMP-029 | Dual Pane (⌘\) + activation | Partial | `Window/BrowserWindowController`, `Pane` | `ui/app.js` toggleDualPane/activateSide | Second pane = header+hint placeholder; full dual browsing render pending (IMP-030) |
-| IMP-030 | Dual-pane full rendering (pane hosts) | Not started | `Window/MainSplitViewController` | — | VIEWS_SPEC step 7; build after IMP-031 |
-| IMP-031 | Tabs (+ strips, cycling, close/move, session) | Partial | `Window/PaneTabStrip`, `PaneTabOrder` | `ui/app.js` newTab/closeTab/focusTab/sf-session-v1 | Snapshot model; ⌘-double-click open-in-tab pending |
+| IMP-029 | Dual Pane (⌘\) + activation | Partial | `Window/BrowserWindowController`, `Pane` | `ui/app.js` toggleDualPane/activateSide/renderSecondPane | Active-swap model; second pane shows live folder list (click activates + loads full views); full simultaneous hosts pending |
+| IMP-030 | Dual-pane full rendering (pane hosts) | Partial | `Window/MainSplitViewController` | `ui/app.js` renderSecondPane/paintSecondPaneList, `data-pane` hosts | List rendering in both panes; per-pane view hosts (columns/gallery/disk in pane 2) pending |
+| IMP-031 | Tabs (+ strips, cycling, close/move, session) | Partial | `Window/PaneTabStrip`, `PaneTabOrder` | `ui/app.js` newTab/closeTab/focusTab/sf-session-v1, shownAfterClosing | Snapshot model; ⌘-double-click open-in-tab pending; duplicate grid listeners removed per audit |
 | IMP-032 | Drag & drop (move/copy, spring-load) | Not started | `Views/FileDrop*`, `SpringLoader` | — | Phase 3 |
 | IMP-033 | Path bar suggestions / Go to Folder (⌘L, ⇧⌘G) | Not started | `Toolbar/PathSuggestions` | — | Editable path field pending |
 | IMP-034 | Customize Toolbar | Not started | `docs/toolbar.md`, `Toolbar/WindowToolbarItems` | — | Item catalog in research notes; Phase 4 |

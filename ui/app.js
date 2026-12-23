@@ -1655,8 +1655,10 @@ $("grid-view").addEventListener("click", (ev) => { const e = rowEntryFromEvent(e
 $("grid-view").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true); });
 document.addEventListener("contextmenu", (ev) => {
   if (ev.target.closest("#ctxmenu, #theme-menu, .modal-card")) return;
-  const content = ev.target.closest("#content");
+  const content = ev.target.closest("#content, #content-2");
   if (!content || ev.target.closest("#inspector")) return;
+  const paneSide = content.dataset?.pane === "1" ? 1 : 0;
+  if (W.dual && paneSide !== W.activeSide) { activateSide(paneSide); return; }
   ev.preventDefault();
   const e = rowEntryFromEvent(ev);
   if (e) {
@@ -1726,8 +1728,6 @@ $("gal-strip")?.addEventListener("dblclick", (ev) => {
   const entry = items[parseInt(tile.dataset.idx, 10)];
   if (entry) openEntry(entry);
 });
-$("grid-view").addEventListener("click", (ev) => { const e = rowEntryFromEvent(ev); if (e) handleRowClick(e, ev); });
-$("grid-view").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true); });
 window.addEventListener("resize", () => { if (S.view === "disk") renderDisk(); if (S.view === "list") renderListWindow(); });
 $("btn-dual")?.addEventListener("click", () => toggleDualPane());
 $("content")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 0) activateSide(0); });
@@ -2078,7 +2078,13 @@ document.addEventListener("keydown", (ev) => {
   if (ev.altKey && ev.key === "ArrowLeft") { ev.preventDefault(); goBack(); return; }
   if (ev.altKey && ev.key === "ArrowRight") { ev.preventDefault(); goForward(); return; }
   if (ev.altKey && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
-  if (ev.key === "F5") { ev.preventDefault(); loadCurrent(); return; }
+  if (ev.key === "F5") {
+    ev.preventDefault();
+    if (W.dual) { toast("Copy to other pane (F5) arrives with the transfer queue (Phase 3)."); }
+    else loadCurrent();
+    return;
+  }
+  if (ev.key === "F6") { ev.preventDefault(); toast(W.dual ? "Move to other pane (F6) arrives with the transfer queue (Phase 3)." : "Dual Pane is off — press " + MOD + "\\ first."); return; }
   if (ev.key === "F2") { ev.preventDefault(); renameEntry(); return; }
   const qlOpen = !$("quicklook").hidden;
   if (qlOpen) {
@@ -2396,18 +2402,74 @@ async function toggleDualPane() {
   }
   scheduleSaveSession();
 }
-function renderSecondPanePlaceholder() {
+async function renderSecondPane() {
   const second = $("content-2");
   if (!second || !W.dual) return;
-  const tab = W.sides[1].tabs[W.sides[1].shown] || {};
+  const tab = W.sides[1].tabs[W.sides[1].shown] || sidesTab(1);
+  const path = tab.path || S.path;
   second.innerHTML = "";
   const head = document.createElement("div"); head.className = "pane2-head";
-  head.textContent = baseName(tab.path || S.path);
-  const hint = document.createElement("div"); hint.className = "insp-empty";
-  hint.innerHTML = "Second pane" + (W.activeSide === 1 ? "" : "<br>Click here to activate this pane") + "<br><span style=\"font-size:12px\">F5/F6 copy &amp; move to the other pane lands with the transfer queue (Phase 3).</span>";
-  second.append(head, hint);
-  second.onclick = () => { if (W.activeSide !== 1) activateSide(1); };
+  head.textContent = baseName(path);
+  second.appendChild(head);
+  const body = document.createElement("div"); body.className = "pane2-body";
+  body.textContent = "Loading…";
+  second.appendChild(body);
+  try {
+    const kids = await invoke("list_dir", { path, includeHidden: S.includeHidden });
+    if (!W.dual) return;
+    W.sides[1].tabs[W.sides[1].shown] = { ...(tab || {}), path, entries: kids.slice(0, 400) };
+    paintSecondPaneList(kids);
+  } catch (e) {
+    body.textContent = String(e);
+  }
 }
+function sidesTab(side) {
+  const s = W.sides[side];
+  return (s.tabs[s.shown] || s.tabs[0] || {});
+}
+function paintSecondPaneList(kids) {
+  const second = $("content-2");
+  if (!second) return;
+  const body = second.querySelector(".pane2-body");
+  if (!body) return;
+  body.innerHTML = "";
+  const ordered = [...kids].sort((a, b) => (a.is_dir === b.is_dir ? a.name.toLowerCase().localeCompare(b.name.toLowerCase()) : a.is_dir ? -1 : 1));
+  const isActiveSide = W.activeSide === 1;
+  for (const entry of ordered) {
+    const row = document.createElement("div");
+    row.className = "colrow pane2-row" + (isActiveSide ? "" : " inactive-row");
+    row.style.height = "26px";
+    row.dataset.path = entry.path;
+    const ic = document.createElement("span"); ic.className = "cicon";
+    if (category(entry) === "image") {
+      const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
+      img.style.width = "16px"; img.style.height = "16px"; img.style.objectFit = "cover"; img.style.borderRadius = "3px";
+      img.src = convertFileSrc(entry.path);
+      img.onerror = () => { ic.innerHTML = svgKind(entry, 16); };
+      ic.appendChild(img);
+    } else ic.innerHTML = svgKind(entry, 16);
+    const nm = document.createElement("span"); nm.className = "fname"; nm.textContent = displayName(entry); nm.title = entry.name;
+    const sz = document.createElement("span"); sz.className = "pane2-size";
+    sz.textContent = entry.is_dir ? (entry.child_count != null ? entry.child_count + " items" : "") : formatSize(entry.size);
+    row.append(ic, nm, sz);
+    row.addEventListener("click", async () => {
+      if (W.activeSide !== 1) await activateSide(1);
+      selectOnly(entry.path);
+      S.focusIndex = (S.rows || []).findIndex((r) => r.entry.path === entry.path);
+      renderAll(); renderInspector();
+      renderSecondPane();
+    });
+    row.addEventListener("dblclick", async () => {
+      if (W.activeSide !== 1) await activateSide(1);
+      openEntry(entry);
+    });
+    body.appendChild(row);
+  }
+  const foot = document.createElement("div"); foot.className = "pane2-foot";
+  foot.textContent = `${ordered.length} items · ${W.activeSide === 1 ? "active pane" : "click to activate"}`;
+  body.appendChild(foot);
+}
+function renderSecondPanePlaceholder() { renderSecondPane(); }
 function syncActiveTabPath() {
   ensureTab(W.activeSide);
   W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown] = {
