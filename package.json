@@ -1,10 +1,10 @@
 {
-  "name": "super-files-by-dom-pelley",
+  "name": "super-files-by-don-pely",
   "version": "0.1.0",
-  "description": "Super Files by Dom Pelley — a fast, keyboard-first file manager for Windows, macOS and Linux.",
+  "description": "Super Files by Don PELY — a fast, keyboard-first file manager for Windows, macOS and Linux.",
   "private": true,
   "license": "GPL-3.0-only",
-  "author": "Dom Pelley",
+  "author": "Don PELY",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

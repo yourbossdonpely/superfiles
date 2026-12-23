@@ -1,7 +1,7 @@
-# Parity checklist — Strata Files → Super Files by Dom Pelley
+# Parity checklist — Strata Files → Super Files by Don PELY
 
 Master one-to-one checklist for porting upstream **Strata Files**
-(`upstream/strata-files/`, macOS 26 / Swift / AppKit) to **Super Files by Dom Pelley**
+(`upstream/strata-files/`, macOS 26 / Swift / AppKit) to **Super Files by Don PELY**
 (Tauri 2 + Rust in this repo). Sources: upstream `README.md`, upstream `AGENTS.md`
 (`Sources/Strata/` folder map), upstream `docs/*.md`, and the upstream source files
 named per row. Our Phase 1 evidence: `README.md`, `docs/PORTING_PLAN.md`,

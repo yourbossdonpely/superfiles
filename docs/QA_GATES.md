@@ -1,4 +1,4 @@
-# QA gates — Super Files by Dom Pelley
+# QA gates — Super Files by Don PELY
 
 Release-blocking quality gates for Super Files: performance budgets that
 must hold on the generated fixture, functional test cases for each OS,

@@ -1,4 +1,4 @@
-# Super Files by Dom Pelley — Phase 1 design spec
+# Super Files by Don PELY — Phase 1 design spec
 
 Concrete values for replicating the Strata Files look ("identical macOS-style
 design on Windows/macOS/Linux", see `docs/PORTING_PLAN.md`) in a custom-drawn

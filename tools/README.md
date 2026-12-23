@@ -14,6 +14,7 @@ Rule for this repo: **all helper scripts, downloaded tools, and one-off utilitie
 | `make-icon.py` | Regenerates `assets/icon.png` (1024×1024) — the app icon source for `tauri icon`. Needs Pillow. |
 | `smoke.ps1` | Launches the built Windows app on the fixture, screenshots its window to `.100x/shots/phase1-window.png`, then stops it. The Phase 1 “it runs and looks right” proof. |
 | `bench.ps1` | Runs the Rust-engine performance gates (list 2,000 files, fixture size walk, filename search) from `src-tauri/examples/bench.rs` and prints timings. |
+| `icon-inventory.py` | Scans upstream Swift for every `systemSymbolName:`/symbol use and writes `docs/ICON_INVENTORY.md` — the exact icon port target (37 SF Symbols). |
 
 ## Run them
 

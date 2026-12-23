@@ -1,8 +1,8 @@
-# Porting plan — Super Files by Dom Pelley
+# Porting plan — Super Files by Don PELY
 
 Brainstorm and build plan for rebuilding the macOS file manager
 [Strata Files](https://github.com/cristipufu/strata-files) (MIT, Cristian
-Pufu) as **Super Files by Dom Pelley**: Windows, macOS, and Linux, same
+Pufu) as **Super Files by Don PELY**: Windows, macOS, and Linux, same
 macOS-style design everywhere, GPL-3.0.
 
 ## Verdict
@@ -172,7 +172,7 @@ CI covers macOS/Linux builds.
   Developer account; Windows signing needs a certificate. v1 can ship
   unsigned with clear install instructions.
 - **Name/license hygiene:** MIT attribution (Cristian Pufu) stays forever;
-  GPL-3.0 applies to new work; the name "Super Files by Dom Pelley" avoids
+  GPL-3.0 applies to new work; the name "Super Files by Don PELY" avoids
   upstream trademark issues.
 
 ## Definition of done — first release (v0.1.0)

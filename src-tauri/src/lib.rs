@@ -1,4 +1,4 @@
-// Super Files by Dom Pelley — Tauri command layer over the Rust filesystem engine.
+// Super Files by Don PELY — Tauri command layer over the Rust filesystem engine.
 // Every command that can walk a large tree runs in spawn_blocking so the UI never waits on disk.
 pub mod fs_engine;
 
@@ -87,16 +87,39 @@ fn get_places() -> Vec<Place> {
     places
 }
 
+fn clean_start_path(a: &str) -> Option<String> {
+    if a.starts_with("--") || a.starts_with("view:") || a.starts_with("folder:") {
+        return None;
+    }
+    if !Path::new(a).exists() {
+        return None;
+    }
+    std::fs::canonicalize(a).ok().map(|p| {
+        let s = p.to_string_lossy().into_owned();
+        s.strip_prefix(r"\\?\UNC\\")
+            .map(|rest| format!(r"\\{}", rest))
+            .or_else(|| s.strip_prefix(r"\\?\").map(|rest| rest.to_string()))
+            .unwrap_or(s)
+    })
+}
+
 #[tauri::command]
 fn initial_path() -> Option<String> {
+    std::env::args().skip(1).find_map(|a| clean_start_path(&a))
+}
+
+#[tauri::command]
+fn initial_view() -> Option<String> {
     std::env::args()
-        .nth(1)
-        .filter(|a| !a.starts_with("--") && Path::new(a).exists())
-        .and_then(|a| {
-            std::fs::canonicalize(&a)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
+        .skip(1)
+        .find_map(|a| a.strip_prefix("view:").map(|s| s.to_string()))
+}
+
+#[tauri::command]
+fn initial_folder() -> Option<String> {
+    std::env::args()
+        .skip(1)
+        .find_map(|a| a.strip_prefix("folder:").and_then(clean_start_path))
 }
 
 /// Windows drive letters, probed off the UI thread. Returns empty elsewhere
@@ -279,6 +302,8 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             initial_path,
+            initial_view,
+            initial_folder,
             get_places,
             get_drives,
             win_close,
@@ -297,5 +322,5 @@ pub fn run() {
             read_text
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Super Files by Dom Pelley");
+        .expect("error while running Super Files by Don PELY");
 }

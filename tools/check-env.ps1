@@ -1,4 +1,4 @@
-# check-env.ps1 - report the local toolchain for Super Files by Dom Pelley.
+# check-env.ps1 - report the local toolchain for Super Files by Don PELY.
 # Prints PASS/MISSING per tool plus its version. Missing optional tools are
 # reported, not fatal; git is the only hard requirement.
 $ErrorActionPreference = 'Continue'

@@ -1,8 +1,8 @@
 [package]
 name = "super-files"
 version = "0.1.0"
-description = "Super Files by Dom Pelley — a fast, keyboard-first file manager for Windows, macOS and Linux."
-authors = ["Dom Pelley"]
+description = "Super Files by Don PELY — a fast, keyboard-first file manager for Windows, macOS and Linux."
+authors = ["Don PELY"]
 license = "GPL-3.0-only"
 edition = "2021"
 

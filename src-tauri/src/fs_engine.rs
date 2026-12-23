@@ -1,4 +1,4 @@
-//! Pure-Rust filesystem operations for Super Files by Dom Pelley.
+//! Pure-Rust filesystem operations for Super Files by Don PELY.
 //!
 //! Everything here is standard-library only (plus serde derives for the
 //! data structs). Symlinks are never followed: metadata always comes from
@@ -22,6 +22,14 @@ pub struct Entry {
     pub size: Option<u64>,
     pub modified_ms: Option<i128>,
     pub extension: Option<String>,
+    #[serde(default)]
+    pub created_ms: Option<i128>,
+    #[serde(default)]
+    pub child_count: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 /// Build an [`Entry`] for `path` without following symlinks.
@@ -37,13 +45,20 @@ pub fn entry_for(path: &Path) -> Result<Entry, String> {
 
     let is_dir = metadata.is_dir();
 
-    let modified_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|t| match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => Some(d.as_millis() as i128),
-            Err(e) => Some(-(e.duration().as_millis() as i128)),
-        });
+    let to_ms = |t: std::time::SystemTime| match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some(d.as_millis() as i128),
+        Err(e) => Some(-(e.duration().as_millis() as i128)),
+    };
+    let modified_ms = metadata.modified().ok().and_then(to_ms);
+    let created_ms = metadata.created().ok().and_then(to_ms);
+
+    let child_count = if is_dir {
+        fs::read_dir(path).ok().map(|mut rd| rd.by_ref().count() as u64)
+    } else {
+        None
+    };
+
+    let (width, height) = if !is_dir { image_dimensions(path) } else { (None, None) };
 
     Ok(Entry {
         name,
@@ -53,7 +68,72 @@ pub fn entry_for(path: &Path) -> Result<Entry, String> {
         size: if is_dir { None } else { Some(metadata.len()) },
         modified_ms,
         extension: path.extension().map(|e| e.to_string_lossy().into_owned()),
+        created_ms,
+        child_count,
+        width,
+        height,
     })
+}
+
+/// Read pixel dimensions for common image formats without decoding them.
+/// Returns (None, None) for anything unrecognized (e.g. HEIC, TIFF).
+fn image_dimensions(path: &Path) -> (Option<u32>, Option<u32>) {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return (None, None),
+    };
+    if f.read_exact(&mut buf).is_err() {
+        return (None, None);
+    }
+    let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let le32 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if buf.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return (Some(be32(&buf[16..20])), Some(be32(&buf[20..24])));
+    }
+    if buf.starts_with(b"GIF8") {
+        let w = u16::from_le_bytes([buf[6], buf[7]]) as u32;
+        let h = u16::from_le_bytes([buf[8], buf[9]]) as u32;
+        return (Some(w), Some(h));
+    }
+    if buf.starts_with(b"\xff\xd8") {
+        // JPEG: walk segments looking for a Start-Of-Frame marker.
+        let mut data = Vec::new();
+        let _ = f.read_to_end(&mut data);
+        {
+            let mut i = 2usize;
+            while i + 9 < data.len() {
+                if data[i] != 0xFF {
+                    break;
+                }
+                let marker = data[i + 1];
+                let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+                if matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF) {
+                    let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                    let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
+                    return (Some(w), Some(h));
+                }
+                if len < 2 {
+                    break;
+                }
+                i += 2 + len;
+            }
+            let _ = &mut data;
+        }
+        return (None, None);
+    }
+    if &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        // VP8X carries canvas size; plain lossy/lossless need bit parsing (skipped).
+        if &buf[12..16] == b"VP8X" && buf.len() >= 30 {
+            let w = 1 + (buf[24] as u32 | (buf[25] as u32) << 8 | (buf[26] as u32) << 16);
+            let h = 1 + (buf[27] as u32 | (buf[28] as u32) << 8 | (buf[29] as u32) << 16);
+            return (Some(w), Some(h));
+        }
+        return (None, None);
+    }
+    let _ = le32;
+    (None, None)
 }
 
 /// List the contents of the folder at `path`.

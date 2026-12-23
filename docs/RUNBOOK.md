@@ -1,4 +1,4 @@
-# Runbook — Super Files by Dom Pelley
+# Runbook — Super Files by Don PELY
 
 How work is run on this project. The sub-agent gate in §1 is a **hardcoded gate**: it is checked before every substantial job, and `tools/verify-foundation.py` fails if this section is removed.
 

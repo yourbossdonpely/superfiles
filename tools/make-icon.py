@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate assets/icon.png (1024x1024) for Super Files by Dom Pelley.
+"""Generate assets/icon.png (1024x1024) for Super Files by Don PELY.
 
 Draws the same mark as assets/icon.svg (blue-to-teal squircle, white folder,
 bolt) with Pillow at full resolution, since the Tauri bundler needs raster

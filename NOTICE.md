@@ -1,9 +1,9 @@
-# NOTICE — Super Files by Dom Pelley
+# NOTICE — Super Files by Don PELY
 
 ## This project
 
-Super Files by Dom Pelley
-Copyright © 2026 Dom Pelley
+Super Files by Don PELY
+Copyright © 2026 Don PELY
 
 New work in this repository is licensed under the GNU General Public
 License version 3 (GPL-3.0). The full license text is in [LICENSE](LICENSE).
@@ -15,7 +15,7 @@ General Public License for more details.
 
 ## Upstream origin — retained attribution
 
-Super Files by Dom Pelley is a renamed rebuild based on **Strata Files**
+Super Files by Don PELY is a renamed rebuild based on **Strata Files**
 by **Cristian Pufu** (https://github.com/cristipufu/strata-files),
 published under the MIT License. The upstream MIT copyright notice and
 permission text are reproduced below and must be included in all copies

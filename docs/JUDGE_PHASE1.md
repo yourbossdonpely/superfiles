@@ -423,7 +423,7 @@ Inspector / status:
     Markdown preview is raw text (M10) where `hero.png` shows rendered
     headings/bullets plus a Summary card.
 22. Status bar: bordered 30 px strip (`styles.css:308-316`) with
-    "· Super Files by Dom Pelley" appended to every message
+    "· Super Files by Don PELY" appended to every message
     (`ui/app.js:548`) and no free-space figure (no capacity command
     exists in `lib.rs`); upstream is a borderless 11 px centred line
     ending "· 322,2 GB available" (`docs/DESIGN_SPEC.md:111-114`).

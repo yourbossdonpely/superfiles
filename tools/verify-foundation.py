@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Verify the Super Files by Dom Pelley foundation documents.
+"""Verify the Super Files by Don PELY foundation documents.
 
 Checks (the one thing that must not break for this foundation):
 - README names the project and its GPL-3.0 license and upstream attribution
 - LICENSE is intact GPL-3.0 text
 - NOTICE retains the upstream MIT copyright (Cristian Pufu) and the
-  Dom Pelley GPL-3.0 copyright
+  Don PELY GPL-3.0 copyright
 - docs/PORTING_PLAN.md covers Windows, macOS, Linux, Electron, Tauri
 - tools/ contains the documented helper scripts
 
@@ -31,10 +31,12 @@ def read(rel):
 
 readme = read("README.md")
 check("README exists", bool(readme))
-check("README title is Super Files by Dom Pelley",
-      readme.startswith("# Super Files by Dom Pelley"))
+check("README title is Super Files by Don PELY",
+      readme.startswith("# Super Files by Don PELY"))
 check("README states GPL-3.0", "GPL-3.0" in readme)
 check("README attributes upstream Cristian Pufu", "Cristian Pufu" in readme)
+check("author name is Don PELY (owner correction 2026-12-23)",
+      "Don PELY" in readme and "Dom Pelley" not in readme)
 check("README mentions Windows, macOS and Linux",
       all(w in readme for w in ("Windows", "macOS", "Linux")))
 
@@ -47,7 +49,7 @@ check("LICENSE text is complete", "END OF TERMS AND CONDITIONS" in license_text)
 notice = read("NOTICE.md")
 check("NOTICE retains upstream MIT copyright",
       "Copyright (c) 2026 Cristian Pufu" in notice and "MIT License" in notice)
-check("NOTICE carries Dom Pelley copyright", "Copyright © 2026 Dom Pelley" in notice)
+check("NOTICE carries Don PELY copyright", "Copyright © 2026 Don PELY" in notice)
 
 plan = read("docs/PORTING_PLAN.md")
 check("PORTING_PLAN exists", bool(plan))
@@ -64,7 +66,7 @@ for rel in ("tools/check-env.ps1", "tools/clone-upstream.ps1",
 
 pkg = read("package.json")
 check("package.json is Super Files (Tauri scripts)",
-      '"super-files-by-dom-pelley"' in pkg and "tauri build" in pkg)
+      '"super-files-by-don-pely"' in pkg and "tauri build" in pkg)
 cargo = read("src-tauri/Cargo.toml")
 check("Cargo project depends on tauri + trash (Rust core)",
       "tauri" in cargo and "trash" in cargo)

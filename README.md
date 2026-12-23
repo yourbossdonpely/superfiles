@@ -1,12 +1,12 @@
-# Super Files by Dom Pelley
+# Super Files by Don PELY
 
 **A fast, keyboard-first file manager for Windows, macOS, and Linux — with the same macOS-style design on every platform.**
 
-Super Files by Dom Pelley aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
+Super Files by Don PELY aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
 
 > **Status: v0.1.0 in progress — Phase 1 core slice written** (Rust/Tauri backend + full macOS-style UI, see [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
 
-- License: **GNU GPL-3.0** — © 2026 Dom Pelley (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
+- License: **GNU GPL-3.0** — © 2026 Don PELY (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
 - Platforms: **Windows · macOS · Linux**
 - Origin: rebuilt and renamed from the free-software macOS file manager [Strata Files](https://github.com/cristipufu/strata-files) by Cristian Pufu (MIT), with attribution retained
 
@@ -48,7 +48,7 @@ The rebuild targets feature-for-feature parity with the original macOS app. Stat
 
 ## Origin and attribution
 
-Super Files by Dom Pelley is a renamed, relicensed rebuild based on [Strata Files](https://github.com/cristipufu/strata-files) by **Cristian Pufu**, published under the MIT License. That attribution and the MIT notice are retained in [NOTICE.md](NOTICE.md) and must stay in any distribution. All new work in this repository is © 2026 Dom Pelley and is licensed under GPL-3.0. Super Files is not affiliated with or endorsed by the original project or by Apple.
+Super Files by Don PELY is a renamed, relicensed rebuild based on [Strata Files](https://github.com/cristipufu/strata-files) by **Cristian Pufu**, published under the MIT License. That attribution and the MIT notice are retained in [NOTICE.md](NOTICE.md) and must stay in any distribution. All new work in this repository is © 2026 Don PELY and is licensed under GPL-3.0. Super Files is not affiliated with or endorsed by the original project or by Apple.
 
 ## Build from source
 
@@ -86,7 +86,7 @@ Stack: **Tauri 2 + Rust** for everything that touches files (listing, sizes, sea
 
 ## License
 
-Super Files by Dom Pelley (new work) is free software under the **GNU General Public License v3.0** — see [LICENSE](LICENSE). Upstream-derived material remains under its original MIT terms — see [NOTICE.md](NOTICE.md). This program is distributed without any warranty.
+Super Files by Don PELY (new work) is free software under the **GNU General Public License v3.0** — see [LICENSE](LICENSE). Upstream-derived material remains under its original MIT terms — see [NOTICE.md](NOTICE.md). This program is distributed without any warranty.
 
 ## Contributing
 
@@ -94,4 +94,4 @@ Issues and pull requests are welcome once the first core slice is up. Until then
 
 ---
 
-Author and maintainer: **Dom Pelley**
+Author and maintainer: **Don PELY**

@@ -167,7 +167,7 @@ def payload_for(path, label):
         doc = {
             "name": path.name,
             "indexLabel": label,
-            "fixture": "Super Files by Dom Pelley",
+            "fixture": "Super Files by Don PELY",
             "generatedBy": "tools/make-fixture.py",
             "seed": hashlib.sha256(label.encode("utf-8")).hexdigest()[:16],
         }

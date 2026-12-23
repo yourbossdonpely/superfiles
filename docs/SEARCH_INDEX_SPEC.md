@@ -1,4 +1,4 @@
-# Search index spec (Phase 2) — Super Files by Dom Pelley
+# Search index spec (Phase 2) — Super Files by Don PELY
 
 Design for porting upstream Strata Files' instant search one-to-one into the
 Rust backend. Phase 1 ships only the filename walk:
