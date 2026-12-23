@@ -379,6 +379,7 @@ async function loadCurrent() {
   }
   if (token !== S.navId) return;
   S.entries = entries;
+  syncActiveTabPath();
   if (S.view === "columns") {
     S.columns = [{ path, entries, width: 230 }];
     S.activeCol = 0;
@@ -1111,7 +1112,9 @@ function renderStatus() {
     note.textContent = "Type at least 2 characters to search all files in Home.";
   } else if (S.searchMode === "all" && S.searchResults) {
     note.hidden = false;
-    note.textContent = `Search results for “${S.searchQuery}” across Home — filename search.${S.searchResults.length >= 500 ? " Showing the first 500 (cap) — refine your search to narrow results." : ""} Press Esc to return to ${baseName(S.path)}.`;
+    const base = indexState === "ready" ? "indexed search" : "filename search (index building — walk fallback)";
+    const chips = (S.searchChips && S.searchChips.length) ? " · " + S.searchChips.join(" · ") : "";
+    note.textContent = `Search results for “${S.searchQuery}”${chips} — ${base} (${S.searchResults.length} shown).${S.searchResults.length >= 500 ? " Showing the first 500 (cap) — refine your search." : ""} Press Esc to return to ${baseName(S.path)}.`;
   } else note.hidden = true;
 }
 
@@ -1538,6 +1541,29 @@ async function trashEntries(entries) {
 
 /* ---------------- search ---------------- */
 let searchSeq = 0, searchTimer = null;
+let indexState = "idle"; // idle | building | ready | error (from search_index_status)
+let indexEntries = 0;
+async function refreshIndexStatus() {
+  try {
+    const st = await invoke("search_index_status");
+    indexState = st.state;
+    indexEntries = st.entries || 0;
+  } catch (e) { indexState = "idle"; }
+  return indexState;
+}
+async function ensureIndex() {
+  await refreshIndexStatus();
+  if (indexState === "ready" && indexEntries > 0) return true;
+  if (indexState === "building") return false;
+  try {
+    const st = await invoke("build_search_index", { exclusions: [] });
+    indexState = st.state;
+    indexEntries = st.entries || 0;
+    return indexState === "ready";
+  } catch (e) {
+    return false;
+  }
+}
 function onSearchInput() {
   clearTimeout(searchTimer);
   const q = $("search").value.trim();
@@ -1545,11 +1571,22 @@ function onSearchInput() {
   searchTimer = setTimeout(async () => {
     const seq = ++searchSeq;
     if (S.searchMode === "all") {
-      if (q.length < 2 || !S.home) { S.searchResults = null; renderAll(); return; }
+      if (q.length < 1 || !S.home) { S.searchResults = null; renderAll(); return; }
       try {
-        const res = await invoke("search_names", { root: S.home, query: q, limit: 500 });
+        const useIndex = await ensureIndex();
         if (seq !== searchSeq) return;
-        S.searchResults = res;
+        if (useIndex) {
+          const res = await invoke("search_index", { query: q, limit: 500 });
+          if (seq !== searchSeq) return;
+          S.searchResults = (res.hits || []).map((h) => h.entry);
+          S.searchResults.forEach((e) => { if (e.is_dir && e.size != null) S.sizes.set(e.path, e.size); });
+          S.searchChips = res.chips || [];
+        } else {
+          const res = await invoke("search_names", { root: S.home, query: q, limit: 500 });
+          if (seq !== searchSeq) return;
+          S.searchResults = res;
+          S.searchChips = [];
+        }
         S.selection.clear();
         renderAll();
       } catch (e) { if (seq === searchSeq) toast(String(e), true); }
@@ -1692,6 +1729,9 @@ $("gal-strip")?.addEventListener("dblclick", (ev) => {
 $("grid-view").addEventListener("click", (ev) => { const e = rowEntryFromEvent(ev); if (e) handleRowClick(e, ev); });
 $("grid-view").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true); });
 window.addEventListener("resize", () => { if (S.view === "disk") renderDisk(); if (S.view === "list") renderListWindow(); });
+$("btn-dual")?.addEventListener("click", () => toggleDualPane());
+$("content")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 0) activateSide(0); });
+$("content-2")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 1) activateSide(1); });
 $("btn-back").addEventListener("click", goBack);
 $("btn-forward").addEventListener("click", goForward);
 // View buttons use [data-view] wiring (see setView listeners above).
@@ -1892,6 +1932,12 @@ async function runPaletteSelection() {
     else openEntry(entry);
   }
 }
+function cycleTab(dir) {
+  const s = W.sides[W.activeSide];
+  if (s.tabs.length <= 1) return;
+  const next = (s.shown + dir + s.tabs.length) % s.tabs.length;
+  focusTab(W.activeSide, next);
+}
 function viewOptionsModal() {
   return new Promise((resolve) => {
     closeModal._resolve = resolve;
@@ -2015,7 +2061,20 @@ document.addEventListener("keydown", (ev) => {
     return;
   }
   if (mod && ev.key === "j") { ev.preventDefault(); viewOptionsModal(); return; }
-  if (mod && ev.key === "\\") { ev.preventDefault(); toast("Dual Pane arrives in Phase 2 (pane refactor in progress)."); return; }
+  if (mod && ev.key === "\\") { ev.preventDefault(); toggleDualPane(); return; }
+  if (mod && ev.altKey && ev.key === "\\") { ev.preventDefault(); if (W.dual) activateSide(1 - W.activeSide); return; }
+  if (mod && ev.key.toLowerCase() === "t") { ev.preventDefault(); newTab(W.activeSide); return; }
+  if (mod && ev.key.toLowerCase() === "w") {
+    ev.preventDefault();
+    if (ev.shiftKey) { invoke("win_close").catch(() => {}); return; }
+    const s = W.sides[W.activeSide];
+    if (s.tabs.length > 1) closeTab(W.activeSide, s.shown);
+    else toast("Close the window with the traffic-light button.");
+    return;
+  }
+  if (mod && ev.shiftKey && ev.key === "]") { ev.preventDefault(); cycleTab(1); return; }
+  if (mod && ev.shiftKey && ev.key === "[") { ev.preventDefault(); cycleTab(-1); return; }
+  if (ev.ctrlKey && ev.key === "Tab") { ev.preventDefault(); cycleTab(ev.shiftKey ? -1 : 1); return; }
   if (ev.altKey && ev.key === "ArrowLeft") { ev.preventDefault(); goBack(); return; }
   if (ev.altKey && ev.key === "ArrowRight") { ev.preventDefault(); goForward(); return; }
   if (ev.altKey && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
@@ -2117,6 +2176,255 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+/* ---------------- dual pane + tabs (pane-level snapshot model) ----------------
+   The live browsing state stays in the global S (active pane). Each side stores a
+   snapshot {path, view, sortKey, sortDir, selection, past, future} so switching
+   panes/tabs is exact without duplicating the whole render tree. Tab strips show
+   when any side has >1 tab (upstream showsTabStrips). */
+const LS_SESSION = "sf-session-v1";
+const W = {
+  dual: false,
+  activeSide: 0,
+  sides: [
+    { tabs: [], shown: 0 },
+    { tabs: [], shown: 0 },
+  ],
+};
+function sideSnap(side) {
+  const t = W.sides[side].tabs[W.sides[side].shown];
+  return t || { path: S.path };
+}
+function snapshotSide(side) {
+  W.sides[side].tabs[W.sides[side].shown] = {
+    path: S.path, view: S.view, sortKey: S.sortKey, sortDir: S.sortDir,
+    selection: [...S.selection], past: [...S.past], future: [...S.future],
+  };
+}
+function ensureTab(side) {
+  if (!W.sides[side].tabs.length) W.sides[side].tabs.push({ path: S.home || S.path });
+  if (W.sides[side].shown >= W.sides[side].tabs.length) W.sides[side].shown = 0;
+}
+function saveSession() {
+  try {
+    snapshotSide(W.activeSide);
+    const data = {
+      v: 1, dual: W.dual, activeSide: W.activeSide,
+      sides: W.sides.map((s) => ({ shown: s.shown, tabs: s.tabs.slice(0, 20).map((t) => ({ path: t.path, view: t.view || "list", sortKey: t.sortKey || "name", sortDir: t.sortDir || 1, past: (t.past || []).slice(-100), future: (t.future || []).slice(-100) })) })),
+    };
+    localStorage.setItem(LS_SESSION, JSON.stringify(data));
+  } catch (e) { /* session just doesn't persist */ }
+}
+let sessionTimer = null;
+function scheduleSaveSession() {
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(saveSession, 300);
+}
+window.addEventListener("beforeunload", saveSession);
+function restoreSession() {
+  const raw = localStorage.getItem(LS_SESSION);
+  if (!raw) return;
+  const data = JSON.parse(raw);
+  if (!data || data.v !== 1 || !Array.isArray(data.sides)) return;
+  W.dual = !!data.dual;
+  W.activeSide = data.activeSide === 1 ? 1 : 0;
+  data.sides.forEach((s, i) => {
+    if (i > 1) return;
+    W.sides[i].tabs = (s.tabs || []).filter((t) => t && typeof t.path === "string" && t.path).slice(0, 20);
+    W.sides[i].shown = Math.max(0, Math.min(Math.max(0, W.sides[i].tabs.length - 1), s.shown || 0));
+  });
+  // Seed the active pane from its saved tab (path adopted at init navigation below).
+  const active = W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown];
+  if (active && active.path) { S._sessionPath = active.path; S.sessionTab = active; }
+}
+function showsTabStrips() {
+  return W.sides.some((s) => s.tabs.length > 1);
+}
+function renderTabStrips() {
+  const show = showsTabStrips();
+  [0, 1].forEach((side) => {
+    const el = $("tabstrip-" + side);
+    if (!el) return;
+    el.hidden = !show || (side === 1 && !W.dual);
+    if (el.hidden) return;
+    el.innerHTML = "";
+    W.sides[side].tabs.forEach((t, i) => {
+      const b = document.createElement("button");
+      b.className = "tab-item" + (i === W.sides[side].shown ? " active" : "");
+      const nm = document.createElement("span"); nm.className = "tab-name"; nm.textContent = baseName(t.path || S.path);
+      b.appendChild(nm);
+      if (W.sides[side].tabs.length > 1) {
+        const x = document.createElement("span"); x.className = "tab-x"; x.textContent = "×"; x.title = "Close tab";
+        x.addEventListener("click", (ev) => { ev.stopPropagation(); closeTab(side, i); });
+        b.appendChild(x);
+      }
+      b.addEventListener("click", () => focusTab(side, i));
+      b.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { label: "Close Tab", action: () => closeTab(side, i) },
+          { label: "Close Other Tabs", action: () => closeOtherTabs(side, i) },
+          { label: "Move Tab to Other Pane", action: () => moveTabToOtherPane(side, i) },
+        ]);
+      });
+      el.appendChild(b);
+    });
+    const plus = document.createElement("button");
+    plus.className = "tab-plus"; plus.textContent = "+"; plus.title = "New Tab (" + MOD + "+T)";
+    plus.addEventListener("click", () => newTab(side));
+    el.appendChild(plus);
+  });
+  document.body.classList.toggle("dual-on", W.dual);
+  document.body.classList.toggle("tabs-on", show);
+  const splitter = $("pane-splitter");
+  if (splitter) splitter.hidden = !W.dual;
+  const second = $("content-2");
+  if (second) second.hidden = !W.dual;
+  $("btn-dual")?.setAttribute("aria-pressed", String(W.dual));
+}
+async function activateSide(side) {
+  if (!W.dual && side !== 0) return;
+  if (side === W.activeSide) { renderTabStrips(); return; }
+  snapshotSide(W.activeSide);
+  W.activeSide = side;
+  ensureTab(side);
+  const tab = W.sides[side].tabs[W.sides[side].shown];
+  S.past = [...(tab.past || [])];
+  S.future = [...(tab.future || [])];
+  if (tab.path && tab.path !== S.path) {
+    await navigate(tab.path, false);
+  } else {
+    S.view = tab.view || S.view;
+    S.sortKey = tab.sortKey || S.sortKey;
+    S.sortDir = tab.sortDir || S.sortDir;
+    S.selection = new Set(tab.selection || []);
+    renderAll(); renderInspector();
+  }
+  if (tab.view && tab.view !== S.view) await setView(tab.view, false);
+  else renderAll();
+  renderTabStrips();
+  updateChrome();
+  scheduleSaveSession();
+}
+function focusTab(side, idx) {
+  if (idx < 0 || idx >= W.sides[side].tabs.length) return;
+  if (side !== W.activeSide) {
+    snapshotSide(W.activeSide);
+    W.activeSide = side;
+  } else {
+    snapshotSide(side);
+  }
+  W.sides[side].shown = idx;
+  const tab = W.sides[side].tabs[idx];
+  S.past = [...(tab.past || [])];
+  S.future = [...(tab.future || [])];
+  if (tab.path && tab.path !== S.path) navigate(tab.path, false).then(() => renderTabStrips());
+  else { S.selection = new Set(tab.selection || []); renderAll(); renderInspector(); renderTabStrips(); }
+  scheduleSaveSession();
+}
+async function showTabPath(side, idx) {
+  snapshotSide(W.activeSide);
+  W.activeSide = side;
+  W.sides[side].shown = idx;
+  const tab = W.sides[side].tabs[idx];
+  S.past = [...(tab.past || [])];
+  S.future = [...(tab.future || [])];
+  if (tab.path && tab.path !== S.path) await navigate(tab.path, false);
+  renderTabStrips();
+  scheduleSaveSession();
+}
+function newTab(side, atPath) {
+  ensureTab(side);
+  const idx = W.sides[side].shown + 1;
+  const path = atPath || S.path;
+  W.sides[side].tabs.splice(idx, 0, { path, view: S.view, sortKey: S.sortKey, sortDir: S.sortDir, selection: [], past: [...S.past], future: [] });
+  showTabPath(side, idx);
+}
+function closeTab(side, idx) {
+  const s = W.sides[side];
+  if (s.tabs.length <= 1) { toast("Can't close the last tab."); return; }
+  const wasActive = side === W.activeSide && idx === s.shown;
+  s.tabs.splice(idx, 1);
+  if (idx < s.shown) s.shown -= 1;
+  else if (idx === s.shown) s.shown = Math.min(idx, s.tabs.length - 1);
+  if (wasActive) showTabPath(side, s.shown);
+  else { renderTabStrips(); scheduleSaveSession(); }
+}
+function closeOtherTabs(side, keepIdx) {
+  const s = W.sides[side];
+  const keep = s.tabs[keepIdx];
+  s.tabs = [keep];
+  s.shown = 0;
+  if (side === W.activeSide) showTabPath(side, 0);
+  else { renderTabStrips(); scheduleSaveSession(); }
+}
+async function moveTabToOtherPane(side, idx) {
+  const other = 1 - side;
+  if (!W.dual) { toast("Dual Pane is off — press " + MOD + "\\ first."); return; }
+  const s = W.sides[side];
+  if (s.tabs.length <= 1) { toast("Can't move the only tab."); return; }
+  const [moved] = s.tabs.splice(idx, 1);
+  if (idx < s.shown) s.shown -= 1;
+  else if (idx === s.shown) s.shown = Math.min(idx, s.tabs.length - 1);
+  const dest = W.sides[other];
+  dest.tabs.push(moved);
+  if (idx === (W.sides[side].shown + 1) || side === W.activeSide) {
+    await showTabPath(other, dest.tabs.length - 1);
+  } else {
+    renderTabStrips();
+    scheduleSaveSession();
+  }
+}
+async function toggleDualPane() {
+  if (!W.dual) {
+    snapshotSide(W.activeSide);
+    ensureTab(1);
+    if (!W.sides[1].tabs.length || !W.sides[1].tabs[0].path) {
+      W.sides[1].tabs[0] = { path: S.path, view: S.view, sortKey: S.sortKey, sortDir: S.sortDir, past: [], future: [] };
+    }
+    W.dual = true;
+    document.body.classList.add("dual-on");
+    renderTabStrips();
+    renderSecondPanePlaceholder();
+    toast("Dual Pane on — click the other side to activate it.");
+  } else {
+    await activateSide(0);
+    W.dual = false;
+    document.body.classList.remove("dual-on");
+    renderTabStrips();
+    const second = $("content-2");
+    if (second) second.innerHTML = "";
+  }
+  scheduleSaveSession();
+}
+function renderSecondPanePlaceholder() {
+  const second = $("content-2");
+  if (!second || !W.dual) return;
+  const tab = W.sides[1].tabs[W.sides[1].shown] || {};
+  second.innerHTML = "";
+  const head = document.createElement("div"); head.className = "pane2-head";
+  head.textContent = baseName(tab.path || S.path);
+  const hint = document.createElement("div"); hint.className = "insp-empty";
+  hint.innerHTML = "Second pane" + (W.activeSide === 1 ? "" : "<br>Click here to activate this pane") + "<br><span style=\"font-size:12px\">F5/F6 copy &amp; move to the other pane lands with the transfer queue (Phase 3).</span>";
+  second.append(head, hint);
+  second.onclick = () => { if (W.activeSide !== 1) activateSide(1); };
+}
+function syncActiveTabPath() {
+  ensureTab(W.activeSide);
+  W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown] = {
+    ...(W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown] || {}),
+    path: S.path, view: S.view,
+  };
+  renderTabStrips();
+  scheduleSaveSession();
+}
+/* Tab index math helpers (pure, unit-testable in spirit) */
+function shownAfterClosing(shown, closed, newCount) {
+  if (newCount <= 0) return 0;
+  if (closed < shown) return shown - 1;
+  if (closed === shown) return Math.min(closed, newCount - 1);
+  return shown;
+}
+
 /* ---------------- init ---------------- */
 (async function init() {
   initPrefsLoad();
@@ -2131,6 +2439,9 @@ document.addEventListener("keydown", (ev) => {
   S.home = homePlace ? homePlace.path : "";
   S.trashPaths = S.places.filter((p) => p.kind === "trash").map((p) => p.path);
   renderSidebar();
+  refreshIndexStatus();
+  // Dual pane session restore (sf-session-v1): restore saved layout/paths if present.
+  try { restoreSession(); } catch (e) { /* fresh session */ }
   // Windows drives arrive separately so a dead network drive can't stall first paint.
   invoke("get_drives").then((drives) => {
     if (drives && drives.length) {
@@ -2145,9 +2456,14 @@ document.addEventListener("keydown", (ev) => {
   try { startView = await invoke("initial_view"); } catch (e) { /* ignore */ }
   if (startView && VIEW_KEYS.includes(startView)) S.view = startView;
   updateMaximized();
+  ensureTab(W.activeSide);
+  W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown] = { path: (S._sessionPath || S.home || S.path || ""), view: S.view, sortKey: S.sortKey, sortDir: S.sortDir, past: [], future: [] };
   if (start) await navigate(start, false);
+  else if (S._sessionPath) await navigate(S._sessionPath, false);
   else if (S.home) await navigate(S.home, false);
   else showState("error", "No home folder found", "Super Files could not determine your home directory.", true);
+  renderTabStrips();
+  if (W.dual) renderSecondPanePlaceholder();
   if (S.view === "columns") await setView("columns", false);
   else if (S.view === "disk") await setView("disk", false);
   else if (S.view === "gallery") await setView("gallery", false);

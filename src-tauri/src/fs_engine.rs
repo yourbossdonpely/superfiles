@@ -12,6 +12,27 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+/// Format a byte count the way the UI does (also used for search filter chips).
+pub fn format_bytes_pub(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{} bytes", bytes);
+    }
+    let units = ["KB", "MB", "GB", "TB", "PB"];
+    let mut v = bytes as f64;
+    let mut i = 0usize;
+    while v >= 1024.0 && i < units.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} bytes", bytes)
+    } else {
+        let s = format!("{:.1}", v);
+        let s = s.trim_end_matches(".0");
+        format!("{} {}", s, units[i - 1])
+    }
+}
+
 /// One filesystem entry, as shown in a folder listing or search result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {

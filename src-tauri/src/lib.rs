@@ -1,6 +1,7 @@
 // Super Files by Don PELY — Tauri command layer over the Rust filesystem engine.
 // Every command that can walk a large tree runs in spawn_blocking so the UI never waits on disk.
 pub mod fs_engine;
+pub mod search_index;
 
 use fs_engine::Entry;
 use serde::Serialize;
@@ -279,6 +280,25 @@ fn read_text_inner(path: &str, max_bytes: u64) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn search_index(query: String, limit: usize) -> Result<search_index::SearchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || search_index::search_index(&query, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn search_index_status() -> Result<search_index::IndexStatus, String> {
+    Ok(search_index::status())
+}
+
+#[tauri::command]
+async fn build_search_index(exclusions: Vec<String>) -> Result<search_index::IndexStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || search_index::build_index(exclusions))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn win_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
@@ -309,6 +329,9 @@ pub fn run() {
             win_close,
             win_minimize,
             win_toggle_maximize,
+            search_index,
+            search_index_status,
+            build_search_index,
             list_dir,
             entry_info,
             dir_size,
