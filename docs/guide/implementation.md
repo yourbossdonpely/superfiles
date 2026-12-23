@@ -46,13 +46,13 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 
 | ID | Feature | Status | Upstream source | Our code | Evidence / notes |
 |---|---|---|---|---|---|
-| IMP-040 | Instant search index (name+metadata) | Partial | `Index/FileIndex`, `IndexStore` | `src-tauri/src/search_index.rs` | SQLite FTS5 trigram; scanner noise rules; watcher/incremental pending (IMP-041) |
+| IMP-040 | Instant search index (name+metadata) | Partial | `Index/FileIndex`, `IndexStore` | `src-tauri/src/search_index.rs` | SQLite FTS5 trigram; scanner noise rules; UI wired with walk fallback; watcher/incremental pending (IMP-041) |
 | IMP-041 | Index watcher + reconcile + encryption | Not started | `IndexWorker`, `IndexPersistence` | — | notify crate phase; SQLCipher later phase per spec |
 | IMP-042 | Query syntax + scoring | Partial | `Index/IndexSearch`, `NaturalQuery` | `search_index.rs` parse_query/scoring | Filters/scoring ported; plain-English interpreter subset pending |
 | IMP-043 | Saved/live searches, Large Files, Duplicates | Not started | `Model/SavedSearches`, `Index/DuplicateFinder` | sidebar placeholders only | Phase 2 after index watcher |
 | IMP-044 | Command palette (⌘K) | Partial | `Palette/` | `ui/app.js` openPalette | Folder/command jump works; Dock search box = macOS-only (honest gap) |
-| IMP-045 | Copy queue (pause/resume/conflicts/verify) | Not started | `Queue/Transfer*`, `Transfers/` | design: `docs/COPY_QUEUE_SPEC.md` | Phase 3; 38 safety tests specified |
-| IMP-046 | History / undo / redo journal | Not started | `Model/OperationLog`, `FileIdentity` | design in COPY_QUEUE_SPEC | Phase 3; identity conversion rules researched |
+| IMP-045 | Copy queue (pause/resume/conflicts/verify) | Partial | `Queue/Transfer*`, `Transfers/` | `src-tauri/src/transfer.rs` plan_copy/execute_plan, `copy_paths` command, F5/F6 UI | Preflight-all-or-nothing + verify + move semantics tested (CQ-01/04/05/06 subset, 18 tests green); queue UI (pause/resume/conflict sheet) pending |
+| IMP-046 | History / undo / redo journal | Partial | `Model/OperationLog`, `FileIdentity` | `transfer.rs` JournalEntry/append_journal/load_journal | Append-only JSONL + corrupt-tail tolerance tested; undo/redo execution pending |
 | IMP-047 | Batch rename | Not started | `BrowserRename` | — | Phase 3 |
 | IMP-048 | Archives browse/extract | Not started | `Archives/`, `CArchive*` | placeholder note in preview | Phase 3 (Rust zip/tar/7z) |
 | IMP-049 | Previews: text/code/Markdown/JSON | Partial | `Previews/CodePreviewView`, `Markdown*` | `ui/app.js` previewContent/renderMarkdown | Plain/code text + basic MD render; syntax highlighting pending |
@@ -77,5 +77,9 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 1. **No commit without a ledger update** when behavior/code changes: update the feature row (status, code path, evidence) in the same commit. `tools/verify-foundation.py` checks this file exists and contains the gate.
 2. **Every unimplemented item gets a GitHub issue** once the remote exists (IMP-092): issue title = `IMP-### — <feature>`, body links this row + upstream source. Until then the row itself is the issue record; do not delete rows when issues are created — append the issue number/link.
 3. **Work the backlog in ID order within each phase** (100x pipeline: core → build → depth → polish → must-not-break → review → ship). Heavy jobs spawn sub-agents per `docs/RUNBOOK.md` §1; each sub-agent task references its IMP IDs.
-4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 2, Partial 41, Not started 115 as of 2026-12-23 — recompute after each phase and update this line + the checklist together.
+4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 2, Partial 41, Not started 115 as of 2026-12-23 (checklist rows are updated per phase; recount after each phase and update this line + the checklist together). Ledger rows IMP-001…094 are the implementation backlog; checklist rows map to them 1:many.
+
+Progress log:
+- 2026-12-23 Phase 2 core: five views, search index, dual pane/tabs, palette (commits `687b407`, `10e71c9`, `3a631de`)
+- 2026-12-23 Phase 3 seam: transfer engine + journal (IMP-045/046 Partial), F5/F6 transfer UI, 18/18 Rust tests
 5. Apple-only features with no Windows/Linux equivalent are listed in `docs/PARITY_CHECKLIST.md` “honest gaps” and marked dropped-with-reason here, never silently omitted.

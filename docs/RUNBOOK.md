@@ -51,7 +51,7 @@ Before starting any job beyond a trivial one-line edit, classify it **Heavy** or
 - `src-tauri/src/fs_engine.rs` — Rust filesystem core (list, sizes, search walk, create/rename/trash planning) with unit tests; `src-tauri/src/lib.rs` — Tauri commands. All file-mutating paths need headless tests in the same commit (upstream `AGENTS.md` rule, adopted here).
 - `ui/` — the single HTML/CSS/JS UI drawn identically on Windows/macOS/Linux; `ui/themes.json` — 18 palettes extracted from upstream source.
 - `tools/` — **every** working tool lives here (see `tools/README.md`): env check, upstream clone, GPL fetch, fixture generator, icon generator, benchmarks, Windows smoke/screenshot, foundation verifier.
-- Specs before code for each phase: `docs/DESIGN_SPEC.md`, `docs/VIEWS_SPEC.md`, `docs/SEARCH_INDEX_SPEC.md`, `docs/COPY_QUEUE_SPEC.md`; gates in `docs/QA_GATES.md`; plan in `docs/PORTING_PLAN.md`.
+- Specs before code for each phase: `docs/DESIGN_SPEC.md`, `docs/VIEWS_SPEC.md`, `docs/SEARCH_INDEX_SPEC.md`, `docs/COPY_QUEUE_SPEC.md`; gates in `docs/QA_GATES.md`; plan in `docs/PORTING_PLAN.md`; **implementation ledger (hard gate, updated in the same commit as code): `docs/guide/implementation.md`** — also update `docs/PARITY_CHECKLIST.md` counts/statuses when features move.
 
 ## 3. Standard commands
 

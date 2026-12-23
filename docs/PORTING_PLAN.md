@@ -136,11 +136,8 @@ says so plainly per release.
   Independent judge review: docs/JUDGE_PHASE1.md (verdict NO at 0cb8b16;
   blockers B2–B8 fixed in the following commit, B1 remaining only for
   macOS/Linux CI, which needs a pushed remote + tag to run).
-- **Phase 2 — Find:** live folder sizes, disk-usage treemap, search index +
-  search UI, command palette, dual pane, basic previews (text/image/MD/JSON).
-- **Phase 3 — Files safely:** copy queue with pause/resume and conflict
-  review, history/undo journal, batch rename, archive browse/extract,
-  PDF/media previews.
+- **Phase 2 — Find (largely landed 2026-12-23):** live folder sizes, disk-usage treemap, search index (SQLite FTS, `search_index.rs`) + search UI, command palette, dual pane (active-swap + live second-pane list), tabs + session, basic previews (text/image/MD/JSON). Remaining: index watcher, plain-English interpreter, dual-pane simultaneous hosts. Tracked row-by-row in `docs/guide/implementation.md`.
+- **Phase 3 — Files safely (seam landed 2026-12-23, queue UI pending):** Rust transfer engine (`transfer.rs`: preflight-all-or-nothing, verify, move semantics, append-only journal) + F5/F6 dual-pane transfer UI; remaining: queue panel/pause/conflict sheet, undo/redo execution, batch rename, archive browse/extract, PDF.js previews.
 - **Phase 4 — Polish:** all five views perfected, 17 themes, localization
   import, Git status, keyboard-first pass, screenshot parity check against
   upstream `docs/screenshots/`.

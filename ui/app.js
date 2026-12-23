@@ -1938,6 +1938,35 @@ function cycleTab(dir) {
   const next = (s.shown + dir + s.tabs.length) % s.tabs.length;
   focusTab(W.activeSide, next);
 }
+async function transferToOtherPane(mode, presetSel, presetDest) {
+  const sel = presetSel || selectedEntries();
+  if (!sel.length) { toast("Select items first."); return; }
+  snapshotSide(W.activeSide);
+  const other = W.sides[1 - W.activeSide].tabs[W.sides[1 - W.activeSide].shown] || {};
+  const destDir = presetDest || other.path || S.path;
+  if (destDir === S.path) { toast("Both panes show the same folder."); return; }
+  const label = mode === "copy" ? "Copy" : "Move";
+  const ok = await confirmModal({
+    title: `${label} ${sel.length === 1 ? "“" + sel[0].name + "”" : sel.length + " items"}?`,
+    message: `To: ${destDir}\nNothing is overwritten — if a name already exists there, the whole operation stops before anything changes.`,
+    names: sel.map((e) => e.name),
+    confirmLabel: label,
+  });
+  if (!ok) return;
+  try {
+    const plan = await invoke("copy_paths", { sources: sel.map((e) => e.path), destDir, mode, verify: true });
+    toast(`${label === "Copy" ? "Copied" : "Moved"} ${plan.items.length} item${plan.items.length === 1 ? "" : "s"} to ${baseName(destDir)}`);
+    await loadCurrent();
+    renderSecondPane();
+  } catch (e) {
+    const msg = String(e);
+    if (msg.startsWith("PARTIAL::")) {
+      toast("Partially done — see details. Reloading both panes.", true);
+      await loadCurrent();
+      renderSecondPane();
+    } else toast(msg, true);
+  }
+}
 function viewOptionsModal() {
   return new Promise((resolve) => {
     closeModal._resolve = resolve;
@@ -2080,11 +2109,11 @@ document.addEventListener("keydown", (ev) => {
   if (ev.altKey && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (ev.key === "F5") {
     ev.preventDefault();
-    if (W.dual) { toast("Copy to other pane (F5) arrives with the transfer queue (Phase 3)."); }
+    if (W.dual) transferSelection("copy");
     else loadCurrent();
     return;
   }
-  if (ev.key === "F6") { ev.preventDefault(); toast(W.dual ? "Move to other pane (F6) arrives with the transfer queue (Phase 3)." : "Dual Pane is off — press " + MOD + "\\ first."); return; }
+  if (ev.key === "F6") { ev.preventDefault(); if (W.dual) transferSelection("move"); else toast("Dual Pane is off — press " + MOD + "\\ first."); return; }
   if (ev.key === "F2") { ev.preventDefault(); renameEntry(); return; }
   const qlOpen = !$("quicklook").hidden;
   if (qlOpen) {
@@ -2204,6 +2233,7 @@ function snapshotSide(side) {
   W.sides[side].tabs[W.sides[side].shown] = {
     path: S.path, view: S.view, sortKey: S.sortKey, sortDir: S.sortDir,
     selection: [...S.selection], past: [...S.past], future: [...S.future],
+    snap: snapPaneState(),
   };
 }
 function ensureTab(side) {
@@ -2294,6 +2324,7 @@ async function activateSide(side) {
   W.activeSide = side;
   ensureTab(side);
   const tab = W.sides[side].tabs[W.sides[side].shown];
+  if (tab.snap) restorePaneState(tab.snap);
   S.past = [...(tab.past || [])];
   S.future = [...(tab.future || [])];
   if (tab.path && tab.path !== S.path) {
@@ -2302,12 +2333,12 @@ async function activateSide(side) {
     S.view = tab.view || S.view;
     S.sortKey = tab.sortKey || S.sortKey;
     S.sortDir = tab.sortDir || S.sortDir;
-    S.selection = new Set(tab.selection || []);
     renderAll(); renderInspector();
   }
   if (tab.view && tab.view !== S.view) await setView(tab.view, false);
   else renderAll();
   renderTabStrips();
+  renderSecondPane();
   updateChrome();
   scheduleSaveSession();
 }
@@ -2402,27 +2433,97 @@ async function toggleDualPane() {
   }
   scheduleSaveSession();
 }
+const PANE_SNAP_KEYS = ["path","entries","rows","selection","anchor","focusIndex","past","future","view","sortKey","sortDir","expanded","children","sizes","columns","activeCol","colSel","galleryIdx","leadPath","diskData","diskState","diskSeq","filter","searchMode","searchResults","searchQuery","searchChips","navId","includeHidden"];
+function snapPaneState() {
+  const snap = {};
+  for (const k of PANE_SNAP_KEYS) {
+    const v = S[k];
+    if (v instanceof Set) snap[k] = new Set(v);
+    else if (v instanceof Map) snap[k] = new Map(v);
+    else if (Array.isArray(v)) snap[k] = [...v];
+    else snap[k] = v;
+  }
+  return snap;
+}
+function restorePaneState(snap) {
+  if (!snap) return;
+  for (const k of PANE_SNAP_KEYS) {
+    if (k in snap) S[k] = snap[k] instanceof Set ? new Set(snap[k]) : snap[k] instanceof Map ? new Map(snap[k]) : Array.isArray(snap[k]) ? [...snap[k]] : snap[k];
+  }
+}
+async function transferSelection(mode) {
+  const sel = selectedEntries();
+  if (!sel.length) { toast("Select items first."); return; }
+  const destDir = W.dual ? (W.sides[1 - W.activeSide].tabs[W.sides[1 - W.activeSide].shown]?.path || S.path) : S.path;
+  if (!W.dual || destDir === S.path) { toast("Open Dual Pane (⌘\\) and show a different folder on the other side first."); return; }
+  return transferToOtherPane(mode, sel, destDir);
+}
 async function renderSecondPane() {
   const second = $("content-2");
   if (!second || !W.dual) return;
-  const tab = W.sides[1].tabs[W.sides[1].shown] || sidesTab(1);
+  const tab = sidesTab(1);
   const path = tab.path || S.path;
-  second.innerHTML = "";
-  const head = document.createElement("div"); head.className = "pane2-head";
-  head.textContent = baseName(path);
-  second.appendChild(head);
-  const body = document.createElement("div"); body.className = "pane2-body";
-  body.textContent = "Loading…";
-  second.appendChild(body);
+  // Save active pane state, swap in side-1 snapshot, render into pane 2 host, swap back.
+  const activeSnap = snapPaneState();
+  const savedTab = { ...tab };
   try {
-    const kids = await invoke("list_dir", { path, includeHidden: S.includeHidden });
-    if (!W.dual) return;
-    W.sides[1].tabs[W.sides[1].shown] = { ...(tab || {}), path, entries: kids.slice(0, 400) };
-    paintSecondPaneList(kids);
+    if (savedTab.snap) restorePaneState(savedTab.snap);
+    else { S.path = path; S.entries = []; S.selection = new Set(); S.view = tab.view || "list"; }
+    second.innerHTML = "";
+    const head = document.createElement("div"); head.className = "pane2-head";
+    head.textContent = baseName(S.path);
+    const body = document.createElement("div"); body.className = "pane2-body";
+    body.textContent = "Loading…";
+    second.append(head, body);
+    let kids = S.entries && S.entries.length ? S.entries : null;
+    if (!kids) {
+      kids = await invoke("list_dir", { path: S.path, includeHidden: S.includeHidden });
+      S.entries = kids;
+    }
+    W.sides[1].tabs[W.sides[1].shown] = { ...savedTab, path: S.path, view: S.view, snap: snapPaneState() };
+    body.innerHTML = "";
+    const ordered = sortEntries(kids);
+    const isActiveSide = W.activeSide === 1;
+    for (const entry of ordered.slice(0, 400)) {
+      const row = document.createElement("div");
+      row.className = "colrow pane2-row" + (S.selection.has(entry.path) ? " selected" : "") + (isActiveSide ? "" : " inactive-row");
+      row.style.height = "26px";
+      row.dataset.path = entry.path;
+      const ic = document.createElement("span"); ic.className = "cicon";
+      if (category(entry) === "image") {
+        const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
+        img.style.width = "16px"; img.style.height = "16px"; img.style.objectFit = "cover"; img.style.borderRadius = "3px";
+        img.src = convertFileSrc(entry.path);
+        img.onerror = () => { ic.innerHTML = svgKind(entry, 16); };
+        ic.appendChild(img);
+      } else ic.innerHTML = svgKind(entry, 16);
+      const nm = document.createElement("span"); nm.className = "fname"; nm.textContent = displayName(entry); nm.title = entry.name;
+      const sz = document.createElement("span"); sz.className = "pane2-size";
+      sz.textContent = entry.is_dir ? (entry.child_count != null ? entry.child_count + " items" : (S.sizes.has(entry.path) ? formatSize(S.sizes.get(entry.path)) : "")) : formatSize(entry.size);
+      row.append(ic, nm, sz);
+      row.addEventListener("click", async () => {
+        if (W.activeSide !== 1) await activateSide(1);
+        selectOnly(entry.path);
+        renderAll(); renderInspector();
+        renderSecondPane();
+      });
+      row.addEventListener("dblclick", async () => {
+        if (W.activeSide !== 1) await activateSide(1);
+        openEntry(entry);
+      });
+      body.appendChild(row);
+    }
+    const foot = document.createElement("div"); foot.className = "pane2-foot";
+    foot.textContent = `${ordered.length} items · ${isActiveSide ? "active pane" : "click to activate"}`;
+    body.appendChild(foot);
   } catch (e) {
-    body.textContent = String(e);
+    const body = second.querySelector(".pane2-body");
+    if (body) body.textContent = String(e);
+  } finally {
+    restorePaneState(activeSnap);
   }
 }
+function paintSecondPaneList(kids) { this?.renderSecondPane?.(); }
 function sidesTab(side) {
   const s = W.sides[side];
   return (s.tabs[s.shown] || s.tabs[0] || {});

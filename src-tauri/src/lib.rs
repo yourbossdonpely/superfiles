@@ -2,6 +2,7 @@
 // Every command that can walk a large tree runs in spawn_blocking so the UI never waits on disk.
 pub mod fs_engine;
 pub mod search_index;
+pub mod transfer;
 
 use fs_engine::Entry;
 use serde::Serialize;
@@ -299,6 +300,31 @@ async fn build_search_index(exclusions: Vec<String>) -> Result<search_index::Ind
 }
 
 #[tauri::command]
+async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify: bool) -> Result<transfer::TransferPlan, String> {
+    let mode_enum = if mode == "move" { transfer::CopyMode::Move } else { transfer::CopyMode::Copy };
+    tauri::async_runtime::spawn_blocking(move || {
+        let bufs: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+        let plan = transfer::plan_copy(&bufs, Path::new(&dest_dir), &mode_enum)?;
+        let landed = transfer::execute_plan(&plan, verify)?;
+        let _ = landed;
+        let kind = if mode_enum == transfer::CopyMode::Move { "move" } else { "copy" };
+        let entry = transfer::JournalEntry {
+            id: format!("tf-{}", transfer::now_ms()),
+            ts_ms: transfer::now_ms(),
+            kind: kind.to_string(),
+            from: plan.items.iter().map(|i| i.source.clone()).collect(),
+            to: plan.items.iter().map(|i| i.dest.clone()).collect(),
+            undone: false,
+            recovery_deadline_ms: None,
+        };
+        let _ = transfer::append_journal(&entry);
+        Ok(plan)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn win_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
@@ -332,6 +358,7 @@ pub fn run() {
             search_index,
             search_index_status,
             build_search_index,
+            copy_paths,
             list_dir,
             entry_info,
             dir_size,
