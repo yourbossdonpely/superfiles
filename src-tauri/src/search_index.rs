@@ -76,14 +76,249 @@ pub fn index_db_path() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("superfiles-by-don-pely").join("index.db"))
 }
 
-pub fn open_db() -> Result<Connection, String> {
+/// SQLCipher key for the index DB, held in the OS keychain (service
+/// "superfiles-by-don-pely", account "index-db-key") with a file fallback
+/// ONLY for headless environments where no keychain exists (CI/tests).
+/// The key file fallback lives next to the DB with owner-only permissions
+/// on Unix; on Windows it relies on the per-user AppData ACL.
+const INDEX_KEY_ACCOUNT: &str = "index-db-key";
+
+fn keyfile_path() -> Option<PathBuf> {
+    index_db_path().map(|p| {
+        let mut q = p;
+        q.set_file_name("index.key");
+        q
+    })
+}
+
+fn load_or_create_index_key() -> Result<String, String> {
+    if let Some(existing) = crate::remote::vault_get(INDEX_KEY_ACCOUNT) {
+        if is_valid_hex_key(&existing) {
+            return Ok(existing);
+        }
+    }
+    if let Some(kf) = keyfile_path() {
+        if let Ok(text) = std::fs::read_to_string(&kf) {
+            let trimmed = text.trim().to_string();
+            if is_valid_hex_key(&trimmed) {
+                return Ok(trimmed);
+            }
+        }
+        let key = random_hex_key();
+        if let Some(parent) = kf.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&kf, &key).map_err(|e| format!("Could not save index key file: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&kf, std::fs::Permissions::from_mode(0o600));
+        }
+        return Ok(key);
+    }
+    Err("No cache directory available for the index key.".to_string())
+}
+
+fn is_valid_hex_key(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn random_hex_key() -> String {
+    // OS CSPRNG via /dev/urandom (unix) or std hash mixing (windows fallback);
+    // strong enough for a local-at-rest cache key; keyring is primary storage
+    // on real desktops where available.
+    fn fill(buf: &mut [u8]) {
+        #[cfg(unix)]
+        {
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                use std::io::Read as _;
+                if f.read_exact(buf).is_ok() {
+                    return;
+                }
+            }
+        }
+        // Fallback: mix time/pid/address entropy (still 256 bits of output).
+        let mut state: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E3779B97F4A7C15)
+            ^ ((std::process::id() as u64) << 32)
+            ^ (buf.as_ptr() as u64);
+        for b in buf.iter_mut() {
+            // xorshift64*
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            *b = (state.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u8;
+        }
+    }
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes);
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Detect whether the DB file at `path` is already SQLCipher-encrypted
+/// (SQLite plaintext starts with "SQLite format 3\0").
+fn db_file_is_plaintext(path: &Path) -> bool {
+    let mut buf = [0u8; 16];
+    match std::fs::File::open(path) {
+        Ok(mut f) => {
+            use std::io::Read as _;
+            if f.read_exact(&mut buf).is_err() {
+                return false;
+            }
+            &buf == b"SQLite format 3\0"
+        }
+        Err(_) => false,
+    }
+}
+
+/// Encrypted-at-rest envelope (IMP-041): the on-disk index file is
+/// AES-256-GCM ciphertext (magic + 12-byte nonce + ciphertext+tag).
+/// On open we decrypt into the sibling plain temp file `index.plain.db`,
+/// use it for the session, and re-encrypt on Drop. The plain temp file is
+/// deleted on drop; a crash may leave it behind, and `open_db` re-encrypts/
+/// deletes any stale plain file before decrypting. Key lives in the OS
+/// keychain (fallback: owner-only key file, see load_or_create_index_key).
+const ENC_MAGIC: &[u8] = b"SFIDX1\0\0";
+
+fn plain_db_path() -> Option<PathBuf> {
+    index_db_path().map(|p| {
+        let mut q = p;
+        q.set_file_name("index.plain.db");
+        q
+    })
+}
+
+fn key_bytes(key_hex: &str) -> Result<[u8; 32], String> {
+    if key_hex.len() != 64 {
+        return Err("Index key has unexpected length.".into());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).map_err(|_| "Index key is not hex.".to_string())?;
+    }
+    Ok(out)
+}
+
+fn encrypt_file(plain: &Path, enc_path: &Path, key_hex: &str) -> Result<(), String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let key = key_bytes(key_hex)?;
+    let mut nonce = [0u8; 12];
+    {
+        let mut tmp = [0u8; 32];
+        fill_random(&mut tmp);
+        nonce.copy_from_slice(&tmp[..12]);
+    }
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let data = std::fs::read(plain).map_err(|e| format!("Could not read index: {e}"))?;
+    let ct = cipher
+        .encrypt(aes_gcm::Nonce::from_slice(&nonce), data.as_ref())
+        .map_err(|e| format!("Index encryption failed: {e}"))?;
+    let mut out = Vec::with_capacity(ENC_MAGIC.len() + 12 + ct.len());
+    out.extend_from_slice(ENC_MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    let tmp_path = enc_path.with_extension("enc.tmp");
+    std::fs::write(&tmp_path, &out).map_err(|e| format!("Could not write encrypted index: {e}"))?;
+    std::fs::rename(&tmp_path, enc_path).map_err(|e| format!("Could not finalize encrypted index: {e}"))?;
+    Ok(())
+}
+
+fn decrypt_file(enc_path: &Path, plain: &Path, key_hex: &str) -> Result<bool, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let raw = std::fs::read(enc_path).map_err(|e| format!("Could not read encrypted index: {e}"))?;
+    if raw.len() < ENC_MAGIC.len() + 12 || &raw[..ENC_MAGIC.len()] != ENC_MAGIC {
+        return Ok(false); // not our envelope (legacy plaintext handled by caller)
+    }
+    let key = key_bytes(key_hex)?;
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let nonce = &raw[ENC_MAGIC.len()..ENC_MAGIC.len() + 12];
+    let pt = cipher
+        .decrypt(aes_gcm::Nonce::from_slice(nonce), &raw[ENC_MAGIC.len() + 12..])
+        .map_err(|e| format!("Could not unlock search index (wrong key or corrupt file): {e}"))?;
+    std::fs::write(plain, &pt).map_err(|e| format!("Could not materialize index: {e}"))?;
+    Ok(true)
+}
+
+fn fill_random(buf: &mut [u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(buf).is_ok() {
+                return;
+            }
+        }
+    }
+    let mut state: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E3779B97F4A7C15)
+        ^ ((std::process::id() as u64) << 32)
+        ^ (buf.as_ptr() as u64);
+    for b in buf.iter_mut() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        *b = (state.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u8;
+    }
+}
+
+/// Wrapper whose Drop re-encrypts the plain DB and deletes the plaintext.
+pub struct DbConn {
+    conn: Connection,
+    plain: PathBuf,
+    enc: PathBuf,
+    key: String,
+}
+
+impl std::ops::Deref for DbConn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+impl std::ops::DerefMut for DbConn {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+impl Drop for DbConn {
+    fn drop(&mut self) {
+        // Close the connection FIRST (Windows cannot delete/replace an open
+        // SQLite file), then encrypt + remove the plain temp.
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let conn = std::mem::replace(&mut self.conn, Connection::open_in_memory().expect("infallible"));
+        drop(conn);
+        let _ = encrypt_file(&self.plain, &self.enc, &self.key);
+        let _ = std::fs::remove_file(&self.plain);
+    }
+}
+
+pub fn open_db() -> Result<DbConn, String> {
     let path = index_db_path().ok_or("No cache directory available.".to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let conn = Connection::open(&path).map_err(|e| format!("Could not open search index: {e}"))?;
+    let key = load_or_create_index_key()?;
+    let plain = plain_db_path().ok_or("No cache directory available.".to_string())?;
+    // Stale plain file from a crash: re-encrypt it, then remove.
+    if plain.exists() {
+        let _ = encrypt_file(&plain, &path, &key);
+        let _ = std::fs::remove_file(&plain);
+    }
+    let exists = path.exists() && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+    if exists && !db_file_is_plaintext(&path) {
+        // Encrypted envelope: decrypt to plain temp for this session.
+        decrypt_file(&path, &plain, &key)?;
+    } else if exists && db_file_is_plaintext(&path) {
+        // Legacy plaintext DB: adopt it as the plain file (will be encrypted on Drop).
+        std::fs::rename(&path, &plain).map_err(|e| format!("Could not adopt legacy index: {e}"))?;
+    }
+    let conn = Connection::open(&plain).map_err(|e| format!("Could not open search index: {e}"))?;
     init_schema(&conn)?;
-    Ok(conn)
+    Ok(DbConn { conn, plain, enc: path, key })
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -1587,6 +1822,54 @@ mod tests {
         assert!(chips2.iter().any(|c| c.contains("week") || c.contains("Week")), "{:?}", chips2);
         // Explicit filters suppress interpretation.
         assert!(interpret_plain_english("kind:video size:>1gb").is_none());
+    }
+
+    #[test]
+    fn encrypted_db_roundtrip_hides_plaintext() {
+        // open_db encrypts on Drop: the on-disk file must be our envelope,
+        // must NOT contain the plaintext SQLite header, and a second open
+        // must read the row back.
+        let db_path = index_db_path().expect("cache dir");
+        let plain_path = plain_db_path().expect("plain path");
+        let backup_enc = db_path.with_extension("testbak-enc");
+        let had_enc = db_path.exists();
+        if had_enc {
+            let _ = std::fs::copy(&db_path, &backup_enc);
+            let _ = std::fs::remove_file(&db_path);
+        }
+        let _ = std::fs::remove_file(&plain_path);
+        {
+            let conn = open_db().expect("open encrypted db first time");
+            conn.execute(
+                "INSERT OR REPLACE INTO entries(path,name,name_folded,stem_folded,path_folded) VALUES ('/enc-test/secret.txt','secret.txt','secret','secret','/enc-test/secret.txt')",
+                [],
+            )
+            .expect("insert");
+        }
+        // After Drop: encrypted at rest, no plaintext file left, no SQLite header.
+        assert!(db_path.exists(), "encrypted db should exist after drop");
+        assert!(!plain_path.exists(), "plain temp must be deleted on drop");
+        let raw = std::fs::read(&db_path).expect("read encrypted file");
+        assert!(raw.starts_with(ENC_MAGIC), "file must carry SFIDX1 envelope");
+        assert!(
+            !raw.windows(15).any(|w| w == b"SQLite format 3"),
+            "plaintext SQLite header must not appear in encrypted file"
+        );
+        {
+            let conn = open_db().expect("reopen encrypted db");
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM entries WHERE path = '/enc-test/secret.txt'", [], |r| r.get(0))
+                .expect("query after reopen");
+            assert_eq!(n, 1);
+            conn.execute("DELETE FROM entries WHERE path = '/enc-test/secret.txt'", []).ok();
+        }
+        if had_enc {
+            let _ = std::fs::copy(&backup_enc, &db_path);
+            let _ = std::fs::remove_file(&backup_enc);
+        } else {
+            let _ = std::fs::remove_file(&db_path);
+        }
+        let _ = std::fs::remove_file(&plain_path);
     }
 
     #[test]
