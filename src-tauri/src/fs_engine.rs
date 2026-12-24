@@ -955,9 +955,13 @@ mod tests {
         cleanup(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn rename_refuses_case_variant_of_a_different_file() {
+        // Linux ext4 is case-sensitive: a.txt and A.txt are different files, so
+        // renaming a.txt -> A.txt must refuse (would overwrite a different file).
+        // macOS runners default to case-insensitive APFS where the two names are
+        // the same file — see rename_case_only_preserves_content instead.
         let root = temp_root("rename_case_variant");
         write_file(&root.join("a.txt"), "lower");
         write_file(&root.join("A.txt"), "upper");

@@ -88,9 +88,10 @@ fn get_places() -> Vec<Place> {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let data = std::env::var("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|_| dirs::home_dir().map(|h| h.join(".local/share")));
+            let data = match std::env::var("XDG_DATA_HOME") {
+                Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+                _ => dirs::home_dir().map(|h| h.join(".local/share")),
+            };
             data.map(|d| d.join("Trash/files"))
         }
     };
