@@ -622,6 +622,7 @@ kbd {
 #toast[hidden] { display: none; }
 #toast.err { background: rgba(160,32,26,0.95); }
 
+.side-item.fav-drop { box-shadow: inset 0 0 0 2px var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 /* ---------- Phase 2 views ---------- */
 #columns-view, #gallery-view, #disk-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #columns-view[hidden], #gallery-view[hidden], #disk-view[hidden] { display: none; }

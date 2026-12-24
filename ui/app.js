@@ -329,6 +329,39 @@ function sideItem(name, path, kind) {
   b.append(ic, nm);
   b.addEventListener("click", () => navigate(path));
   if (b.dataset.path === S.path) b.classList.add("active");
+  // Drag a folder onto the sidebar to add it to Favorites (Finder gesture).
+  b.addEventListener("dragover", (ev) => {
+    if (!DD.paths.length && !(ev.dataTransfer?.types || []).includes("Files")) return;
+    ev.preventDefault();
+    b.classList.add("fav-drop");
+  });
+  b.addEventListener("dragleave", () => b.classList.remove("fav-drop"));
+  b.addEventListener("drop", (ev) => {
+    b.classList.remove("fav-drop");
+    const dragged = DD.paths.slice();
+    endDrag();
+    const folders = dragged.filter((p) => !isRemotePath(p));
+    if (!folders.length) { return; }
+    let favs = getFavs();
+    let added = 0;
+    for (const p of folders) {
+      // Only folders can be Favorites; files favorite their parent folder.
+      let favPath = p;
+      const entry = findEntry(p);
+      if (entry && !entry.is_dir) favPath = parentPath(p);
+      if (!favs.some((f) => f.path === favPath)) {
+        favs.push({ name: baseName(favPath), path: favPath });
+        added++;
+      }
+    }
+    if (added) {
+      localStorage.setItem(LS_FAVS, JSON.stringify(favs));
+      renderSidebar();
+      toast(`Added ${added} folder(s) to Favorites.`);
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
   return b;
 }
 function renderSidebar() {
@@ -1325,8 +1358,32 @@ function renderStatus() {
 
 /* ---------------- selection & opening ---------------- */
 function selectOnly(path) { S.selection = new Set(path ? [path] : []); S.anchor = path; S.focusIndex = (S.rows || []).findIndex((r) => r.entry && r.entry.path === path); }
-async function openEntry(entry, isDouble) {
-  if (entry.is_dir && !entry.is_symlink) { await navigate(entry.path); return; }
+async function openEntry(entry, isDouble, ev) {
+  if (entry.is_dir && !entry.is_symlink) {
+    if (isDouble && ev && (ev.metaKey || ev.ctrlKey)) {
+      // Cmd/Ctrl+double-click: open folder in a new tab beside current (upstream).
+      newTab(W.activeSide, entry.path);
+      return;
+    }
+    await navigate(entry.path); return;
+  }
+  if (!entry.is_dir && category(entry) === "archive" && isDouble && !isRemotePath(entry.path)) {
+    // Double-click an archive: extract to a cache folder and browse it.
+    try {
+      const listing = await invoke("list_archive", { path: entry.path });
+      const cacheBase = (S.home || parentPath(entry.path)) + sepOf(S.home || parentPath(entry.path)) + ".superfiles-cache";
+      const key = String(entry.path).replace(/[^a-zA-Z0-9]+/g, "_").slice(-60);
+      const cacheDir = cacheBase + sepOf(cacheBase) + key;
+      await invoke("create_dir", { dir: cacheBase, name: key }).catch(() => {});
+      const rep = await invoke("extract_archive", { path: entry.path, destDir: cacheDir, members: null });
+      toast(`Opened “${entry.name}” (${rep.landed.length} items) — extracted copy is read-only browsing cache.`);
+      await navigate(cacheDir);
+      return;
+    } catch (e) {
+      toast(String(e), true);
+      return;
+    }
+  }
   if (isRemotePath(entry.path)) {
     const r = parseRemoteUrl(entry.path);
     toast(`Downloading “${entry.name}”…`);
@@ -1456,6 +1513,27 @@ function previewContent(entry, big) {
           const li = document.createElement("li");
           li.textContent = (a.is_dir ? "📁 " : "") + a.path + (a.is_dir ? "" : "  ·  " + formatSize(a.size));
           li.title = a.path;
+          if (!a.is_dir) {
+            li.style.cursor = "pointer";
+            li.title = a.path + " — click to preview, double-click to extract";
+            li.addEventListener("click", async () => {
+              try {
+                const text = await invoke("read_archive_member", { path: entry.path, member: a.path });
+                const pre = document.createElement("pre");
+                pre.style.cssText = "margin-top:8px;max-height:240px;overflow:auto;background:var(--toolbar);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-word;user-select:text";
+                pre.textContent = text.slice(0, 20000) || "(empty or binary)";
+                li.after(pre);
+                setTimeout(() => pre.remove(), 15000);
+              } catch (e) { toast(String(e), true); }
+            });
+            li.addEventListener("dblclick", async () => {
+              try {
+                const rep = await invoke("extract_archive", { path: entry.path, destDir: parentPath(entry.path), members: [a.path] });
+                toast(`Extracted ${rep.landed.length} item(s).`);
+                loadCurrent();
+              } catch (e) { toast(String(e), true); }
+            });
+          }
           ul.appendChild(li);
         }
         if (!listing.complete) { const li = document.createElement("li"); li.textContent = "… (listing truncated)"; ul.appendChild(li); }
@@ -1498,6 +1576,7 @@ function previewContent(entry, big) {
   if (pvExt === "stl") return previewModel(entry, wrap, note, "stl");
   if (pvExt === "3mf") return previewModel(entry, wrap, note, "3mf");
   if (pvExt === "ipynb") return previewNotebook(entry, wrap, note);
+  if (pvExt === "cer" || pvExt === "crt" || pvExt === "der" || pvExt === "pem") return previewCert(entry, wrap, note);
   if (cat === "text") {
     const pre = document.createElement("pre"); pre.textContent = "Loading preview…"; wrap.appendChild(pre);
     invoke("read_text", { path: entry.path, maxBytes: 262144 })
@@ -1507,6 +1586,46 @@ function previewContent(entry, big) {
   }
   wrap.innerHTML = `<div style="display:grid;place-items:center;padding:18px">${svgKind(entry, big ? 96 : 72)}</div>`;
   note("No built-in preview for this file type yet.\nPress Enter to open it with its default app.");
+  return wrap;
+}
+function previewCert(entry, wrap, note) {
+  const d = document.createElement("div");
+  d.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.55";
+  d.textContent = "Loading certificate…";
+  wrap.appendChild(d);
+  invoke("preview_cert", { path: entry.path })
+    .then((info) => {
+      d.innerHTML = "";
+      const fmt = document.createElement("div");
+      fmt.style.cssText = "color:var(--secondary);font-size:12px;margin-bottom:8px";
+      fmt.textContent = "Certificate · " + (info.format || "");
+      d.appendChild(fmt);
+      for (const c of info.certs || []) {
+        const card = document.createElement("div");
+        card.style.cssText = "border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;background:var(--toolbar)";
+        const rows = [
+          ["Subject", c.subject],
+          ["Issuer", c.issuer],
+          ["Serial", c.serial_hex],
+          ["Valid", formatDate(c.not_before_ms) + " → " + formatDate(c.not_after_ms) + (c.is_expired ? "  ·  EXPIRED" : "")],
+          ["Signature", c.sig_alg],
+          ["Key", c.key_alg],
+          ["Self-signed", c.is_self_signed ? "yes" : "no"],
+          ["SANs", (c.san_dns || []).join(", ") || "—"],
+          ["SHA-256", c.fingerprint_sha256],
+        ];
+        for (const [k, v] of rows) {
+          const r = document.createElement("div"); r.className = "insp-row";
+          const kk = document.createElement("span"); kk.className = "k"; kk.textContent = k;
+          const vv = document.createElement("span"); vv.className = "v"; vv.textContent = String(v ?? "—");
+          if (k === "SHA-256") vv.style.cssText = "font-family:ui-monospace,monospace;font-size:11px;word-break:break-all";
+          r.append(kk, vv);
+          card.appendChild(r);
+        }
+        d.appendChild(card);
+      }
+    })
+    .catch((e) => { d.textContent = "Certificate preview unavailable: " + e; });
   return wrap;
 }
 async function renderInspector() {
@@ -1915,6 +2034,10 @@ async function ensureIndex() {
     const st = await invoke("build_search_index", { exclusions: [] });
     indexState = st.state;
     indexEntries = st.entries || 0;
+    if (indexState === "ready") {
+      // Watcher autostart after first build (was startup-only before).
+      invoke("start_index_watcher").catch(() => {});
+    }
     return indexState === "ready";
   } catch (e) {
     return false;
@@ -2838,7 +2961,8 @@ function destPickerModal({ title, label, onPick }) {
    views and search stay fixed. Unknown saved items and duplicates are
    discarded; repeated spacers and an empty cluster are valid. Removing a
    button never disables its command (all commands live on shortcuts/palette).
-   Sync/Connect/Terminal stay out of the catalog until their engines land. */
+   Connect/Terminal are in the catalog (engines landed, IMP-054); Sync
+   (compare panes) has no engine yet and stays out. */
 // Pure model (headless-tested): ids arrays in, ids arrays out.
 const TOOLBAR_DEFAULT = ["hidden", "theme", "transfers", "dual", "inspector"];
 function sanitizeToolbar(ids, knownIds, repeatIds) {
@@ -2877,6 +3001,8 @@ const TB_SVG = {
   "quicklook": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"/></svg>`,
   "reload": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/></svg>`,
   "palette": `<svg viewBox="0 0 24 24" width="17" height="17"><text x="12" y="17" text-anchor="middle" font-size="14" fill="currentColor">⌘</text></svg>`,
+  "connect": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="5" width="18" height="10" rx="2"/><path d="M7 19h4M13 19h4M9 15v4M15 15v4"/></svg>`,
+  "terminal": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9l3.5 3L7 15M12.5 15.5H17"/></svg>`,
 };
 function tbMakeButton(id, label, title) {
   const b = document.createElement("button");
@@ -2903,6 +3029,11 @@ const TOOLBAR_CATALOG = [
   { id: "quicklook", label: "Quick Look", run: () => qlSelection(), needsSelection: true },
   { id: "reload", label: "Reload", run: () => loadCurrent(), resultsGated: true },
   { id: "palette", label: "Command Palette", run: () => openPalette() },
+  { id: "connect", label: "Connect to Server…", run: () => connectServerModal() },
+  { id: "terminal", label: "Open Terminal", run: async () => {
+      if (isRemotePath(S.path)) openTerminal(parseRemoteUrl(S.path).id);
+      else { try { const servers = await invoke("list_servers").catch(() => []); const sftp = (servers || []).find((s) => s.kind === "sftp"); if (sftp) openTerminal(sftp.id); else toast("Connect to an SFTP server first (⌥⌘K)."); } catch (e) { toast(String(e), true); } }
+    } },
   { id: "space", label: "Space", repeatable: true, make: () => { const d = document.createElement("div"); d.className = "tb-space"; return d; } },
   { id: "flexspace", label: "Flexible Space", repeatable: true, make: () => { const d = document.createElement("div"); d.className = "tb-flex"; return d; } },
 ];
@@ -5618,7 +5749,18 @@ function onDragStart(ev) {
   } catch (e) { /* drag still works via DD.paths */ }
 }
 function onDragOver(ev) {
-  if (!DD.paths.length || !ev.dataTransfer) return;
+  if (!ev.dataTransfer) return;
+  if (!DD.paths.length) {
+    // External files from Explorer/Finder: highlight valid folder targets.
+    const hasFiles = ev.dataTransfer.types && [...ev.dataTransfer.types].includes("Files");
+    if (!hasFiles) return;
+    const dest = ddDestFromEvent(ev);
+    if (!dest) { setDropHighlight(null); ev.dataTransfer.dropEffect = "none"; return; }
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = dest.kind === "trash" ? "none" : "copy";
+    setDropHighlight(dest.el);
+    return;
+  }
   const dest = ddDestFromEvent(ev);
   if (!dest) {
     setDropHighlight(null);
@@ -5660,10 +5802,25 @@ function onDragOver(ev) {
 }
 async function onDrop(ev) {
   const dest = ddDestFromEvent(ev);
-  const paths = DD.paths.slice();
+  let paths = DD.paths.slice();
+  const external = !paths.length && ev.dataTransfer?.files?.length;
   endDrag();
-  if (!dest || !paths.length) return;
+  if (!dest) return;
   ev.preventDefault();
+  if (external) {
+    if (dest.kind === "trash") { toast("Drag files into a folder first, then Trash them from there.", true); return; }
+    const files = [...ev.dataTransfer.files].map((f) => f.path).filter(Boolean);
+    if (!files.length) { toast("Couldn't read the dropped file paths on this platform.", true); return; }
+    // Enqueue through the transfer queue (conflict-safe, never overwrite).
+    try {
+      const job = await invoke("enqueue_transfer", { sources: files, destDir: dest.path, mode: dest.path === S.path ? "copy" : "copy", verify: false });
+      toast(`Copying ${files.length} dropped item(s)${job.state === "AwaitingDecision" ? " — resolve conflicts in Transfers" : ""}.`);
+      if ($("transfers-panel").hidden) toggleTransfersPanel();
+      pollTransfers();
+    } catch (e) { toast(String(e), true); }
+    return;
+  }
+  if (!paths.length) return;
   if (dest.kind === "trash") {
     trashEntries(paths.map((p) => ({ path: p, name: baseName(p) })));
     return;
@@ -5806,6 +5963,7 @@ function viewOptionsModal() {
     const iconSel = mkSelect([[32, "32"], [48, "48"], [64, "64"], [72, "72"], [96, "96"], [128, "128"], [192, "192"], [256, "256"]].map((p) => [String(p[0]), p[0] + " px"]), String(S.iconSize));
     const densSel = mkSelect([["0", "Compact (22)"], ["1", "Regular (26)"], ["2", "Roomy (32)"]], String(S.density));
     const altSel = mkSelect([["0", "Off"], ["1", "On"]], S.alternateRows ? "1" : "0");
+    const extSel = mkSelect([["1", "Show"], ["0", "Hide"]], S.showExtensions ? "1" : "0");
     const groupSel = mkSelect([["none", "None"], ["kind", "Kind"]], S.groupBy === "kind" ? "kind" : "none");
     const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
     const resetB = document.createElement("button"); resetB.className = "modal-btn"; resetB.textContent = "Reset for This Folder";
@@ -5824,6 +5982,8 @@ function viewOptionsModal() {
       S.density = parseInt(densSel.value, 10);
       S.alternateRows = altSel.value === "1";
       S.groupBy = groupSel.value === "kind" ? "kind" : "none";
+      S.showExtensions = extSel.value === "1";
+      localStorage.setItem(LS_EXT, S.showExtensions ? "1" : "0");
       localStorage.setItem(LS_ICON, String(S.iconSize));
       localStorage.setItem(LS_DENSITY, String(S.density));
       localStorage.setItem(LS_ALTERNATE, S.alternateRows ? "1" : "0");
@@ -5833,7 +5993,7 @@ function viewOptionsModal() {
       toast("View options saved for this folder.");
     });
     btns.append(resetB, ok);
-    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconSel, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, btns);
+    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconSel, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, mkLabel("File name extensions"), extSel, btns);
     setTimeout(() => ok.focus(), 30);
   });
 }
@@ -5866,6 +6026,15 @@ function moveSelection(delta, extend) {
   renderAll(); renderInspector();
   scrollGridTo(rows[idx].entry.path);
 }
+// Mouse buttons 3/4 = Back/Forward (upstream navigation.md).
+document.addEventListener("auxclick", (ev) => {
+  if (ev.button !== 3 && ev.button !== 4) return;
+  ev.preventDefault();
+  if (ev.button === 3) goBack(); else goForward();
+});
+document.addEventListener("mousedown", (ev) => {
+  if (ev.button === 3 || ev.button === 4) ev.preventDefault();
+}, true);
 document.addEventListener("keydown", (ev) => {
   if (modalOpen) {
     if (ev.key === "Escape") { ev.preventDefault(); closeModal(null); }
