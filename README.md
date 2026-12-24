@@ -16,7 +16,7 @@
 
 Super Files by Don PELY aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
 
-> **Status: v0.1.0 in progress — Phase 1 core plus large Phase 2/3 slices** (all five views, search index, dual pane/tabs, transfers+undo, archives, broad previews, FTP/SFTP servers; see [docs/guide/implementation.md](docs/guide/implementation.md)). Live status: Rust suite 148/148 green (verified 2026-12-24), parity 2 done / 96 partial / 60 not started of 158 rows (recounted from [docs/PARITY_CHECKLIST.md](docs/PARITY_CHECKLIST.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
+> **Status: v0.1.0 in progress — Phase 1 core plus large Phase 2/3 slices** (all five views, search index, dual pane/tabs, transfers+undo, archives, broad previews, FTP/SFTP servers; see [docs/guide/implementation.md](docs/guide/implementation.md)). Live status: Rust suite 151/151 green (verified 2026-12-24), parity 2 done / 98 partial / 58 not started of 158 rows (recounted from [docs/PARITY_CHECKLIST.md](docs/PARITY_CHECKLIST.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
 
 - License: **GNU GPL-3.0** — © 2026 Don PELY (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
 - Platforms: **Windows · macOS · Linux**
@@ -41,7 +41,7 @@ Super Files by Don PELY aims to bring the experience of a native macOS file mana
 
 ## Features
 
-Status is deliberately honest: most of the parity surface exists today as working **partial** builds, not finished features. Per-feature truth lives in [the implementation ledger](docs/guide/implementation.md) and the [158-row parity checklist](docs/PARITY_CHECKLIST.md) (**2 Done / 96 Partial / 60 Not started**).
+Status is deliberately honest: most of the parity surface exists today as working **partial** builds, not finished features. Per-feature truth lives in [the implementation ledger](docs/guide/implementation.md) and the [158-row parity checklist](docs/PARITY_CHECKLIST.md) (**2 Done / 98 Partial / 58 Not started**).
 
 | Area | Implemented today | Still on the roadmap |
 | --- | --- | --- |
@@ -179,7 +179,7 @@ superfiles/
 The rebuild targets feature-for-feature parity with the original macOS app. Truth lives in two files — everything below is tracked there row by row:
 
 - [`docs/guide/implementation.md`](docs/guide/implementation.md) — the implementation ledger (every feature, status, code path, evidence)
-- [`docs/PARITY_CHECKLIST.md`](docs/PARITY_CHECKLIST.md) — the 158-row parity matrix (currently **2 Done / 96 Partial / 60 Not started**)
+- [`docs/PARITY_CHECKLIST.md`](docs/PARITY_CHECKLIST.md) — the 158-row parity matrix (currently **2 Done / 98 Partial / 58 Not started**)
 
 Near-term, in ledger order:
 

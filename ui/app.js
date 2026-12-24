@@ -345,6 +345,12 @@ function frequentPaths(limit) {
     .slice(0, limit || 5)
     .map((x) => x.path);
 }
+function freqRank(path) {
+  const v = readLocalMap(LS_FREQ)[path];
+  if (!v) return 0;
+  const ageDays = Math.max(0, (Date.now() - (v.last || Date.now())) / 86400000);
+  return (v.score || 0) * Math.pow(0.5, ageDays / 7);
+}
 function allTagNames() {
   const values = Object.values(readLocalMap(LS_TAGS));
   return [...new Set(values.flat().filter((t) => typeof t === "string" && t))].sort((a, b) => a.localeCompare(b));
@@ -578,6 +584,15 @@ function renderSidebar() {
         showContextMenu(ev.clientX, ev.clientY, [
           { label: "Open Trash", action: () => navigate(p.path) },
           { label: "Empty Trash…", hint: MOD + "+Shift+⌫", danger: true, action: () => emptyTrashConfirm() },
+        ]);
+      });
+    }
+    if (p.kind === "drive") {
+      item.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { label: "Open", action: () => navigate(p.path) },
+          { label: "Eject Volume", hint: MOD + "+E", action: () => ejectCurrentVolume(p.path) },
         ]);
       });
     }
@@ -2869,7 +2884,9 @@ function shortcutsModal() {
       [`${MOD}+\\`, "Toggle Dual Pane"],
       [`${MOD}+L`, "Edit path bar (type a path, Tab completes)"],
       [`${MOD}+Shift+G`, "Go to Folder…"],
+      [`${MOD}+D`, "Duplicate selected item(s)"],
       [`${MOD}+Alt+K`, "Connect to Server…"],
+      [`${MOD}+E`, "Eject the removable drive or disc holding the selection"],
       ["Esc", "Close preview / menus, or clear search"],
     ];
     const table = document.createElement("table"); table.className = "shortcuts-table";
@@ -3061,6 +3078,25 @@ async function emptyTrashConfirm() {
   } catch (e) { toast(String(e), true); }
   await loadCurrent();
   renderAll(); renderInspector();
+}
+
+/* ---------------- eject volume (⌘E) ---------------- */
+async function ejectCurrentVolume(pathOverride) {
+  const sel = selectedEntries();
+  const target = pathOverride || (sel.length ? sel[0].path : S.path);
+  if (!target) { toast("Nothing to eject."); return; }
+  if (isRemotePath(target)) { toast("Remote folders cannot be ejected.", true); return; }
+  try {
+    const root = await invoke("eject_volume", { path: target });
+    toast(`Ejected ${root}`);
+    const norm = (p) => String(p || "").replace(/[\\/]+$/, "").toLowerCase();
+    const r = norm(root);
+    const sep = r.includes(":") ? "\\" : "/";
+    const cur = norm(S.path);
+    if (cur === r || cur.startsWith(r + sep)) {
+      if (S.home) await navigate(S.home);
+    }
+  } catch (e) { toast(String(e), true); }
 }
 
 /* ---------------- search ---------------- */
@@ -3816,6 +3852,7 @@ function paletteCommands() {
     go("Show Git Changes…", "", () => { const sel = selectedEntries(); openGitChanges(sel.length === 1 ? sel[0] : { path: S.path, is_dir: true, name: baseName(S.path) }); }),
     go("Delete Immediately…", "⌥" + MOD + "+⌫", () => deleteImmediately()),
     go("Empty Trash…", MOD + "+Shift+⌫", () => emptyTrashConfirm()),
+    go("Eject Volume", MOD + "+E", () => ejectCurrentVolume()),
     go("Reconcile Search Index", "", () => reconcileIndexNow()),
     go("Start Slideshow", "", () => openSlideshow(paneFiles(), S.galleryIdx)),
     go("Index Sheet (Gallery)", MOD + "+Return", () => openIndexSheet()),
@@ -3938,6 +3975,14 @@ function buildPaletteItems(q) {
     // "acme-web/src" — keep only paths containing the typed tail as suffix-ish match.
     const tail = needleParts[needleParts.length - 1].toLowerCase();
     results = results.filter((it) => it.path.toLowerCase().includes(tail));
+  }
+  // Frecency: folders you use most come first (prefix matches still win when typing).
+  if (query) {
+    const ql = query.toLowerCase();
+    const tier = (it) => (it.label.toLowerCase().startsWith(ql) ? 0 : it.label.toLowerCase().includes(ql) ? 1 : 2);
+    results.sort((a, b) => tier(a) - tier(b) || freqRank(b.path) - freqRank(a.path));
+  } else {
+    results.sort((a, b) => freqRank(b.path) - freqRank(a.path));
   }
   for (const c of paletteCommands()) {
     if (!query || c.label.toLowerCase().includes(query.toLowerCase())) results.push(c);
@@ -7636,6 +7681,7 @@ document.addEventListener("keydown", (ev) => {
   }
   if (mod && ev.key.toLowerCase() === "a") { ev.preventDefault(); selectAll(); return; }
   if (mod && !ev.shiftKey && ev.key.toLowerCase() === "d") { ev.preventDefault(); duplicateSelection(); return; }
+  if (mod && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "e") { ev.preventDefault(); ejectCurrentVolume(); return; }
   if (mod && ev.shiftKey && ev.key.toLowerCase() === "n") { ev.preventDefault(); newItem("dir"); return; }
   if (mod && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (mod && ev.key === "[") { ev.preventDefault(); goBack(); return; }

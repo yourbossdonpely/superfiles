@@ -19,6 +19,7 @@ pub mod search_index;
 pub mod ssh_config;
 pub mod track_preview;
 pub mod trash_ops;
+pub mod volumes;
 pub mod transfer;
 
 use fs_engine::Entry;
@@ -161,6 +162,15 @@ async fn get_drives() -> Vec<Place> {
     })
     .await
     .unwrap_or_default()
+}
+
+/// Eject the removable volume or optical disc that holds `path` (⌘E).
+/// Returns the volume root that was ejected.
+#[tauri::command]
+async fn eject_volume(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || volumes::eject_volume(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Read-only Git info for the inspector and file badges (IMP-053).
@@ -895,6 +905,7 @@ pub fn run() {
             initial_folder,
             get_places,
             get_drives,
+            eject_volume,
             import_quick_access,
             git_info,
             git_diff,
