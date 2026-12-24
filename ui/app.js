@@ -1722,6 +1722,92 @@ function renderMarkdown(src) {
   closeList(); closeQuote();
   return html || "<p>(empty)</p>";
 }
+/* PDF preview via vendored pdf.js (IMP-051): canvas pages + selectable text
+   layer, consistent on Windows/macOS/Linux webviews. Falls back to the OS
+   <embed> renderer when pdf.js is unavailable or fails to parse. */
+let pdfJsReady = false;
+function ensurePdfJs() {
+  if (window.pdfjsLib) {
+    if (!pdfJsReady) {
+      try {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdfjs/pdf.worker.min.js";
+      } catch (e) { /* worker falls back to main thread */ }
+      pdfJsReady = true;
+    }
+    return Promise.resolve(window.pdfjsLib);
+  }
+  return Promise.reject(new Error("pdf.js not loaded"));
+}
+async function previewPdf(entry, wrap, note, big) {
+  const host = document.createElement("div");
+  host.className = "pv-pdf";
+  host.textContent = "Loading PDF…";
+  wrap.appendChild(host);
+  try {
+    const lib = await ensurePdfJs();
+    const loading = lib.getDocument({ url: convertFileSrc(entry.path), cMapUrl: "vendor/pdfjs/cmaps/", cMapPacked: true, standardFontDataUrl: "vendor/pdfjs/standard_fonts/" });
+    const doc = await loading.promise;
+    host.innerHTML = "";
+    const meta = document.createElement("div");
+    meta.className = "pv-pdf-meta";
+    meta.textContent = `${entry.name} · ${doc.numPages} page${doc.numPages === 1 ? "" : "s"}`;
+    host.appendChild(meta);
+    const pagesHost = document.createElement("div");
+    pagesHost.className = "pv-pdf-pages";
+    host.appendChild(pagesHost);
+    const maxPages = Math.min(doc.numPages, big ? 12 : 4);
+    for (let pno = 1; pno <= maxPages; pno++) {
+      const page = await doc.getPage(pno);
+      const viewport = page.getViewport({ scale: 1.4 });
+      const pageEl = document.createElement("div");
+      pageEl.className = "pv-pdf-page";
+      pageEl.style.width = viewport.width + "px";
+      pageEl.style.height = viewport.height + "px";
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      pageEl.appendChild(canvas);
+      const textLayer = document.createElement("div");
+      textLayer.className = "pv-pdf-textlayer";
+      textLayer.style.width = viewport.width + "px";
+      textLayer.style.height = viewport.height + "px";
+      pageEl.appendChild(textLayer);
+      pagesHost.appendChild(pageEl);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise.catch(() => {});
+      try {
+        const textContent = await page.getTextContent();
+        for (const item of textContent.items) {
+          const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+          const span = document.createElement("span");
+          span.textContent = item.str;
+          span.style.left = tx[4] + "px";
+          span.style.top = (tx[5] - 12) + "px";
+          span.style.fontSize = Math.max(8, Math.abs(tx[3]) || 12) + "px";
+          textLayer.appendChild(span);
+        }
+      } catch (e) { /* text layer optional */ }
+    }
+    if (doc.numPages > maxPages) {
+      const more = document.createElement("div");
+      more.className = "pv-note";
+      more.textContent = `Showing first ${maxPages} of ${doc.numPages} pages — press Enter to open the full PDF.`;
+      host.appendChild(more);
+    }
+  } catch (e) {
+    // Fallback: OS embed renderer (WebView2 PDF / WKWebView PDF / WebKitGTK).
+    host.innerHTML = "";
+    const em = document.createElement("embed");
+    em.type = "application/pdf";
+    em.src = convertFileSrc(entry.path);
+    em.style.cssText = "width:100%;height:520px;border:none";
+    host.appendChild(em);
+    const d = document.createElement("div");
+    d.className = "pv-note";
+    d.textContent = "Built-in PDF renderer unavailable (" + e + ") — showing the system PDF viewer. Press Enter to open externally.";
+    host.appendChild(d);
+  }
+  return wrap;
+}
 function previewContent(entry, big) {
   if (typeof pvModelCleanup === "function") { try { pvModelCleanup(); } catch (e) {} pvModelCleanup = null; }
   const wrap = document.createElement("div");
@@ -1765,9 +1851,19 @@ function previewContent(entry, big) {
     img.onerror = () => { wrap.innerHTML = ""; note("Could not preview this image. Press Enter to open it in your image app."); };
     wrap.appendChild(img); return wrap;
   }
-  if (cat === "video") { const v = document.createElement("video"); v.controls = true; v.preload = "metadata"; v.src = convertFileSrc(entry.path); wrap.appendChild(v); return wrap; }
-  if (cat === "audio") { const a = document.createElement("audio"); a.controls = true; a.src = convertFileSrc(entry.path); wrap.appendChild(a); return wrap; }
-  if (cat === "pdf") { const em = document.createElement("embed"); em.type = "application/pdf"; em.src = convertFileSrc(entry.path); wrap.appendChild(em); return wrap; }
+  if (cat === "video") {
+    const v = document.createElement("video"); v.controls = true; v.preload = "metadata"; v.src = convertFileSrc(entry.path);
+    const errNote = () => { const d = document.createElement("div"); d.className = "pv-note"; d.textContent = "This video format can't play in the built-in preview (codec not supported by this OS webview). Press Enter to open it in your player."; wrap.appendChild(d); };
+    v.addEventListener("error", errNote, { once: true });
+    v.addEventListener("stalled", () => {}, { passive: true });
+    wrap.appendChild(v); return wrap;
+  }
+  if (cat === "audio") {
+    const a = document.createElement("audio"); a.controls = true; a.src = convertFileSrc(entry.path);
+    a.addEventListener("error", () => { const d = document.createElement("div"); d.className = "pv-note"; d.textContent = "This audio format can't play in the built-in preview. Press Enter to open it in your player."; wrap.appendChild(d); }, { once: true });
+    wrap.appendChild(a); return wrap;
+  }
+  if (cat === "pdf") return previewPdf(entry, wrap, note, big);
   if (cat === "archive") {
     const list = document.createElement("div");
     list.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.5";
@@ -3214,6 +3310,63 @@ function paletteCommands() {
       : []),
   ];
 }
+let paletteSlashSeq = 0;
+async function buildPaletteSlashListing(query) {
+  // "acme-web/" or "Projects/acme-web/src" — resolve the folder part against
+  // current entries / places, then list its children (upstream palette behavior:
+  // typing a project path lists its contents without opening a window).
+  const seq = ++paletteSlashSeq;
+  const trimmed = query.replace(/[\\/]+$/, "");
+  if (!trimmed || !/[\\/]/.test(query)) return;
+  const sep = sepOf(S.path || trimmed);
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return;
+  const resolveOne = (base, name) => {
+    const hit = (S.entries || []).find((e) => e.is_dir && e.name.toLowerCase() === name.toLowerCase());
+    return hit ? hit.path : joinPath(base, name);
+  };
+  let dir = S.path;
+  const isAbs = /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\\\");
+  if (isAbs) {
+    dir = splitPath(trimmed).slice(0, -1).join(sep) || sep;
+    const last = parts[parts.length - 1];
+    dir = joinPath(dir.endsWith(sep) ? dir.slice(0, -1) : dir, last);
+  } else {
+    for (const part of parts) dir = resolveOne(dir, part);
+  }
+  try {
+    const kids = await invoke("list_dir", { path: dir, includeHidden: S.includeHidden });
+    if (seq !== paletteSlashSeq || !$("pal-input") || $("pal-input").value.trim().replace(/[\\/]+$/, "") !== trimmed) return;
+    const extra = kids.slice(0, 40).map((e) => ({
+      kind: e.is_dir ? "folder" : "file",
+      label: e.name,
+      hint: e.is_dir ? "Folder · " + dir : kindLabel(e),
+      path: e.path,
+    }));
+    if (!extra.length) return;
+    S.paletteItems = extra;
+    S.paletteIdx = 0;
+    const list = $("pal-list");
+    if (!list) return;
+    list.innerHTML = "";
+    const head = document.createElement("div"); head.className = "pal-empty";
+    head.textContent = dir;
+    head.style.cssText = "text-align:left;padding:6px 12px 2px;font-size:11.5px";
+    list.appendChild(head);
+    extra.forEach((it, i) => {
+      const b = document.createElement("button");
+      b.className = "pal-item" + (i === S.paletteIdx ? " sel" : "");
+      const ic = document.createElement("span");
+      ic.innerHTML = svgKind({ is_dir: it.kind === "folder", extension: (it.path.split(".").pop() || "").toLowerCase(), name: it.label }, 16);
+      const lb = document.createElement("span"); lb.textContent = it.label;
+      const ht = document.createElement("span"); ht.className = "hint"; ht.textContent = it.hint || "";
+      b.append(ic, lb, ht);
+      b.addEventListener("click", () => { S.paletteIdx = i; runPaletteSelection(); });
+      b.addEventListener("mouseenter", () => { S.paletteIdx = i; paintPaletteSel(); });
+      list.appendChild(b);
+    });
+  } catch (e) { /* folder doesn't exist — keep normal results */ }
+}
 function buildPaletteItems(q) {
   const list = $("pal-list");
   const query = (q || "").trim();
@@ -3267,6 +3420,7 @@ function buildPaletteItems(q) {
     b.addEventListener("mouseenter", () => { S.paletteIdx = i; paintPaletteSel(); });
     list.appendChild(b);
   });
+  if (/[\\/]$/.test(query) || /[\\/]/.test(query)) buildPaletteSlashListing(query);
 }
 function paintPaletteSel() {
   document.querySelectorAll(".pal-item").forEach((el, i) => el.classList.toggle("sel", i === S.paletteIdx));
@@ -7292,6 +7446,77 @@ async function renderSecondPane() {
     }
     W.sides[1].tabs[W.sides[1].shown] = { ...savedTab, path: S.path, view: S.view, snap: snapPaneState() };
     body.innerHTML = "";
+    // IMP-030: honor pane 2's own view. Icons/Gallery render os same data in
+    // compact tile forms; Columns/Disk-Usage render fully on activation
+    // (their interactive hosts belong to the active pane's main surface).
+    const pane2View = (savedTab.view || S.view || "list");
+    if (pane2View === "icons") {
+      body.className = "pane2-body pane2-grid";
+      const tileHost = document.createElement("div");
+      tileHost.className = "pane2-tilehost";
+      for (const entry of sortEntries(kids).slice(0, 200)) {
+        const tile = document.createElement("div");
+        tile.className = "pane2-tile" + (S.selection.has(entry.path) ? " selected" : "");
+        tile.dataset.path = entry.path;
+        tile.dataset.isdir = entry.is_dir ? "1" : "";
+        tile.draggable = true;
+        const ic = document.createElement("div"); ic.className = "pane2-tileic";
+        if (category(entry) === "image") {
+          const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
+          img.src = convertFileSrc(entry.path);
+          img.onerror = () => { ic.innerHTML = svgKind(entry, 44); };
+          ic.appendChild(img);
+        } else ic.innerHTML = svgKind(entry, 44);
+        const nm = document.createElement("div"); nm.className = "pane2-tilename"; nm.textContent = displayName(entry); nm.title = entry.name;
+        tile.append(ic, nm);
+        tile.addEventListener("click", async () => {
+          if (W.activeSide !== 1) await activateSide(1);
+          selectOnly(entry.path);
+          renderAll(); renderInspector();
+          renderSecondPane();
+        });
+        tile.addEventListener("dblclick", async () => {
+          if (W.activeSide !== 1) await activateSide(1);
+          openEntry(entry);
+        });
+        tileHost.appendChild(tile);
+      }
+      body.appendChild(tileHost);
+      const foot2 = document.createElement("div"); foot2.className = "pane2-foot";
+      foot2.textContent = `${kids.length} items · Icons view · click to activate`;
+      body.appendChild(foot2);
+    } else if (pane2View === "gallery") {
+      body.className = "pane2-body pane2-gallery";
+      const ordered0 = sortEntries(kids);
+      const lead = ordered0.find((e) => S.selection.has(e.path)) || ordered0[0];
+      if (lead) {
+        const hero = document.createElement("div"); hero.className = "pane2-hero";
+        if (category(lead) === "image") {
+          const img = document.createElement("img"); img.alt = lead.name; img.src = convertFileSrc(lead.path);
+          img.onerror = () => { hero.innerHTML = svgKind(lead, 96); };
+          hero.appendChild(img);
+        } else hero.innerHTML = svgKind(lead, 96);
+        const cap = document.createElement("div"); cap.className = "pane2-tilename"; cap.textContent = lead.name;
+        const strip = document.createElement("div"); strip.className = "pane2-strip";
+        for (const entry of ordered0.slice(0, 60)) {
+          const t = document.createElement("div");
+          t.className = "pane2-tile small" + (entry.path === lead.path ? " selected" : "");
+          t.dataset.path = entry.path;
+          t.innerHTML = category(entry) === "image" ? `<img alt="" loading="lazy" src="${convertFileSrc(entry.path)}">` : svgKind(entry, 36);
+          t.addEventListener("click", async () => {
+            if (W.activeSide !== 1) await activateSide(1);
+            selectOnly(entry.path);
+            renderAll(); renderInspector();
+            renderSecondPane();
+          });
+          strip.appendChild(t);
+        }
+        body.append(hero, cap, strip);
+      }
+      const foot3 = document.createElement("div"); foot3.className = "pane2-foot";
+      foot3.textContent = `${kids.length} items · Gallery view · click to activate`;
+      body.appendChild(foot3);
+    } else {
     const ordered = sortEntries(kids);
     const isActiveSide = W.activeSide === 1;
     for (const entry of ordered.slice(0, 400)) {
@@ -7328,6 +7553,7 @@ async function renderSecondPane() {
     const foot = document.createElement("div"); foot.className = "pane2-foot";
     foot.textContent = `${ordered.length} items · ${isActiveSide ? "active pane" : "click to activate"}`;
     body.appendChild(foot);
+    }
   } catch (e) {
     const body = second.querySelector(".pane2-body");
     if (body) body.textContent = String(e);
