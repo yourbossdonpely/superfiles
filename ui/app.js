@@ -899,7 +899,37 @@ function renderListWindow() {
   for (let i = start; i < end; i++) frag.appendChild(buildListRow(S.rows[i], i));
   spacer.appendChild(frag);
 }
+let gridObserver = null;
+let gridShownCount = 0;
+let gridAllShown = true;
+const GRID_PAGE = 600;
+function buildGridTile(entry, iconPx, box) {
+  const tile = document.createElement("div");
+  tile.className = "grow" + (S.selection.has(entry.path) ? " selected" : "");
+  tile.dataset.path = entry.path;
+  tile.dataset.isdir = entry.is_dir ? "1" : "";
+  tile.draggable = true;
+  const ic = document.createElement("div"); ic.className = "gicon";
+  ic.style.width = box + "px"; ic.style.height = box + "px";
+  if (category(entry) === "image") {
+    const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
+    img.style.width = iconPx + "px"; img.style.height = iconPx + "px"; img.style.objectFit = "contain";
+    img.src = convertFileSrc(entry.path);
+    img.onerror = () => { ic.innerHTML = svgKind(entry, iconPx); };
+    ic.appendChild(img);
+  } else ic.innerHTML = svgKind(entry, iconPx);
+  const nm = document.createElement("div"); nm.className = "gname"; nm.textContent = displayName(entry); nm.title = entry.name;
+  const gstG = gitStatusFor(entry.path);
+  if (gstG) { const nb = gitBadgeEl(gstG); nb.classList.add("gname-badge"); nm.appendChild(nb); }
+  const det = document.createElement("div"); det.className = "gdetail";
+  if (entry.is_dir) det.textContent = entry.child_count != null ? entry.child_count + (entry.child_count === 1 ? " item" : " items") : (S.sizes.has(entry.path) && S.sizes.get(entry.path) !== null ? formatSize(S.sizes.get(entry.path)) : "Folder");
+  else if (entry.width && entry.height) det.textContent = `${entry.width} × ${entry.height}`;
+  else det.textContent = formatSize(entry.size);
+  tile.append(ic, nm, det);
+  return tile;
+}
 function renderGrid() {
+  if (gridObserver) { gridObserver.disconnect(); gridObserver = null; }
   const grid = $("grid-view");
   grid.innerHTML = "";
   const items = baseEntries();
@@ -910,54 +940,56 @@ function renderGrid() {
   const minCell = labelW + 16;
   const inner = document.createElement("div"); inner.className = "grid-inner";
   inner.style.gridTemplateColumns = `repeat(auto-fill, minmax(${minCell}px, 1fr))`;
-  const cap = 1500;
   const sections = groupedByKind() ? groupSections(sortEntries(items)) : null;
-  let shown = 0;
-  const addTile = (entry) => {
-    const tile = document.createElement("div");
-    tile.className = "grow" + (S.selection.has(entry.path) ? " selected" : "");
-    tile.dataset.path = entry.path;
-    tile.dataset.isdir = entry.is_dir ? "1" : "";
-    tile.draggable = true;
-    const ic = document.createElement("div"); ic.className = "gicon";
-    ic.style.width = box + "px"; ic.style.height = box + "px";
-    if (category(entry) === "image") {
-      const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
-      img.style.width = iconPx + "px"; img.style.height = iconPx + "px"; img.style.objectFit = "contain";
-      img.src = convertFileSrc(entry.path);
-      img.onerror = () => { ic.innerHTML = svgKind(entry, iconPx); };
-      ic.appendChild(img);
-    } else ic.innerHTML = svgKind(entry, iconPx);
-    const nm = document.createElement("div"); nm.className = "gname"; nm.textContent = displayName(entry); nm.title = entry.name;
-    const det = document.createElement("div"); det.className = "gdetail";
-    if (entry.is_dir) det.textContent = entry.child_count != null ? entry.child_count + (entry.child_count === 1 ? " item" : " items") : (S.sizes.has(entry.path) && S.sizes.get(entry.path) !== null ? formatSize(S.sizes.get(entry.path)) : "Folder");
-    else if (entry.width && entry.height) det.textContent = `${entry.width} × ${entry.height}`;
-    else det.textContent = formatSize(entry.size);
-    tile.append(ic, nm, det);
-    inner.appendChild(tile);
-  };
+  // Flatten to a render queue: headings stay presentation-only markers.
+  const queue = [];
   if (sections) {
     for (const sec of sections) {
-      if (shown >= cap) break;
-      const h = document.createElement("div");
-      h.className = "gheading";
-      h.setAttribute("role", "heading");
-      h.textContent = sec.kind;
-      inner.appendChild(h);
-      for (const entry of sec.items) {
-        if (shown >= cap) break;
-        addTile(entry);
-        shown++;
-      }
+      queue.push({ heading: sec.kind });
+      for (const entry of sec.items) queue.push({ entry });
     }
   } else {
-    for (const entry of items.slice(0, cap)) addTile(entry);
+    for (const entry of sortEntries(items)) queue.push({ entry });
   }
-  if (items.length > cap) {
-    const note = document.createElement("div"); note.className = "grid-note";
-    note.textContent = `Showing first ${cap} of ${items.length} items — switch to List view for the full folder.`;
-    inner.appendChild(note);
-  }
+  let rendered = 0;
+  const renderChunk = () => {
+    const frag = document.createDocumentFragment();
+    while (rendered < queue.length && frag.childElementCount < GRID_PAGE) {
+      const q = queue[rendered++];
+      if (q.heading) {
+        const h = document.createElement("div");
+        h.className = "gheading";
+        h.setAttribute("role", "heading");
+        h.textContent = q.heading;
+        frag.appendChild(h);
+      } else {
+        frag.appendChild(buildGridTile(q.entry, iconPx, box));
+      }
+    }
+    inner.appendChild(frag);
+    gridAllShown = rendered >= queue.length;
+    gridShownCount = queue.filter((q, i) => i < rendered && q.entry).length;
+    const oldNote = grid.querySelector(".grid-note");
+    if (oldNote) oldNote.remove();
+    if (!gridAllShown) {
+      const note = document.createElement("div"); note.className = "grid-note";
+      note.textContent = `Showing ${gridShownCount} of ${items.length} items — scroll for more.`;
+      inner.appendChild(note);
+      const sentinel = document.createElement("div");
+      sentinel.className = "grid-sentinel";
+      sentinel.style.cssText = "height:2px;grid-column:1/-1";
+      inner.appendChild(sentinel);
+      if ("IntersectionObserver" in window) {
+        gridObserver = new IntersectionObserver((ents) => {
+          if (ents.some((e) => e.isIntersecting)) renderChunk();
+        }, { root: grid, rootMargin: "600px" });
+        gridObserver.observe(sentinel);
+      } else {
+        renderChunk();
+      }
+    }
+  };
+  renderChunk();
   grid.appendChild(inner);
 }
 async function initColumns() {
@@ -7020,7 +7052,17 @@ function viewOptionsModal() {
     const viewSel = mkSelect(VIEW_KEYS.map((v) => [v, v[0].toUpperCase() + v.slice(1)]), S.view);
     const sortSel = mkSelect([["name", "Name"], ["kind", "Kind"], ["date", "Date Modified"], ["created", "Date Created"], ["size", "Size"], ["tags", "Tags"]], S.sortKey);
     const ascSel = mkSelect([["1", "Ascending"], ["0", "Descending"]], S.sortDir > 0 ? "1" : "0");
-    const iconSel = mkSelect([[32, "32"], [48, "48"], [64, "64"], [72, "72"], [96, "96"], [128, "128"], [192, "192"], [256, "256"]].map((p) => [String(p[0]), p[0] + " px"]), String(S.iconSize));
+    const iconSel = document.createElement("input");
+    iconSel.type = "range"; iconSel.min = "32"; iconSel.max = "256"; iconSel.step = "4";
+    iconSel.value = String(S.iconSize); iconSel.className = "modal-input";
+    const iconVal = document.createElement("span");
+    iconVal.style.cssText = "font-size:12px;color:var(--secondary);margin-left:8px";
+    iconVal.textContent = iconSel.value + " px";
+    iconSel.addEventListener("input", () => {
+      iconVal.textContent = iconSel.value + " px";
+      S.iconSize = parseInt(iconSel.value, 10) || 72;
+      if (S.view === "icons") renderGrid();
+    });
     const densSel = mkSelect([["0", "Compact (22)"], ["1", "Regular (26)"], ["2", "Roomy (32)"]], String(S.density));
     const altSel = mkSelect([["0", "Off"], ["1", "On"]], S.alternateRows ? "1" : "0");
     const extSel = mkSelect([["1", "Show"], ["0", "Hide"]], S.showExtensions ? "1" : "0");
@@ -7053,7 +7095,10 @@ function viewOptionsModal() {
       toast("View options saved for this folder.");
     });
     btns.append(resetB, ok);
-    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconSel, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, mkLabel("File name extensions"), extSel, btns);
+    const iconRow = document.createElement("div");
+    iconRow.style.cssText = "display:flex;align-items:center;margin-bottom:12px";
+    iconRow.append(iconSel, iconVal);
+    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconRow, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, mkLabel("File name extensions"), extSel, btns);
     setTimeout(() => ok.focus(), 30);
   });
 }
