@@ -5,15 +5,14 @@ source of truth for every IMP row), then `docs/PARITY_CHECKLIST.md` (158-row
 parity matrix). Everything below was true at handoff time and the tree was
 clean and pushed.
 
-## 1. Status snapshot (2026-12-24, end of day)
+## 1. Status snapshot (2026-12-24, continued)
 
 - **Branch:** `master`, remote `https://github.com/yourbossdonpely/superfiles`.
   **The working tree is clean and every change is pushed to `origin master`.**
-  `HEAD` is the commit with subject “Shelf panel (⌥⌘S) + handoff/audit refresh”
-  (run `git log -1 --oneline` to confirm; earlier batch commits are listed in
-  §3).
+  `HEAD` is “IMP-052 Sketch/Procreate design previews” (run `git log -1
+  --oneline` to confirm; earlier batch commits are listed in §3).
 - **Checks at handoff:** `cargo test --manifest-path src-tauri/Cargo.toml`
-  → **151 passed, 0 failed, zero warnings**; `node --check ui/app.js` → clean;
+  → **156 passed, 0 failed, zero warnings**; `node --check ui/app.js` → clean;
   `python tools/verify-foundation.py` → “All foundation checks passed.”
 - **Ledger (`docs/guide/implementation.md`): 47 rows → 41 Done, 5 Partial,
   1 Not started.** Partial rows: IMP-049 (other AI's claim — check its note),
@@ -83,7 +82,9 @@ Committed history (newest last; all on `origin master`):
 | `15a36bb` (parallel AI) | **Package archives** (`.apk`, `.ipa`, `.jar`, `.whl`, `.nupkg`, `.vsix`, `.xpi`, plus `.cbz`/`.epub` browse/extract as zip; `list_archive` labels jar/apk/ipa/whl/…; 1 Rust test) + **design previews** `.kra`/`.ora` (`design_preview.rs`: saved `mergedimage.png` or `Thumbnails/thumbnail.png`, canvas size, layer names, bounded; 3 Rust tests; `preview_design` command + `previewDesign` card) |
 | `a466107` (parallel AI) | **Frecency ranking in palette** (`freqRank` from `sf-freq`; prefix tier first, then frecency) + **Eject volume ⌘E** (`volumes.rs`: Windows kernel32 lock/dismount/allow-removal/eject-media for removable drives and optical discs, refuses system/fixed/network; macOS `diskutil eject`; Linux `umount` on `/proc/mounts` removable mounts; 2 Rust tests; drive context menu, palette, shortcut rows) |
 | `91c3ee3` (other AI) | IMP-044 palette indexed results — palette row marked Done |
-| HEAD (this commit) | **Shelf panel (⌥⌘S)**: floating 240×210 panel (`#shelf` in `ui/index.html`, `.shelf-*` in `ui/styles.css`, Shelf section in `ui/app.js`), persisted in `sf-shelf`; collect by dropping file-list rows or OS files, context-menu/palette “Add to Shelf”/“Add Selection to Shelf”; drag one item or the ⠿ grip to drag all out onto any drop target; Copy Here / Move Here via the transfer queue; Clear; double-click reveals; + this handoff/audit refresh |
+| 860ca13 | **Shelf panel (⌥⌘S)**: floating 240×210 panel (`#shelf` in `ui/index.html`, `.shelf-*` in `ui/styles.css`, Shelf section in `ui/app.js`), persisted in `sf-shelf`; collect by dropping file-list rows or OS files, context-menu/palette “Add to Shelf”/“Add Selection to Shelf”; drag one item or the ⠿ grip to drag all out onto any drop target; Copy Here / Move Here via the transfer queue; Clear; double-click reveals; + handoff/audit refresh |
+| 634a91a, 6becf70 | IMP-052 cert close-out: kind labels + shield icon + `formatCertValidity` (5 headless); parity certs row notes |
+| HEAD (this commit) | IMP-052 Sketch/Procreate: `document.json` pages/artboards + previews PNG for `.sketch`, QuickLook thumbnail + bplist `Document.archive` canvas/layers for `.procreate` (new `bplist.rs` minimal reader + test-only writer, no new deps); shared `previewDesign` card + labels/icons; 5 new Rust asserts; + this handoff refresh |
 
 Parity rows flipped Not started → Partial in these sessions: Packages
 (JAR/APK/IPA/WHL), Preview design files `.kra/.ora`, Frecency ranking in
@@ -100,7 +101,8 @@ commands use `spawn_blocking`):
 | `fs_engine.rs` | Local filesystem engine (list/sizes/create/rename/trash-plan, `same_volume`) |
 | `transfer.rs` | Copy queue, lanes, conflicts, verify, journal/undo/redo, batch rename, `duplicate_paths`, `conflict_diff`, file identity (kernel32 FFI on Windows) |
 | `archive.rs` | zip/tar/tar.gz list/extract/member-read/compress; package containers `.apk .ipa .jar .whl .nupkg .vsix .xpi .cbz .epub` are zip; `zip_format_label`; 7z/rar unsupported |
-| `design_preview.rs` | `.kra` / `.ora` saved artwork + size + layers (new, 3 tests) |
+| `design_preview.rs` | `.kra` / `.ora` / `.sketch` (document.json) / `.procreate` (QuickLook + bplist meta) saved artwork + size + layers (6 tests) |
+| `bplist.rs` | Minimal Apple binary-plist + NSKeyedArchive reader for Procreate docs (2 tests) |
 | `book_preview.rs` | EPUB/CBZ/CBT/subs/JSONL + STL/3MF + base64 helpers (`base64_encode` pub) |
 | `grid_preview.rs` | Delimited/SQLite/XLSX/ODS parsing (quick-xml, rusqlite bundled, zip) |
 | `font_preview.rs`, `track_preview.rs`, `cert_preview.rs` | Font (TTF/OTF/WOFF/TTC), GPX/KML/GeoJSON, PEM/DER certs |
@@ -159,8 +161,8 @@ parity counts), `progress-report.py` (checklist printer),
    for the other AI's activity, then claim the row (convention §2.4).
 2. **IMP-052 leftovers:** Parquet preview (needs a Parquet reader; no crate
    exists in `Cargo.toml` yet — pick a maintained pure-Rust one or propose
-   one), OneNote `.one` preview; Sketch/Procreate design previews (parity row
-   is Partial); WOFF2 needs a Brotli crate; CBR needs a RAR crate.
+   one), OneNote `.one` preview; WOFF2 needs a Brotli crate; CBR needs a RAR
+   crate. (Sketch/Procreate landed — see §3.)
 3. **IMP-054 leftovers:** cloud storage (S3/Azure/GCS), SMB, Docker
    containers, FTPS live TLS handshake test, connection pools.
 4. **Parity Not started rows (57 at handoff):** run
@@ -185,7 +187,7 @@ parity counts), `progress-report.py` (checklist printer),
 ## 6. Commands cheat sheet (Git Bash on Windows; POSIX syntax)
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml    # full Rust suite (151/151 at handoff, zero warnings)
+cargo test --manifest-path src-tauri/Cargo.toml    # full Rust suite (156/156 at handoff, zero warnings)
 node --check ui/app.js                             # JS syntax gate
 python tools/verify-foundation.py                  # repo hard gates
 python tools/progress-report.py                    # print the full parity checklist
