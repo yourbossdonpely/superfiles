@@ -4,6 +4,7 @@ pub mod agent;
 pub mod archive;
 pub mod exif;
 pub mod book_preview;
+pub mod bplist;
 pub mod cert_preview;
 pub mod design_preview;
 pub mod font_preview;
