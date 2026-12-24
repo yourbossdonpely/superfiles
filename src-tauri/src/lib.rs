@@ -5,6 +5,7 @@ pub mod archive;
 pub mod exif;
 pub mod book_preview;
 pub mod cert_preview;
+pub mod design_preview;
 pub mod font_preview;
 pub mod fs_engine;
 pub mod git;
@@ -803,6 +804,14 @@ fn list_history(limit: Option<usize>) -> Vec<transfer::JournalEntry> {
     transfer::list_history(limit.unwrap_or(200))
 }
 
+/// Saved artwork, canvas size, and layer names of a .kra / .ora design file.
+#[tauri::command]
+async fn preview_design(path: String) -> Result<design_preview::DesignInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || design_preview::preview_design(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn list_archive(path: String) -> Result<archive::ArchiveListing, String> {
     tauri::async_runtime::spawn_blocking(move || archive::list_archive(Path::new(&path)))
@@ -941,6 +950,7 @@ pub fn run() {
             preview_font_face,
             preview_track,
             preview_cert,
+            preview_design,
             list_servers,
             parse_server_address,
             lookup_ssh_config_host,

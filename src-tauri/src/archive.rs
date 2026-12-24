@@ -65,7 +65,7 @@ pub fn kind_of(path: &Path) -> ArchiveKind {
         ArchiveKind::TarGz
     } else if name.ends_with(".tar") {
         ArchiveKind::Tar
-    } else if name.ends_with(".zip") || name.ends_with(".jar") || name.ends_with(".whl") || name.ends_with(".cbz") || name.ends_with(".epub") || name.ends_with(".nupkg") || name.ends_with(".vsix") || name.ends_with(".xpi") {
+    } else if name.ends_with(".zip") || name.ends_with(".jar") || name.ends_with(".whl") || name.ends_with(".cbz") || name.ends_with(".epub") || name.ends_with(".nupkg") || name.ends_with(".vsix") || name.ends_with(".xpi") || name.ends_with(".apk") || name.ends_with(".ipa") {
         ArchiveKind::Zip
     } else if name.ends_with(".7z") || name.ends_with(".rar") || name.ends_with(".cab") || name.ends_with(".iso") || name.ends_with(".cpio") || name.ends_with(".xar") || name.ends_with(".onepkg") {
         ArchiveKind::Unsupported
@@ -172,7 +172,28 @@ fn zip_listing(path: &Path) -> Result<ArchiveListing, String> {
     if encrypted {
         return Err(format!("PASSWORD::“{}” is password-protected.", path.display()));
     }
-    Ok(ArchiveListing { entries, complete, total_uncompressed: total, encrypted, format: "zip".into() })
+    Ok(ArchiveListing { entries, complete, total_uncompressed: total, encrypted, format: zip_format_label(path).into() })
+}
+
+/// Package names that are plain zip containers (JAR, APK, IPA, WHL, …).
+fn zip_format_label(path: &Path) -> &'static str {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    for (ext, label) in [
+        (".jar", "jar"),
+        (".apk", "apk"),
+        (".ipa", "ipa"),
+        (".whl", "whl"),
+        (".nupkg", "nupkg"),
+        (".vsix", "vsix"),
+        (".xpi", "xpi"),
+        (".cbz", "cbz"),
+        (".epub", "epub"),
+    ] {
+        if name.ends_with(ext) {
+            return label;
+        }
+    }
+    "zip"
 }
 
 fn dt_to_unix(dt: zip::DateTime) -> Option<i64> {
@@ -816,6 +837,46 @@ mod tests {
         // No staging leftovers in out/.
         let leftovers: Vec<_> = fs::read_dir(root.join("out")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("staging")).collect();
         assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_archives_browse_extract_like_zip() {
+        let root = temp_root("packages");
+        for (file_name, want) in [
+            ("app-release.apk", "apk"),
+            ("MyApp.ipa", "ipa"),
+            ("lib-1.0-py3-none-any.whl", "whl"),
+            ("tool.jar", "jar"),
+        ] {
+            let p = root.join(file_name);
+            let f = fs::File::create(&p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("payload/info.txt", opts).unwrap();
+            zw.write_all(b"package data").unwrap();
+            zw.finish().unwrap();
+            assert_eq!(kind_of(&p), ArchiveKind::Zip, "{file_name} should be a zip");
+            let listing = list_archive(&p).unwrap();
+            assert_eq!(listing.format, want, "{file_name} format label");
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(listing.entries[0].path, "payload/info.txt");
+            let member = read_archive_member(&p, "payload/info.txt", 1024).unwrap();
+            assert_eq!(member, "package data");
+            let out = root.join(format!("out-{want}"));
+            fs::create_dir_all(&out).unwrap();
+            let ex = extract_archive(&p, &out, None).unwrap();
+            assert_eq!(ex.landed.len(), 1);
+            assert_eq!(fs::read_to_string(out.join("payload/info.txt")).unwrap(), "package data");
+        }
+        // A plain .zip still reports "zip".
+        let plain = root.join("plain.zip");
+        let f = fs::File::create(&plain).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("a.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"a").unwrap();
+        zw.finish().unwrap();
+        assert_eq!(list_archive(&plain).unwrap().format, "zip");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -144,7 +144,7 @@ function paneFiles() {
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "heic", "avif", "tiff", "tif"]);
 const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "webm", "mkv", "avi"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "flac", "m4a", "aac", "ogg", "aiff"]);
-const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"]);
+const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "jar", "apk", "ipa", "whl", "nupkg", "vsix", "xpi"]);
 const TEXT_EXTS = new Set(["txt", "log", "csv", "tsv", "json", "jsonl", "yml", "yaml", "toml", "xml", "html", "htm", "css", "js", "ts", "jsx", "tsx", "py", "rs", "swift", "go", "java", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bat", "ps1", "ini", "cfg", "conf", "sql"]);
 function extOf(e) { return (e.extension || "").toLowerCase(); }
 function category(e) {
@@ -162,7 +162,7 @@ function category(e) {
 function kindLabel(e) {
   if (e.is_dir) return "Folder";
   const x = extOf(e);
-  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", ipynb: "Jupyter Notebook", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", tsv: "TSV Document", psv: "PSV Document", db: "SQLite Database", sqlite: "SQLite Database", sqlite3: "SQLite Database", db3: "SQLite Database", ods: "ODS Spreadsheet", xlsm: "Excel Macro Workbook", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation", ttf: "Font", otf: "Font", ttc: "Font Collection", woff: "Web Font", woff2: "Web Font", epub: "EPUB Book", cbz: "Comic Book", cbt: "Comic Book", cbr: "Comic Book", srt: "Subtitles", vtt: "Subtitles", jsonl: "JSON Lines", ndjson: "JSON Lines", har: "HTTP Archive", xcstrings: "Strings Catalog", gpx: "GPX Track", kml: "KML Map", geojson: "GeoJSON Map", stl: "STL 3D Model", "3mf": "3MF 3D Model" };
+  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", ipynb: "Jupyter Notebook", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", jar: "JAR Archive", apk: "Android Package (APK)", ipa: "iOS App Archive (IPA)", whl: "Python Wheel (WHL)", nupkg: "NuGet Package", vsix: "VS Code Extension", xpi: "Firefox Add-on", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", tsv: "TSV Document", psv: "PSV Document", db: "SQLite Database", sqlite: "SQLite Database", sqlite3: "SQLite Database", db3: "SQLite Database", ods: "ODS Spreadsheet", xlsm: "Excel Macro Workbook", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation", ttf: "Font", otf: "Font", ttc: "Font Collection", woff: "Web Font", woff2: "Web Font", epub: "EPUB Book", cbz: "Comic Book", cbt: "Comic Book", cbr: "Comic Book", srt: "Subtitles", vtt: "Subtitles", jsonl: "JSON Lines", ndjson: "JSON Lines", har: "HTTP Archive", xcstrings: "Strings Catalog", gpx: "GPX Track", kml: "KML Map", geojson: "GeoJSON Map", stl: "STL 3D Model", "3mf": "3MF 3D Model", kra: "Krita Document", ora: "OpenRaster Image" };
   return map[x] || (x ? x.toUpperCase() + " File" : "File");
 }
 
@@ -2076,6 +2076,11 @@ function previewContent(entry, big) {
     invoke("list_archive", { path: entry.path })
       .then((listing) => {
         if (!listing.entries?.length) { list.textContent = "(empty archive)"; return; }
+        const fmtHead = document.createElement("div");
+        fmtHead.className = "pv-note";
+        fmtHead.style.cssText = "padding:0 0 6px;text-align:left";
+        fmtHead.textContent = `${String(listing.format || "zip").toUpperCase()} · ${listing.entries.length}${listing.complete === false ? "+" : ""} entr${listing.entries.length === 1 ? "y" : "ies"}`;
+        list.appendChild(fmtHead);
         const ul = document.createElement("ul");
         ul.style.cssText = "list-style:none";
         for (const a of listing.entries.slice(0, 120)) {
@@ -2144,6 +2149,7 @@ function previewContent(entry, big) {
   if (pvExt === "gpx" || pvExt === "kml" || pvExt === "geojson") return previewTrack(entry, wrap, note);
   if (pvExt === "stl") return previewModel(entry, wrap, note, "stl");
   if (pvExt === "3mf") return previewModel(entry, wrap, note, "3mf");
+  if (pvExt === "kra" || pvExt === "ora") return previewDesign(entry, wrap, note);
   if (pvExt === "ipynb") return previewNotebook(entry, wrap, note);
   if (pvExt === "cer" || pvExt === "crt" || pvExt === "der" || pvExt === "pem") return previewCert(entry, wrap, note);
   if (cat === "text") {
@@ -5927,6 +5933,38 @@ function previewComic(entry, wrap, note) {
     img.addEventListener("click", () => show(st.idx + 1));
     show(0);
   }).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+function previewDesign(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.className = "design-prev";
+  box.style.cssText = "width:100%;text-align:left;font-size:12.5px";
+  box.textContent = "Loading design…";
+  wrap.appendChild(box);
+  invoke("preview_design", { path: entry.path })
+    .then((d) => {
+      box.innerHTML = "";
+      const meta = document.createElement("div");
+      meta.className = "pv-note";
+      meta.style.cssText = "padding:0 0 8px;text-align:left;line-height:1.5";
+      const sizePart = d.width && d.height ? `${d.width} × ${d.height} px · ` : "";
+      const layersN = (d.layers || []).length;
+      meta.textContent = `${d.format || "Design"} · ${sizePart}${layersN} layer${layersN === 1 ? "" : "s"} · ${d.image_name || "saved artwork"}`;
+      const img = document.createElement("img");
+      img.alt = entry.name;
+      img.style.cssText = "max-width:100%;max-height:320px;display:block;margin:0 auto 8px;border-radius:6px";
+      img.onerror = () => { img.replaceWith(Object.assign(document.createElement("div"), { className: "pv-note", textContent: "Could not show the saved artwork image." })); };
+      img.src = `data:${d.mime || "image/png"};base64,${d.b64}`;
+      box.append(meta, img);
+      if (layersN) {
+        const ul = document.createElement("ul");
+        ul.style.cssText = "list-style:none;margin:0;padding:0;font-size:12px;color:var(--secondary);line-height:1.6";
+        for (const l of d.layers.slice(0, 40)) { const li = document.createElement("li"); li.textContent = "▸ " + l; ul.appendChild(li); }
+        if (layersN > 40) { const li = document.createElement("li"); li.textContent = `… and ${layersN - 40} more`; ul.appendChild(li); }
+        box.appendChild(ul);
+      }
+    })
+    .catch((e) => { box.textContent = String(e); });
   return wrap;
 }
 function gridPreviewStatic(entry, wrap, note, build) {
