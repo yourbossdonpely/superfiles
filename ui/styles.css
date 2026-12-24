@@ -531,6 +531,34 @@ body.no-inspector #inspector { display: none; }
 .insp-textarea { width: 100%; box-sizing: border-box; resize: vertical; border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; font: inherit; font-size: 12.5px; background: var(--window); color: var(--text); margin-bottom: 8px; }
 .insp-card .pill-btn { margin-top: 0; }
 pre.hl { white-space: pre; overflow: auto; }
+.pv-tools { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-bottom: 1px solid var(--border); width: 100%; box-sizing: border-box; }
+.pv-tool { border: 1px solid var(--border); background: var(--chip); color: var(--secondary); border-radius: 6px; font-size: 11px; line-height: 1; padding: 4px 7px; cursor: pointer; }
+.pv-tool[aria-pressed="true"] { background: var(--selection); color: var(--selection-text, #fff); border-color: transparent; }
+.pv-find { flex: 1; min-width: 0; font-size: 12px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--window); color: var(--text); }
+.pv-find-count { font-size: 11px; color: var(--secondary); min-width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
+.pv-text { width: 100%; max-height: 320px; overflow: auto; box-sizing: border-box; text-align: left; user-select: text; font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace; padding: 10px 12px; }
+.ql-body .pv-text { max-height: 70vh; }
+.insp-preview .pv-text { min-height: 100px; }
+.pv-line { display: flex; align-items: flex-start; gap: 10px; min-height: 1.5em; }
+.pv-ln { flex: 0 0 auto; min-width: 2.2em; text-align: right; color: var(--secondary); opacity: .65; user-select: none; font-variant-numeric: tabular-nums; }
+.pv-lc { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+.pv-nowrap .pv-lc { white-space: pre; word-break: normal; }
+.pv-nowrap .pv-line { width: max-content; min-width: 100%; }
+.pv-nonums .pv-ln { display: none; }
+.pv-tail { color: var(--secondary); font-style: italic; padding-top: 6px; }
+mark.pv-hit { background: color-mix(in srgb, #f2ca44 55%, transparent); color: inherit; border-radius: 2px; }
+mark.pv-hit.cur { background: var(--accent); color: var(--selection-text, #fff); }
+.gal-play + .gal-play { margin-left: 6px; }
+#index-sheet { position: fixed; inset: 0; z-index: 94; background: color-mix(in srgb, var(--window) 96%, transparent); display: flex; flex-direction: column; }
+#index-sheet[hidden] { display: none; }
+.ix-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 600; }
+#ix-grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; padding: 16px; align-content: start; }
+.ix-tile { border: none; background: transparent; color: inherit; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 6px; border-radius: 10px; cursor: pointer; font: inherit; }
+.ix-tile:hover { background: var(--hover); }
+.ix-tile.selected { background: var(--selection); color: var(--selection-text, #fff); }
+.ix-thumb { width: 100%; aspect-ratio: 1 / 1; display: grid; place-items: center; overflow: hidden; border-radius: 8px; background: var(--chip); }
+.ix-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.ix-name { font-size: 11.5px; width: 100%; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hl-kw { color: #c678dd; font-weight: 600; }
 .hl-str { color: #98c379; }
 .hl-com { color: var(--secondary); font-style: italic; }
@@ -754,7 +782,11 @@ kbd {
   display: flex; align-items: center; gap: 6px;
   padding: 3px 8px 3px 10px; border-radius: 7px;
   font-size: 12.5px; white-space: nowrap; max-width: 200px;
+  cursor: default;
 }
+.tab-item:active { cursor: grabbing; }
+.tab-drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+.tab-drop-after { box-shadow: inset -2px 0 0 var(--accent); }
 .tab-item:hover { background: var(--hover); }
 .tab-item.active { background: color-mix(in srgb, var(--text) 13%, transparent); font-weight: 600; }
 .tab-name { overflow: hidden; text-overflow: ellipsis; }

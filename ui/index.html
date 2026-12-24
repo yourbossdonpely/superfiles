@@ -149,6 +149,7 @@
             <div class="gal-name" id="gal-name"></div>
             <div class="gal-detail" id="gal-detail"></div>
             <button class="pill-btn gal-play" id="gal-play" title="Show images full screen">▶ Slideshow</button>
+            <button class="pill-btn gal-play" id="gal-index" title="Index sheet (⌘Return)">▦ Index Sheet</button>
           </div>
           <div class="gal-strip" id="gal-strip"></div>
         </div>
@@ -194,6 +195,10 @@
   <img id="ss-img" alt="">
   <div id="ss-caption"></div>
   <button class="icon-btn ss-nav ss-next" id="ss-next" aria-label="Next image">›</button>
+</div>
+<div id="index-sheet" hidden>
+  <div class="ix-head"><span id="ix-title">Index Sheet</span><button class="icon-btn" id="ix-close" aria-label="Close index sheet">✕</button></div>
+  <div id="ix-grid"></div>
 </div>
 <div id="quicklook" hidden>
   <div class="ql-backdrop" id="ql-backdrop"></div>

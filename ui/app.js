@@ -953,7 +953,7 @@ function renderGrid() {
 }
 async function initColumns() {
   if (!S.entries.length) return;
-  S.columns = [{ path: S.path, entries: S.entries, width: 230 }];
+  S.columns = [{ path: S.path, entries: S.entries }];
   S.activeCol = 0;
   S.colSel = new Map();
   const first = S.entries.find((e) => e.is_dir) || S.entries[0];
@@ -963,7 +963,7 @@ async function initColumns() {
     if (first.is_dir && !first.is_symlink) {
       try {
         const kids = await listDirAny(first.path, S.includeHidden);
-        if (S.view === "columns") S.columns.push({ path: first.path, entries: kids, width: 230 });
+        if (S.view === "columns") S.columns.push({ path: first.path, entries: kids });
       } catch (e) { /* preview pane covers it */ }
     }
   }
@@ -977,7 +977,10 @@ function renderColumns() {
     const pane = document.createElement("div");
     pane.className = "colpane" + (ci === S.activeCol ? " active" : "");
     pane.dataset.col = String(ci);
-    pane.style.width = (col.width || 230) + "px";
+    let maxLen = 4;
+    for (const e of col.entries) { const l = displayName(e).length; if (l > maxLen) maxLen = l; if (maxLen > 80) break; }
+    const fitW = Math.min(460, Math.max(170, Math.round(maxLen * S.textSize * 0.62 + 48)));
+    pane.style.width = (col.width || fitW) + "px";
     const head = document.createElement("div"); head.className = "col-head";
     head.textContent = ci === 0 ? baseName(S.path) : baseName(col.path);
     const body = document.createElement("div"); body.className = "col-body";
@@ -1057,7 +1060,7 @@ async function activateColumn(ci, path) {
     if (!nextExists) {
       try {
         const kids = await listDirAny(entry.path, S.includeHidden);
-        S.columns.push({ path: entry.path, entries: kids, width: 230 });
+        S.columns.push({ path: entry.path, entries: kids });
         S.colSel.set(ci + 1, new Set());
       } catch (e) { toast(String(e), true); }
     }
@@ -1612,6 +1615,77 @@ function highlightCode(text, ext) {
   }
   return out.join("\n");
 }
+function pvMarkHits(codeEl, query) {
+  codeEl.querySelectorAll("mark.pv-hit").forEach((m) => {
+    const p = m.parentNode;
+    while (m.firstChild) p.insertBefore(m.firstChild, m);
+    m.remove();
+    if (p && p.normalize) p.normalize();
+  });
+  const hits = [];
+  if (!query) return hits;
+  const q = query.toLowerCase();
+  const walker = document.createTreeWalker(codeEl, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const val = node.nodeValue;
+    if (!val || !node.parentNode || node.parentNode.closest(".pv-ln")) continue;
+    const low = val.toLowerCase();
+    const positions = [];
+    let from = 0;
+    while (true) {
+      const at = low.indexOf(q, from);
+      if (at < 0) break;
+      positions.push(at);
+      from = at + q.length;
+    }
+    const local = [];
+    for (let i = positions.length - 1; i >= 0; i--) {
+      let target = node;
+      const at = positions[i];
+      if (at > 0) target = target.splitText(at);
+      if (target.nodeValue.length > q.length) target.splitText(q.length);
+      const mark = document.createElement("mark");
+      mark.className = "pv-hit";
+      target.parentNode.insertBefore(mark, target);
+      mark.appendChild(target);
+      local.unshift(mark);
+    }
+    hits.push(...local);
+  }
+  return hits;
+}
+function pvSetupFind(tools, codeEl) {
+  let hits = [], idx = -1;
+  const find = tools.querySelector(".pv-find");
+  const count = tools.querySelector(".pv-find-count");
+  if (!find || !count) return;
+  const showCur = (scroll) => {
+    hits.forEach((m) => m.classList.remove("cur"));
+    if (idx >= 0 && hits[idx]) {
+      hits[idx].classList.add("cur");
+      if (scroll) hits[idx].scrollIntoView({ block: "center" });
+    }
+    count.textContent = !find.value ? "" : (hits.length ? `${idx + 1}/${hits.length}` : "0/0");
+  };
+  find.addEventListener("input", () => {
+    hits = pvMarkHits(codeEl, find.value);
+    idx = hits.length ? 0 : -1;
+    showCur(true);
+  });
+  find.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (!hits.length) return;
+      idx = (idx + (ev.shiftKey ? -1 : 1) + hits.length) % hits.length;
+      showCur(true);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault(); ev.stopPropagation();
+      find.value = ""; hits = pvMarkHits(codeEl, ""); idx = -1; showCur(false); find.blur();
+    }
+  });
+}
 
 /* ---------------- inspector & previews ---------------- */
 function renderMarkdown(src) {
@@ -1773,20 +1847,52 @@ function previewContent(entry, big) {
   if (pvExt === "ipynb") return previewNotebook(entry, wrap, note);
   if (pvExt === "cer" || pvExt === "crt" || pvExt === "der" || pvExt === "pem") return previewCert(entry, wrap, note);
   if (cat === "text") {
-    const pre = document.createElement("pre"); pre.textContent = "Loading preview…"; wrap.appendChild(pre);
+    const ext = extOf(entry);
+    const isCode = CODE_EXTS.has(ext);
+    const tools = document.createElement("div"); tools.className = "pv-tools";
+    const wrapB = document.createElement("button"); wrapB.type = "button"; wrapB.className = "pv-tool"; wrapB.textContent = "Wrap"; wrapB.title = "Toggle word wrap";
+    const numB = document.createElement("button"); numB.type = "button"; numB.className = "pv-tool"; numB.textContent = "#"; numB.title = "Toggle line numbers";
+    const find = document.createElement("input"); find.type = "text"; find.className = "pv-find"; find.placeholder = "Find in preview"; find.spellcheck = false; find.setAttribute("aria-label", "Find in preview");
+    const count = document.createElement("span"); count.className = "pv-find-count";
+    tools.append(wrapB, numB, find, count);
+    const box = document.createElement("div"); box.className = "pv-text";
+    if (isCode) box.classList.add("pv-nowrap"); else box.classList.add("pv-nonums");
+    box.textContent = "Loading preview…";
+    wrap.append(tools, box);
+    wrapB.setAttribute("aria-pressed", String(!isCode));
+    numB.setAttribute("aria-pressed", String(isCode));
+    wrapB.addEventListener("click", () => {
+      box.classList.toggle("pv-nowrap");
+      wrapB.setAttribute("aria-pressed", String(!box.classList.contains("pv-nowrap")));
+    });
+    numB.addEventListener("click", () => {
+      box.classList.toggle("pv-nonums");
+      numB.setAttribute("aria-pressed", String(!box.classList.contains("pv-nonums")));
+    });
+    pvSetupFind(tools, box);
     invoke("read_text", { path: entry.path, maxBytes: 262144 })
       .then((t) => {
         const raw = t || "";
-        const ext = extOf(entry);
-        const tail = t.length >= 262144 ? "\n\n… (preview truncated)" : "";
-        if (raw && CODE_EXTS.has(ext) && raw.length <= 150000) {
-          pre.classList.add("hl");
-          pre.innerHTML = highlightCode(raw, ext) + esc(tail);
-        } else {
-          pre.textContent = (raw || "(empty file)") + tail;
+        const hl = raw && isCode && raw.length <= 150000;
+        const hlLines = hl ? highlightCode(raw, ext).split("\n") : null;
+        const lines = (raw || "(empty file)").split("\n");
+        box.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        lines.forEach((line, i) => {
+          const row = document.createElement("div"); row.className = "pv-line";
+          const ln = document.createElement("span"); ln.className = "pv-ln"; ln.textContent = String(i + 1);
+          const lc = document.createElement("span"); lc.className = "pv-lc";
+          if (hlLines) lc.innerHTML = hlLines[i] || ""; else lc.textContent = line;
+          row.append(ln, lc);
+          frag.appendChild(row);
+        });
+        box.appendChild(frag);
+        if (t.length >= 262144) {
+          const tail = document.createElement("div"); tail.className = "pv-tail"; tail.textContent = "… (preview truncated)";
+          box.appendChild(tail);
         }
       })
-      .catch((e) => { pre.textContent = "Preview unavailable: " + e; });
+      .catch((e) => { box.textContent = "Preview unavailable: " + e; });
     return wrap;
   }
   wrap.innerHTML = `<div style="display:grid;place-items:center;padding:18px">${svgKind(entry, big ? 96 : 72)}</div>`;
@@ -2554,6 +2660,12 @@ $("columns-scroll")?.addEventListener("dblclick", (ev) => {
   const entry = S.columns[ci]?.entries.find((e) => e.path === row.dataset.path);
   if (entry && !entry.is_dir) openEntry(entry);
 });
+$("columns-scroll")?.addEventListener("dblclick", (ev) => {
+  const div = ev.target.closest(".col-div");
+  if (!div) return;
+  const ci = parseInt(div.dataset.col, 10);
+  if (S.columns[ci]) { S.columns[ci].width = null; renderColumns(); }
+});
 $("columns-scroll")?.addEventListener("mousedown", (ev) => {
   const div = ev.target.closest(".col-div");
   if (!div || ev.button !== 0) return;
@@ -2604,6 +2716,45 @@ function renderSlideshow() {
   renderInspector();
 }
 function stepSlideshow(d) { ssIdx += d; renderSlideshow(); renderAll(); }
+function openIndexSheet() {
+  const all = paneFiles();
+  const items = all.filter((e) => !e.is_dir);
+  if (!items.length) { toast("No files in this folder for the index sheet.", true); return; }
+  const sheet = $("index-sheet");
+  if (!sheet) return;
+  const grid = $("ix-grid");
+  const cur = all[S.galleryIdx];
+  grid.innerHTML = "";
+  items.forEach((it) => {
+    const tile = document.createElement("button"); tile.type = "button";
+    tile.className = "ix-tile" + (cur && cur.path === it.path ? " selected" : "");
+    tile.dataset.path = it.path;
+    const thumb = document.createElement("div"); thumb.className = "ix-thumb";
+    if (category(it) === "image" && !isRemotePath(it.path)) {
+      const img = document.createElement("img"); img.loading = "lazy"; img.alt = ""; img.draggable = false;
+      img.src = convertFileSrc(it.path);
+      img.onerror = () => { thumb.innerHTML = svgKind(it, 40); };
+      thumb.appendChild(img);
+    } else thumb.innerHTML = svgKind(it, 40);
+    const nm = document.createElement("div"); nm.className = "ix-name"; nm.textContent = it.name; nm.title = it.name;
+    tile.append(thumb, nm);
+    tile.addEventListener("click", () => {
+      const list = paneFiles();
+      const gi = list.findIndex((e) => e.path === it.path);
+      if (gi >= 0) { S.galleryIdx = gi; selectOnly(it.path); S.focusIndex = gi; }
+      closeIndexSheet();
+      renderAll(); renderInspector();
+    });
+    grid.appendChild(tile);
+  });
+  const title = $("ix-title"); if (title) title.textContent = `Index Sheet — ${items.length} item${items.length === 1 ? "" : "s"}`;
+  sheet.hidden = false;
+  setTimeout(() => { const sel = grid.querySelector(".ix-tile.selected"); if (sel) sel.scrollIntoView({ block: "center" }); }, 30);
+}
+function closeIndexSheet() { const s = $("index-sheet"); if (s) s.hidden = true; }
+$("ix-close")?.addEventListener("click", closeIndexSheet);
+$("index-sheet")?.addEventListener("mousedown", (ev) => { if (ev.target === $("index-sheet")) closeIndexSheet(); });
+$("gal-index")?.addEventListener("click", openIndexSheet);
 $("gal-play")?.addEventListener("click", () => openSlideshow(paneFiles(), S.galleryIdx));
 $("ss-close")?.addEventListener("click", closeSlideshow);
 $("ss-prev")?.addEventListener("click", () => stepSlideshow(-1));
@@ -3055,6 +3206,7 @@ function paletteCommands() {
     go("Show History…", MOD + "+Alt+Z", () => historyModal()),
     go("Reconcile Search Index", "", () => reconcileIndexNow()),
     go("Start Slideshow", "", () => openSlideshow(paneFiles(), S.galleryIdx)),
+    go("Index Sheet (Gallery)", MOD + "+Return", () => openIndexSheet()),
     go("Calculate Folder Sizes", "", () => calculateDiskSizes()),
     go("Connect to Server…", MOD + "+Alt+K", () => connectServerModal()),
     ...(isRemotePath(S.path) && serverKind(parseRemoteUrl(S.path)?.id) === "sftp"
@@ -6287,6 +6439,7 @@ const spring = {
     this.timer = null; this.path = null; this.action = null;
   },
 };
+let tabDrag = null;
 function endDrag() {
   DD.paths = [];
   clearDropHighlight();
@@ -6332,7 +6485,7 @@ function onDragStart(ev) {
   } catch (e) { /* drag still works via DD.paths */ }
 }
 function onDragOver(ev) {
-  if (!ev.dataTransfer) return;
+  if (!ev.dataTransfer || tabDrag) return;
   if (!DD.paths.length) {
     // External files from Explorer/Finder: highlight valid folder targets.
     const hasFiles = ev.dataTransfer.types && [...ev.dataTransfer.types].includes("Files");
@@ -6384,6 +6537,7 @@ function onDragOver(ev) {
   spring.hover(op === "none" || dest.background ? null : dest.path, ev.clientX, ev.clientY, dest.spring);
 }
 async function onDrop(ev) {
+  if (tabDrag) return;
   const dest = ddDestFromEvent(ev);
   let paths = DD.paths.slice();
   const external = !paths.length && ev.dataTransfer?.files?.length;
@@ -6630,6 +6784,10 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "ArrowLeft") { ev.preventDefault(); stepSlideshow(-1); return; }
     return;
   }
+  if ($("index-sheet") && !$("index-sheet").hidden) {
+    const modIx = ev.metaKey || ev.ctrlKey;
+    if (ev.key === "Escape" || (modIx && ev.key === "Enter")) { ev.preventDefault(); closeIndexSheet(); return; }
+  }
   if (ev.target && ev.target.closest && ev.target.closest("#term-panel")) return;
   const inSearch = ev.target === $("search");
   const inPal = ev.target === $("pal-input");
@@ -6686,6 +6844,7 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.key === "\\") { ev.preventDefault(); toggleDualPane(); return; }
   if (mod && ev.altKey && ev.key.toLowerCase() === "k") { ev.preventDefault(); connectServerModal(); return; }
   if (mod && ev.altKey && ev.key === "\\") { ev.preventDefault(); if (W.dual) activateSide(1 - W.activeSide); return; }
+  if (mod && ev.key === "Enter" && S.view === "gallery") { ev.preventDefault(); openIndexSheet(); return; }
   if (mod && ev.key.toLowerCase() === "t") { ev.preventDefault(); newTab(W.activeSide); return; }
   if (mod && ev.key.toLowerCase() === "w") {
     ev.preventDefault();
@@ -6881,6 +7040,20 @@ function renderTabStrips() {
       const b = document.createElement("button");
       b.className = "tab-item" + (i === W.sides[side].shown ? " active" : "");
       b.dataset.path = t.path || S.path;
+      b.dataset.idx = String(i);
+      b.draggable = true;
+      b.addEventListener("dragstart", (ev) => {
+        tabDrag = { side, idx: i };
+        try {
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("application/x-sf-tab", JSON.stringify(tabDrag));
+          ev.dataTransfer.setData("text/plain", "");
+        } catch (e) { /* drag still works via tabDrag */ }
+      });
+      b.addEventListener("dragend", () => {
+        tabDrag = null;
+        document.querySelectorAll(".tab-drop-before,.tab-drop-after").forEach((x) => x.classList.remove("tab-drop-before", "tab-drop-after"));
+      });
       const nm = document.createElement("span"); nm.className = "tab-name"; nm.textContent = baseName(t.path || S.path);
       b.appendChild(nm);
       if (W.sides[side].tabs.length > 1) {
@@ -7005,6 +7178,48 @@ async function moveTabToOtherPane(side, idx) {
     renderTabStrips();
     scheduleSaveSession();
   }
+}
+for (const tside of [0, 1]) {
+  const strip = $("tabstrip-" + tside);
+  if (!strip) continue;
+  strip.addEventListener("dragover", (ev) => {
+    if (!tabDrag) return;
+    ev.preventDefault(); ev.stopPropagation();
+    try { ev.dataTransfer.dropEffect = "move"; } catch (e) { /* ignore */ }
+    strip.querySelectorAll(".tab-drop-before,.tab-drop-after").forEach((x) => x.classList.remove("tab-drop-before", "tab-drop-after"));
+    const over = ev.target.closest ? ev.target.closest(".tab-item") : null;
+    if (over && over.parentElement === strip) {
+      const r = over.getBoundingClientRect();
+      over.classList.add(ev.clientX < r.left + r.width / 2 ? "tab-drop-before" : "tab-drop-after");
+    }
+  });
+  strip.addEventListener("drop", (ev) => {
+    if (!tabDrag) return;
+    ev.preventDefault(); ev.stopPropagation();
+    const src = tabDrag; tabDrag = null;
+    strip.querySelectorAll(".tab-drop-before,.tab-drop-after").forEach((x) => x.classList.remove("tab-drop-before", "tab-drop-after"));
+    if (src.side !== tside) {
+      if (!W.dual) { toast("Dual Pane is off — press " + MOD + "\\ first."); renderTabStrips(); return; }
+      if (W.sides[src.side].tabs.length <= 1) { toast("Can't move the only tab."); renderTabStrips(); return; }
+    }
+    const srcSide = W.sides[src.side], dest = W.sides[tside];
+    const over = ev.target.closest ? ev.target.closest(".tab-item") : null;
+    let at = dest.tabs.length;
+    if (over && over.parentElement === strip) {
+      const overIdx = parseInt(over.dataset.idx, 10);
+      const r = over.getBoundingClientRect();
+      at = ev.clientX < r.left + r.width / 2 ? overIdx : overIdx + 1;
+    }
+    const destActive = dest.tabs[dest.shown] || null;
+    const [moved] = srcSide.tabs.splice(src.idx, 1);
+    if (!moved) { renderTabStrips(); return; }
+    if (src.side === tside && src.idx < at) at -= 1;
+    dest.tabs.splice(Math.max(0, Math.min(dest.tabs.length, at)), 0, moved);
+    dest.shown = Math.max(0, dest.tabs.indexOf(destActive));
+    if (src.side !== tside) srcSide.shown = Math.max(0, Math.min(srcSide.tabs.length - 1, srcSide.shown));
+    const act = W.sides[W.activeSide];
+    showTabPath(W.activeSide, act.shown).then(() => renderTabStrips());
+  });
 }
 async function toggleDualPane() {
   if (!W.dual) {
