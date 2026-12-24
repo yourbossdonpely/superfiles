@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+"""Super Files by Don PELY
+Copyright (C) 2026 Don PELY
+
+Free software under GPL-3.0 with the GPLv3 section 7(b) additional term
+requiring preservation of the attribution "Super Files by Don PELY —
+Copyright (C) 2026 Don PELY" (see NOTICE.md). Distributed WITHOUT ANY
+WARRANTY; see the GNU General Public License for more details.
+"""
+
 """Verify the Super Files by Don PELY foundation documents.
 
 Checks (the one thing that must not break for this foundation):
@@ -51,6 +60,24 @@ notice = read("NOTICE.md")
 check("NOTICE retains upstream MIT copyright",
       "Copyright (c) 2026 Cristian Pufu" in notice and "MIT License" in notice)
 check("NOTICE carries Don PELY copyright", "Copyright © 2026 Don PELY" in notice)
+check("NOTICE carries required GPLv3 7(b) attribution term",
+      "7(b)" in notice and "Don PELY" in notice and "preserv" in notice.lower())
+check("LICENSE stays verbatim GPL-3.0 (name lives in NOTICE/headers per FSF)",
+      "GNU GENERAL PUBLIC LICENSE" in license_text and "Version 3, 29 June 2007" in license_text)
+# Every owned source file must carry the attribution header (tools/add-attribution.py).
+_missing = []
+for _root in ("src-tauri/src", "ui", "tools"):
+    for _p in (ROOT / _root).rglob("*"):
+        if not _p.is_file() or _p.suffix not in (".rs", ".js", ".py", ".ps1", ".css"):
+            continue
+        if "vendor" in _p.parts:
+            continue
+        _head = _p.read_text(encoding="utf-8", errors="ignore")[:1200]
+        if "Don PELY" not in _head or "Copyright (C) 2026 Don PELY" not in _head:
+            _missing.append(str(_p.relative_to(ROOT)))
+if _missing:
+    print("  missing attribution in:", ", ".join(_missing[:8]))
+check("every owned source file carries Don PELY attribution header", not _missing)
 
 plan = read("docs/PORTING_PLAN.md")
 check("PORTING_PLAN exists", bool(plan))

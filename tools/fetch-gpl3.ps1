@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # fetch-gpl3.ps1 - download the verbatim GPL-3.0 text into the root LICENSE file.
 # Source: https://www.gnu.org/licenses/gpl-3.0.txt (verbatim copies are allowed).
 $ErrorActionPreference = 'Stop'

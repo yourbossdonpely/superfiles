@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # bench.ps1 - run the Rust-engine performance gates (docs/QA_GATES.md) on the QA fixture.
 # Requires the fixture: python .\tools\make-fixture.py
 $ErrorActionPreference = 'Stop'

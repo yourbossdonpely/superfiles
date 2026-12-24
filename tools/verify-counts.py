@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+"""Super Files by Don PELY
+Copyright (C) 2026 Don PELY
+
+Free software under GPL-3.0 with the GPLv3 section 7(b) additional term
+requiring preservation of the attribution "Super Files by Don PELY —
+Copyright (C) 2026 Don PELY" (see NOTICE.md). Distributed WITHOUT ANY
+WARRANTY; see the GNU General Public License for more details.
+"""
+
 """Verify ledger + parity counts from the actual files. Stdlib only."""
 import pathlib
 import re

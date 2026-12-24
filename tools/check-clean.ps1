@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # check-clean.ps1 - commit-immediately gate: tree must be clean before new work.
 # Fails (exit 1) listing dirty files. Another agent's claimed in-flight files
 # are exempt only if named in docs/guide/implementation.md claims - pass

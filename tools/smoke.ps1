@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # smoke.ps1 - launch the built Super Files app on the QA fixture, screenshot its
 # window, and stop it. Proves the Windows build runs and shows the real UI.
 # Usage: .\tools\smoke.ps1 [-Exe <path>] [-Shot <path>] [-WaitSeconds 8]

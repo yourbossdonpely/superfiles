@@ -8,6 +8,22 @@ Copyright © 2026 Don PELY
 New work in this repository is licensed under the GNU General Public
 License version 3 (GPL-3.0). The full license text is in [LICENSE](LICENSE).
 
+### Required attribution — GPLv3 §7(b) additional term (must be preserved)
+
+Pursuant to GPLv3 section 7(b), the copyright holder adds this additional
+term to the material in this repository: **every copy or modified version
+must preserve the author attribution**
+
+> **Super Files by Don PELY — Copyright (C) 2026 Don PELY**
+
+in the source material and in the Appropriate Legal Notices displayed by
+works containing it (e.g. the app's About/legal notices, README, NOTICE).
+Removing this attribution is a violation of the license terms and
+terminates the remover's rights under GPLv3 §8 (FSF: additional
+requirements in the §7(b) list "may not be removed" by downstream users).
+You may copy, modify, and redistribute this software freely under
+GPL-3.0 — ** Don PELY's name must stay. **
+
 This program is distributed in the hope that it will be useful, but
 WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU

@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # check-env.ps1 - report the local toolchain for Super Files by Don PELY.
 # Prints PASS/MISSING per tool plus its version. Missing optional tools are
 # reported, not fatal; git is the only hard requirement.

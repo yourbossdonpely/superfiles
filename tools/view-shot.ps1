@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # view-shot.ps1 - screenshot one named view (icons/list/columns/gallery/disk) of the fixture.
 # Seeds the per-folder view preference in WebView2 localStorage via the app's own
 # storage keys is not possible cross-process, so instead it uses the keyboard:

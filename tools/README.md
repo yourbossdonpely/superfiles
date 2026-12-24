@@ -20,6 +20,7 @@ Rule for this repo: **all helper scripts, downloaded tools, and one-off utilitie
 | `check-clean.ps1` | Commit-immediately gate: fails if the tree has uncommitted work (run before starting new work). `-AllowClaimed` acknowledges the other AI’s claimed files. |
 | `progress-report.py` | Prints the full zero-to-end checklist (✔️ Done / ◐ Partial / ❌ Not started) from the ledger + parity counts. |
 | `sync-docs.py` | Regenerates every count/status line in README, ledger, plan, and parity checklist from verified reality (`--tests N` after a fresh cargo run, `--log` appends a progress line). |
+| `add-attribution.py` | Ensures every owned source file carries Don PELY's GPL-3.0 §7(b) attribution header (required, non-removable). |
 | `view-shot.ps1` | Screenshots one named view (`icons/list/columns/gallery/disk`) of the fixture: launches the app, presses Ctrl+1..5, captures with PrintWindow. |
 
 ## Run them

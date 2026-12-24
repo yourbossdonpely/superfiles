@@ -1,3 +1,8 @@
+/* Super Files by Don PELY
+   Copyright (C) 2026 Don PELY
+   Free software under GPL-3.0 with the GPLv3 §7(b) additional term requiring
+   preservation of the attribution "Super Files by Don PELY — Copyright (C)
+   2026 Don PELY" (see NOTICE.md). Distributed WITHOUT ANY WARRANTY. */
 /* Super Files by Don PELY — renderer.
    One UI for Windows, macOS and Linux. All filesystem work goes to the Rust
    backend (src-tauri) through Tauri commands; this file only draws and reacts. */
@@ -3970,6 +3975,29 @@ async function saveCurrentSearch() {
   toast("Saved search added to the sidebar.");
 }
 $("btn-shortcuts").addEventListener("click", () => shortcutsModal());
+function aboutModal() {
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell("About Super Files by Don PELY");
+    const body = document.createElement("div");
+    body.style.cssText = "font-size:13px;line-height:1.6;user-select:text";
+    body.innerHTML =
+      `<div style="text-align:center;margin-bottom:10px"><div style="font-size:17px;font-weight:700">Super Files by Don PELY</div>` +
+      `<div style="color:var(--secondary);font-size:12.5px">A fast, keyboard-first file manager for Windows, macOS and Linux</div></div>` +
+      `<p><strong>Copyright (C) 2026 Don PELY</strong></p>` +
+      `<p>This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version, with the additional term in GPLv3 section 7(b) requiring preservation of the author attribution “Super Files by Don PELY — Copyright (C) 2026 Don PELY” in this material and in Appropriate Legal Notices. See NOTICE.md in the source distribution.</p>` +
+      `<p>This program is distributed in the hope that it will be useful, but <strong>WITHOUT ANY WARRANTY</strong>; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.</p>` +
+      `<p style="color:var(--secondary);font-size:12px">Upstream design and behavior are based on Strata Files by Cristian Pufu (MIT License; attribution retained in NOTICE.md). This project is not affiliated with or endorsed by the upstream author or by Apple. Vendored components: pdf.js (Apache-2.0), xterm.js (MIT) — see ui/vendor/*/LICENSE.</p>` +
+      `<p style="color:var(--secondary);font-size:12px">You should have received a copy of the GNU General Public License along with this program. If not, see https://www.gnu.org/licenses/.</p>`;
+    const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
+    const ok = document.createElement("button"); ok.className = "modal-btn primary"; ok.textContent = "Done";
+    ok.addEventListener("click", () => closeModal(true));
+    btns.appendChild(ok);
+    card.append(body, btns);
+    setTimeout(() => ok.focus(), 30);
+  });
+}
+$("btn-about")?.addEventListener("click", () => aboutModal());
 $("insight-large").addEventListener("click", openLargeFiles);
 $("insight-dup").addEventListener("click", openDuplicates);
 $("btn-scope").insertAdjacentHTML("afterend", `<button class="scope-btn" id="btn-save-search" title="Save this search">★</button>`);

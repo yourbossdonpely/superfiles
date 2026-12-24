@@ -1,3 +1,4 @@
+# Super Files by Don PELY — Copyright (C) 2026 Don PELY — GPL-3.0 §7(b) attribution must be preserved (see NOTICE.md)
 # clone-upstream.ps1 - fetch the upstream Strata Files (macOS) reference sources
 # into upstream/strata-files/ for the Super Files port. upstream/ is local,
 # git-ignored reference material; this project's own history stays clean.
