@@ -557,6 +557,16 @@ body.no-inspector #inspector { display: none; }
 .gd-del { background: rgba(208, 68, 60, .20); }
 .gd-hunk { color: #4c7fd6; }
 .gd-meta { color: var(--secondary); }
+.cmp-info { font-size: 12px; color: var(--secondary); margin-bottom: 8px; }
+.cmp-box { flex: 1; min-height: 0; height: 54vh; overflow: auto; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; font: 12px/1.45 ui-monospace, "SF Mono", Consolas, monospace; }
+.cmp-rows { min-width: max-content; }
+.cmp-row { display: grid; grid-template-columns: 44px minmax(160px, 1fr) 44px minmax(160px, 1fr); }
+.cmp-row > span { padding: 0 8px; min-height: 1.45em; white-space: pre; }
+.cmp-row .cmp-ln { text-align: right; color: var(--secondary); opacity: .7; user-select: none; padding-right: 6px; }
+.cmp-row.del > span:nth-child(1), .cmp-row.del > span:nth-child(2) { background: rgba(208, 68, 60, .20); }
+.cmp-row.add > span:nth-child(3), .cmp-row.add > span:nth-child(4) { background: rgba(46, 158, 79, .20); }
+.cmp-head { position: sticky; top: 0; background: var(--window); border-bottom: 1px solid var(--border); font-weight: 600; }
+.cmp-head > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 pre.hl { white-space: pre; overflow: auto; }
 .pv-tools { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-bottom: 1px solid var(--border); width: 100%; box-sizing: border-box; }
 .pv-tool { border: 1px solid var(--border); background: var(--chip); color: var(--secondary); border-radius: 6px; font-size: 11px; line-height: 1; padding: 4px 7px; cursor: pointer; }

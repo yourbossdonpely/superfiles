@@ -18,7 +18,7 @@ const convertFileSrc = (p) => core.convertFileSrc(p);
 const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || "");
 const MOD = IS_MAC ? "⌘" : "Ctrl";
 const ROW_H = 26;
-const LS_VIEW = "sf-view", LS_THEME = "sf-theme", LS_FAVS = "sf-favs", LS_RECENTS = "sf-recents", LS_DENSITY = "sf-density", LS_ICON = "sf-icon-size", LS_TEXT = "sf-text-size", LS_ALTERNATE = "sf-alternate-rows", LS_EXT = "sf-name-extensions", LS_FOLDER = "sf-folder-settings", LS_TOOLBAR = "sf-toolbar";
+const LS_VIEW = "sf-view", LS_THEME = "sf-theme", LS_FAVS = "sf-favs", LS_RECENTS = "sf-recents", LS_DENSITY = "sf-density", LS_ICON = "sf-icon-size", LS_TEXT = "sf-text-size", LS_ALTERNATE = "sf-alternate-rows", LS_EXT = "sf-name-extensions", LS_FOLDER = "sf-folder-settings", LS_TOOLBAR = "sf-toolbar", LS_VERIFY = "sf-verify-copies";
 // Upstream view modes (raw values): list0 grid1 columns2 treemap3 gallery4.
 const VIEW_IDX = { icons: 1, list: 0, columns: 2, gallery: 4, disk: 3 };
 const IDX_VIEW = ["list", "icons", "columns", "disk", "gallery"];
@@ -51,7 +51,7 @@ const S = {
   themeId: "system", themeMode: "auto",
   themes: [],
   density: 1, iconSize: 72, textSize: 13,
-  alternateRows: false, showExtensions: true,
+  alternateRows: false, showExtensions: true, verifyCopies: localStorage.getItem(LS_VERIFY) === "1",
   columns: [], activeCol: 0, colSel: new Map(),
   galleryIdx: 0, gallerySeq: 0,
   tagFilter: "",
@@ -712,12 +712,26 @@ function readFolderSettings() {
 function writeFolderSettings(all) {
   try { localStorage.setItem(LS_FOLDER, JSON.stringify(all)); } catch (e) { /* storage full/unavailable: settings just don't persist */ }
 }
+function globalDefaults() {
+  const fv = localStorage.getItem(LS_VIEW);
+  const mode = VIEW_KEYS.includes(fv) ? fv : (fv === "grid" ? "icons" : "list");
+  const sort = localStorage.getItem("sf-sort");
+  return {
+    mode,
+    sort: ["name", "date", "created", "size", "kind", "tags"].includes(sort) ? sort : "name",
+    ascending: localStorage.getItem("sf-sortdir") !== "0",
+    grouping: localStorage.getItem("sf-grouping") === "kind" ? "kind" : "none",
+  };
+}
 function applyFolderPrefs() {
+  const dflt = globalDefaults();
   const rec = readFolderSettings()[folderKey(S.path)];
   if (rec && VIEW_KEYS.includes(rec.mode)) S.view = rec.mode;
+  else S.view = dflt.mode;
   if (rec && rec.sort && ["name", "date", "created", "size", "kind", "tags"].includes(rec.sort)) S.sortKey = rec.sort;
-  if (rec) S.sortDir = rec.ascending === false ? -1 : 1;
-  S.groupBy = rec && rec.grouping === "kind" ? "kind" : "none";
+  else S.sortKey = dflt.sort;
+  S.sortDir = rec ? (rec.ascending === false ? -1 : 1) : (dflt.ascending ? 1 : -1);
+  S.groupBy = rec && rec.grouping === "kind" ? "kind" : (rec ? "none" : dflt.grouping);
 }
 function saveFolderPrefs() {
   if (!S.path || S.searchMode === "all" || S.searchResults) return;
@@ -2535,6 +2549,66 @@ function showContextMenu(x, y, items) {
   document.addEventListener("keydown", onKey, true);
   ctxCleanup = () => { document.removeEventListener("mousedown", onDown, true); document.removeEventListener("keydown", onKey, true); };
 }
+function verifyCopiesOn() { return localStorage.getItem(LS_VERIFY) === "1"; }
+async function duplicatePaths(paths) {
+  if (!paths.length) { toast("Select items to duplicate."); return; }
+  try {
+    const landed = await invoke("duplicate_paths", { paths, verify: verifyCopiesOn() });
+    toast(`Duplicated ${landed.length} item${landed.length === 1 ? "" : "s"}.`);
+    await loadCurrent();
+    if (landed.length) { S.selection = new Set(landed); renderAll(); renderInspector(); }
+  } catch (e) { toast(String(e), true); }
+}
+function duplicateSelection() {
+  const sel = selectedEntries().filter((e) => !isRemotePath(e.path));
+  if (!sel.length) { toast("Select items to duplicate."); return; }
+  duplicatePaths(sel.map((e) => e.path));
+}
+async function compareSelectedModal() {
+  const sel = selectedEntries().filter((e) => !isRemotePath(e.path) && !e.is_dir);
+  if (sel.length !== 2) { toast("Select exactly two files to compare.", true); return; }
+  const [a, b] = sel;
+  const card = modalShell("Compare Selected Files");
+  card.classList.add("wide", "git-modal", "cmp-modal");
+  const head = document.createElement("div"); head.className = "git-modal-head";
+  head.textContent = `${a.name}  ↔  ${b.name}`;
+  const info = document.createElement("div"); info.className = "cmp-info"; info.textContent = "Comparing…";
+  const box = document.createElement("div"); box.className = "cmp-box";
+  card.append(head, info, box);
+  const btns = document.createElement("div"); btns.className = "modal-btns";
+  const close = document.createElement("button"); close.type = "button"; close.className = "modal-btn"; close.textContent = "Close";
+  close.addEventListener("click", () => closeModal(null));
+  btns.appendChild(close);
+  card.appendChild(btns);
+  try {
+    const d = await invoke("conflict_diff", { source: a.path, dest: b.path, maxLines: 3000 });
+    if (d.identical) { info.textContent = "The files have the same contents."; return; }
+    if (d.is_binary) { info.textContent = "Binary files — no text compare."; return; }
+    if (d.too_large && !d.rows.length) { info.textContent = `Too large to compare. Sizes: ${formatSize(d.a_size)} vs ${formatSize(d.b_size)}.`; return; }
+    info.textContent = `${d.rows.length} diff row${d.rows.length === 1 ? "" : "s"}` + (d.too_large ? " (shortened — files are large)" : "") + " · red = only in the first file · green = only in the second";
+    const table = document.createElement("div"); table.className = "cmp-rows";
+    const headRow = document.createElement("div"); headRow.className = "cmp-row cmp-head";
+    for (const t of ["#", a.name, "#", b.name]) { const c = document.createElement("span"); c.textContent = t; c.title = t; headRow.appendChild(c); }
+    table.appendChild(headRow);
+    const frag = document.createDocumentFragment();
+    let ia = 0, ib = 0;
+    for (const r of d.rows) {
+      const row = document.createElement("div");
+      row.className = "cmp-row " + (r.tag === "eq" ? "eq" : r.tag === "del" ? "del" : "add");
+      const na = document.createElement("span"); na.className = "cmp-ln";
+      const ta = document.createElement("span"); ta.className = "cmp-txt";
+      const nb = document.createElement("span"); nb.className = "cmp-ln";
+      const tb = document.createElement("span"); tb.className = "cmp-txt";
+      if (r.tag === "eq") { ia++; ib++; na.textContent = String(ia); nb.textContent = String(ib); ta.textContent = r.a ?? ""; tb.textContent = r.b ?? ""; }
+      else if (r.tag === "del") { ia++; na.textContent = String(ia); ta.textContent = r.a ?? ""; }
+      else { ib++; nb.textContent = String(ib); tb.textContent = r.b ?? ""; }
+      row.append(na, ta, nb, tb);
+      frag.appendChild(row);
+    }
+    table.appendChild(frag);
+    box.appendChild(table);
+  } catch (e) { info.textContent = String(e); }
+}
 function entryContextItems(entry) {
   // Commands act on the full selection when the clicked item is part of it
   // (upstream rule: every view hands commands exactly its selection).
@@ -2563,6 +2637,8 @@ function entryContextItems(entry) {
   items.push(
     { sep: true },
     { label: inMulti ? `Rename ${targets.length} Items…` : "Rename…", hint: inMulti ? "" : "F2", action: () => { if (inMulti) batchRenameModal(targets); else renameEntry(entry); } },
+    ...(remote ? [] : [{ label: inMulti ? `Duplicate ${targets.length} Items` : "Duplicate", hint: MOD + "+D", action: () => duplicatePaths(targets.map((t) => t.path)) }]),
+    ...(targets.length === 2 && targets.every((t) => !t.is_dir && !isRemotePath(t.path)) ? [{ label: "Compare Selected Files…", action: () => compareSelectedModal() }] : []),
     ...(remote ? [] : [{ label: inMulti ? `Compress ${targets.length} Items…` : "Compress…", action: () => compressEntries(targets) }]),
     remote
       ? { label: inMulti ? `Delete ${targets.length} Items…` : "Delete…", hint: "Delete", danger: true, action: () => trashEntries(targets) }
@@ -3544,6 +3620,8 @@ function paletteCommands() {
     go("Customize Toolbar…", "", () => customizeToolbarModal()),
     go("Copy To…", "", () => copyMoveTo("copy")),
     go("Move To…", "", () => copyMoveTo("move")),
+    go("Duplicate", MOD + "+D", () => duplicateSelection()),
+    go("Compare Selected Files…", "", () => compareSelectedModal()),
     go("Batch Rename…", "", () => batchRenameModal()),
     go("Compress Selection…", "", () => compressEntries(selectedEntries())),
     go("Undo Last", MOD + "+Z", () => runUndo()),
@@ -6954,7 +7032,7 @@ async function onDrop(ev) {
     if (!files.length) { toast("Couldn't read the dropped file paths on this platform.", true); return; }
     // Enqueue through the transfer queue (conflict-safe, never overwrite).
     try {
-      const job = await invoke("enqueue_transfer", { sources: files, destDir: dest.path, mode: dest.path === S.path ? "copy" : "copy", verify: false });
+      const job = await invoke("enqueue_transfer", { sources: files, destDir: dest.path, mode: dest.path === S.path ? "copy" : "copy", verify: verifyCopiesOn() });
       toast(`Copying ${files.length} dropped item(s)${job.state === "AwaitingDecision" ? " — resolve conflicts in Transfers" : ""}.`);
       if ($("transfers-panel").hidden) toggleTransfersPanel();
       pollTransfers();
@@ -7008,7 +7086,7 @@ async function onDrop(ev) {
 async function dropTransfer(paths, destDir, mode) {
   const label = mode === "copy" ? "Copy" : "Move";
   try {
-    const job = await invoke("enqueue_transfer", { sources: paths, destDir, mode, verify: false });
+    const job = await invoke("enqueue_transfer", { sources: paths, destDir, mode, verify: verifyCopiesOn() });
     if (job.state === "AwaitingDecision") {
       toast(`${label} needs decisions — resolve conflicts in Transfers.`);
       if ($("transfers-panel").hidden) toggleTransfersPanel();
@@ -7064,7 +7142,7 @@ async function transferToOtherPane(mode, presetSel, presetDest) {
   if (!ok) return;
   try {
     // Queue it (fire-and-panel): conflicts pause the job for the sheet; no batch refusal.
-    const job = await invoke("enqueue_transfer", { sources: sel.map((e) => e.path), destDir, mode, verify: false });
+    const job = await invoke("enqueue_transfer", { sources: sel.map((e) => e.path), destDir, mode, verify: verifyCopiesOn() });
     toast(`${label} queued → ${baseName(destDir)}${job.state === "AwaitingDecision" ? " — resolve conflicts in Transfers" : ""}`);
     if (!$("transfers-panel").hidden) pollTransfers();
     else toggleTransfersPanel();
@@ -7115,15 +7193,33 @@ function viewOptionsModal() {
     const densSel = mkSelect([["0", "Compact (22)"], ["1", "Regular (26)"], ["2", "Roomy (32)"]], String(S.density));
     const altSel = mkSelect([["0", "Off"], ["1", "On"]], S.alternateRows ? "1" : "0");
     const extSel = mkSelect([["1", "Show"], ["0", "Hide"]], S.showExtensions ? "1" : "0");
+    const verifySel = mkSelect([["1", "On (byte-for-byte check)"], ["0", "Off"]], verifyCopiesOn() ? "1" : "0");
     const groupSel = mkSelect([["none", "None"], ["kind", "Kind"]], S.groupBy === "kind" ? "kind" : "none");
     const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
     const resetB = document.createElement("button"); resetB.className = "modal-btn"; resetB.textContent = "Reset for This Folder";
-    resetB.addEventListener("click", () => {
+    resetB.addEventListener("click", async () => {
       const all = readFolderSettings();
       delete all[folderKey(S.path)];
       writeFolderSettings(all);
+      // Upstream Reset: removes only this folder's record, then the folder
+      // follows the global defaults immediately (re-applied here).
+      S.view = globalDefaults().mode;
+      S.sortKey = globalDefaults().sort;
+      S.sortDir = globalDefaults().ascending ? 1 : -1;
+      await setView(S.view, false);
       closeModal(true);
       toast("Folder view reset to defaults.");
+    });
+    const useDefaultsB = document.createElement("button"); useDefaultsB.className = "modal-btn"; useDefaultsB.textContent = "Use as Defaults";
+    useDefaultsB.title = "Make these settings the default for every folder without its own saved view";
+    useDefaultsB.addEventListener("click", () => {
+      // Upstream: writes all five global keys, leaves this folder's record intact.
+      localStorage.setItem(LS_VIEW, viewSel.value);
+      localStorage.setItem(LS_ICON, String(parseInt(iconSel.value, 10) || 72));
+      localStorage.setItem("sf-sort", sortSel.value);
+      localStorage.setItem("sf-sortdir", ascSel.value);
+      localStorage.setItem("sf-grouping", groupSel.value);
+      toast("These settings are now the defaults for all folders.");
     });
     const ok = document.createElement("button"); ok.className = "modal-btn primary"; ok.textContent = "Done";
     ok.addEventListener("click", async () => {
@@ -7135,6 +7231,8 @@ function viewOptionsModal() {
       S.groupBy = groupSel.value === "kind" ? "kind" : "none";
       S.showExtensions = extSel.value === "1";
       localStorage.setItem(LS_EXT, S.showExtensions ? "1" : "0");
+      S.verifyCopies = verifySel.value === "1";
+      localStorage.setItem(LS_VERIFY, S.verifyCopies ? "1" : "0");
       localStorage.setItem(LS_ICON, String(S.iconSize));
       localStorage.setItem(LS_DENSITY, String(S.density));
       localStorage.setItem(LS_ALTERNATE, S.alternateRows ? "1" : "0");
@@ -7143,11 +7241,11 @@ function viewOptionsModal() {
       await setView(mode, true);
       toast("View options saved for this folder.");
     });
-    btns.append(resetB, ok);
+    btns.append(useDefaultsB, resetB, ok);
     const iconRow = document.createElement("div");
     iconRow.style.cssText = "display:flex;align-items:center;margin-bottom:12px";
     iconRow.append(iconSel, iconVal);
-    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconRow, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, mkLabel("File name extensions"), extSel, btns);
+    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconRow, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, mkLabel("File name extensions"), extSel, mkLabel("Verify copies (byte-for-byte check after copy)"), verifySel, btns);
     setTimeout(() => ok.focus(), 30);
   });
 }
@@ -7252,6 +7350,7 @@ document.addEventListener("keydown", (ev) => {
     if (vi >= 0) { ev.preventDefault(); setView(VIEW_KEYS[vi]); return; }
   }
   if (mod && ev.key.toLowerCase() === "a") { ev.preventDefault(); selectAll(); return; }
+  if (mod && !ev.shiftKey && ev.key.toLowerCase() === "d") { ev.preventDefault(); duplicateSelection(); return; }
   if (mod && ev.shiftKey && ev.key.toLowerCase() === "n") { ev.preventDefault(); newItem("dir"); return; }
   if (mod && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (mod && ev.key === "[") { ev.preventDefault(); goBack(); return; }
