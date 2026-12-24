@@ -1240,7 +1240,40 @@ async function measureTree(root, token) {
   if (token !== S.diskSeq) return null;
   return { items: top, sizes };
 }
+let diskTrail = []; // drilled folder paths inside Disk Usage (root = S.path depth 0)
+function diskRootPath() { return diskTrail.length ? diskTrail[0].root : S.path; }
+async function drillDiskFolder(entry) {
+  if (!entry || !entry.is_dir) return;
+  const token = ++S.diskSeq;
+  if (!diskTrail.length) diskTrail = [{ root: S.path, path: S.path }];
+  diskTrail.push({ root: diskTrail[0].root, path: entry.path });
+  S.diskState = "loading";
+  S.diskData = null;
+  renderDisk();
+  let top = [];
+  try { top = await invoke("list_dir", { path: entry.path, includeHidden: S.includeHidden }); } catch (e) { top = []; }
+  if (token !== S.diskSeq) return;
+  S.diskData = { items: top, sizes: new Map() };
+  S.diskState = "lazy";
+  renderDisk();
+}
+async function diskGoTo(index) {
+  const token = ++S.diskSeq;
+  if (index <= 0) { diskTrail = []; }
+  else diskTrail = diskTrail.slice(0, index + 1);
+  const target = index <= 0 ? S.path : diskTrail[diskTrail.length - 1].path;
+  S.diskState = "loading";
+  S.diskData = null;
+  renderDisk();
+  let top = [];
+  try { top = await invoke("list_dir", { path: target, includeHidden: S.includeHidden }); } catch (e) { top = []; }
+  if (token !== S.diskSeq) return;
+  S.diskData = { items: top, sizes: new Map() };
+  S.diskState = "lazy";
+  renderDisk();
+}
 async function startDisk() {
+  diskTrail = [];
   if (isRemotePath(S.path)) { toast("Disk Usage isn’t available for servers.", true); S.diskState = "idle"; if (S.view === "disk") setView("list"); return; }
   const token = ++S.diskSeq;
   S.diskState = "loading";
@@ -1406,7 +1439,10 @@ function renderDisk(skipStatus) {
     tile.addEventListener("click", () => {
       if (r.item.entry) { selectOnly(r.item.entry.path); S.focusIndex = (S.rows || []).findIndex((x) => x.entry && x.entry.path === r.item.entry.path); renderAll(); renderInspector(); }
     });
-    tile.addEventListener("dblclick", () => { if (r.item.entry) openEntry(r.item.entry); });
+    tile.addEventListener("dblclick", () => {
+      if (r.item.entry?.is_dir) drillDiskFolder(r.item.entry);
+      else if (r.item.entry) openEntry(r.item.entry);
+    });
     map.appendChild(tile);
   }
   const present = new Map();
@@ -1427,6 +1463,19 @@ function renderDisk(skipStatus) {
     btn.title = "Measure folder sizes on this disk";
     btn.addEventListener("click", calculateDiskSizes);
     legend.appendChild(btn);
+  }
+  if (diskTrail.length > 1) {
+    const trail = document.createElement("span"); trail.className = "disk-trail";
+    diskTrail.forEach((step, i) => {
+      if (i > 0) trail.appendChild(document.createTextNode(" › "));
+      const b = document.createElement("button");
+      b.className = "disk-crumb" + (i === diskTrail.length - 1 ? " current" : "");
+      b.textContent = i === 0 ? baseName(diskTrail[0].root) : baseName(step.path);
+      b.title = step.path;
+      b.addEventListener("click", () => diskGoTo(i));
+      trail.appendChild(b);
+    });
+    legend.prepend(trail);
   }
   const tot = document.createElement("span"); tot.className = "total";
   const unmeasured = data.items.filter((e) => e.is_dir && data.sizes.get(e.path) == null).length;

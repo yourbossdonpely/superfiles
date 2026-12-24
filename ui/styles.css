@@ -788,6 +788,10 @@ kbd {
 }
 #disk-legend .sw { width: 9px; height: 9px; border-radius: 2.5px; display: inline-block; margin-right: 4px; vertical-align: -1px; }
 #disk-legend .total { margin-left: auto; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.disk-trail { display: inline-flex; align-items: center; gap: 2px; color: var(--secondary); }
+.disk-crumb { font-size: 11px; padding: 2px 6px; border-radius: 5px; color: var(--secondary); }
+.disk-crumb:hover { background: var(--hover); color: var(--text); }
+.disk-crumb.current { color: var(--text); font-weight: 600; }
 .disk-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--secondary); font-size: 13px; text-align: center; padding: 20px; }
 .pv-md { text-align: left; font-size: 13.5px; line-height: 1.55; width: 100%; user-select: text; }
 .pv-md h1 { font-size: 22px; margin: 10px 0 8px; } .pv-md h2 { font-size: 18px; margin: 14px 0 6px; }

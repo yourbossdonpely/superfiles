@@ -253,6 +253,69 @@ fn copy_tree(src: &Path, dest: &Path, verify: bool) -> Result<(), String> {
     }
 }
 
+/// Duplicate files/folders next to themselves: `name copy.ext`, then
+/// `name copy 2.ext`, `name copy 3.ext`… Never overwrites. Uses the same
+/// streaming copy + optional byte-for-byte verify as transfers.
+pub fn duplicate_paths(paths: Vec<String>, verify: bool) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("Select at least one item to duplicate.".into());
+    }
+    if paths.len() > 200 {
+        return Err("Duplicate is limited to 200 items at a time.".into());
+    }
+    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for p in &paths {
+        let src = PathBuf::from(p);
+        if !src.exists() {
+            return Err(format!("Not found: {}", src.display()));
+        }
+        let parent = src
+            .parent()
+            .ok_or_else(|| format!("Can not duplicate {}", src.display()))?
+            .to_path_buf();
+        let name = src
+            .file_name()
+            .ok_or_else(|| format!("Can not duplicate {}", src.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let (stem, ext) = if src.is_file() {
+            match name.rfind('.') {
+                Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+                _ => (name.clone(), String::new()),
+            }
+        } else {
+            (name.clone(), String::new())
+        };
+        let mut n = 1usize;
+        let dest = loop {
+            let cand_name = if n == 1 {
+                format!("{stem} copy{ext}")
+            } else {
+                format!("{stem} copy {n}{ext}")
+            };
+            let cand = parent.join(&cand_name);
+            if fs::symlink_metadata(&cand).is_err() && !planned.iter().any(|(_, d)| d == &cand) {
+                break cand;
+            }
+            n += 1;
+            if n > 9999 {
+                return Err(format!("Too many copies of {name}."));
+            }
+        };
+        planned.push((src, dest));
+    }
+    let mut landed = Vec::new();
+    for (src, dest) in planned {
+        if src.is_dir() && !src.is_symlink() {
+            copy_tree(&src, &dest, verify)?;
+        } else {
+            copy_file_streaming(&src, &dest, verify)?;
+        }
+        landed.push(dest.to_string_lossy().into_owned());
+    }
+    Ok(landed)
+}
+
 /// Execute a validated plan. On any failure mid-execution, items already landed
 /// stay landed (caller receives partial results); failed items clean up their
 /// own partial destination (identity = the path we just created).
@@ -2721,5 +2784,26 @@ mod tests {
         assert!(retry_job(&id).unwrap_err().contains("no failed items"));
         cleanup(&root);
         restore_journal(journal);
+    }
+
+    #[test]
+    fn duplicate_paths_makes_unique_copies() {
+        let root = temp_root("duplicate");
+        let file = root.join("src/notes.txt");
+        write(&file, "hello");
+        let folder = root.join("src/project");
+        write(&folder.join("inner.txt"), "inside");
+        let first = duplicate_paths(vec![file.to_string_lossy().into_owned(), folder.to_string_lossy().into_owned()], true).unwrap();
+        assert!(first[0].ends_with("notes copy.txt"), "got {}", first[0]);
+        assert!(first[1].ends_with("project copy"), "got {}", first[1]);
+        assert_eq!(fs::read_to_string(root.join("src/notes copy.txt")).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(root.join("src/project copy/inner.txt")).unwrap(), "inside");
+        // The original is untouched and a second duplicate gets the next free name.
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+        let second = duplicate_paths(vec![file.to_string_lossy().into_owned()], false).unwrap();
+        assert!(second[0].ends_with("notes copy 2.txt"), "got {}", second[0]);
+        assert!(duplicate_paths(Vec::new(), false).is_err());
+        assert!(duplicate_paths(vec![root.join("src/missing.txt").to_string_lossy().into_owned()], false).is_err());
+        cleanup(&root);
     }
 }

@@ -731,6 +731,13 @@ fn conflict_diff(source: String, dest: String, max_lines: Option<usize>) -> Resu
 }
 
 #[tauri::command]
+async fn duplicate_paths(paths: Vec<String>, verify: bool) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || transfer::duplicate_paths(paths, verify))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn retry_transfer_job(id: String) -> Result<(), String> {
     transfer::retry_job(&id)
 }
@@ -864,6 +871,7 @@ pub fn run() {
             decide_transfer_job,
             reorder_transfer_job,
             conflict_diff,
+            duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,
             resume_transfer_job,
