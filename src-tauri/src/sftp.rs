@@ -538,6 +538,12 @@ pub fn rename_sftp(server_id: &str, from: &str, to_name: &str, password: &str, k
     let to = format!("{}/{}", parent.trim_end_matches('/'), to_name);
     let profile = crate::remote::find_server(server_id)?;
     let conn = block_on(connect_async(&profile, password, key_passphrase, &[], &[]))?;
+    // NB3 fix (judge): never overwrite on the server without a decision —
+    // refuse when the target name already exists (case-only self-rename ok).
+    if to != from && block_on(conn.sftp.symlink_metadata(&to)).is_ok() {
+        block_on(conn.ssh.disconnect());
+        return Err(format!("“{}” already exists there. Nothing was changed.", to_name));
+    }
     let result = block_on(conn.sftp.rename(from, &to))
         .map(|_| ())
         .map_err(|e| sftp_error("rename", from, e));
@@ -550,8 +556,16 @@ pub fn move_sftp(server_id: &str, from: &str, dest_dir: &str, password: &str, ke
     crate::remote::check_remote_path(dest_dir)?;
     let name = from.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
     let to = format!("{}/{}", dest_dir.trim_end_matches('/'), name);
+    if to == from {
+        return Ok(format!("sftp://{}/{}", server_id, to.trim_start_matches('/')));
+    }
     let profile = crate::remote::find_server(server_id)?;
     let conn = block_on(connect_async(&profile, password, key_passphrase, &[], &[]))?;
+    // NB3 fix: refuse moving onto an existing remote item without a decision.
+    if block_on(conn.sftp.symlink_metadata(&to)).is_ok() {
+        block_on(conn.ssh.disconnect());
+        return Err(format!("“{}” already exists at the destination. Nothing was moved.", name));
+    }
     let result = block_on(conn.sftp.rename(from, &to))
         .map(|_| format!("sftp://{}/{}", server_id, to.trim_start_matches('/')))
         .map_err(|e| sftp_error("move", from, e));
@@ -580,8 +594,19 @@ async fn download_one(sftp: &SftpSession, remote_path: &str, dest_dir: Option<&P
             dir.join(crate::remote::sanitize_local_name(name))
         }
     };
+    if dest_dir.is_some() && dest.exists() {
+        // NB3 fix: never truncate an existing local file on download without a decision.
+        if dest.is_file() {
+            return Err(format!("“{}” already exists there. Nothing was overwritten.", name));
+        }
+    }
     let mut remote = sftp.open(remote_path).await.map_err(|e| sftp_error("download", remote_path, e))?;
-    let mut out = tokio::fs::File::create(&dest).await.map_err(|e| format!("Could not write '{}': {}", dest.display(), e))?;
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .await
+        .map_err(|e| format!("Could not write '{}' (it may already exist): {}", dest.display(), e))?;
     tokio::io::copy(&mut remote, &mut out).await.map_err(|e| format!("Could not download '{}': {}", remote_path, e))?;
     out.shutdown().await.map_err(|e| format!("Could not download '{}': {}", remote_path, e))?;
     Ok(dest.to_string_lossy().into_owned())
@@ -655,15 +680,38 @@ pub fn upload_into_sftp(
     password: &str,
     key_passphrase: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    upload_into_sftp_inner(server_id, local_paths, dest_dir, password, key_passphrase, false)
+}
+
+/// Internal save-back path may overwrite its OWN staged remote file
+/// (hash-guarded by remote_edit); user uploads must never overwrite (NB3).
+pub(crate) fn upload_into_sftp_force(
+    server_id: &str,
+    local_paths: &[PathBuf],
+    dest_dir: &str,
+    password: &str,
+    key_passphrase: Option<&str>,
+) -> Result<Vec<String>, String> {
+    upload_into_sftp_inner(server_id, local_paths, dest_dir, password, key_passphrase, true)
+}
+
+fn upload_into_sftp_inner(
+    server_id: &str,
+    local_paths: &[PathBuf],
+    dest_dir: &str,
+    password: &str,
+    key_passphrase: Option<&str>,
+    overwrite: bool,
+) -> Result<Vec<String>, String> {
     crate::remote::check_remote_path(dest_dir)?;
     let profile = crate::remote::find_server(server_id)?;
     let conn = block_on(connect_async(&profile, password, key_passphrase, &[], &[]))?;
-    let result = block_on(upload_many(&conn.sftp, server_id, local_paths, dest_dir));
+    let result = block_on(upload_many(&conn.sftp, server_id, local_paths, dest_dir, overwrite));
     block_on(conn.ssh.disconnect());
     result
 }
 
-async fn upload_many(sftp: &SftpSession, server_id: &str, local_paths: &[PathBuf], dest_dir: &str) -> Result<Vec<String>, String> {
+async fn upload_many(sftp: &SftpSession, server_id: &str, local_paths: &[PathBuf], dest_dir: &str, overwrite: bool) -> Result<Vec<String>, String> {
     let mut landed = Vec::new();
     for local in local_paths {
         let meta = fs::symlink_metadata(local).map_err(|_| format!("'{}' does not exist.", local.display()))?;
@@ -674,20 +722,30 @@ async fn upload_many(sftp: &SftpSession, server_id: &str, local_paths: &[PathBuf
         let remote = format!("{}/{}", dest_dir.trim_end_matches('/'), name);
         if meta.is_dir() {
             let _ = sftp.create_dir(&remote).await;
-            upload_tree(sftp, local, &remote).await?;
+            upload_tree(sftp, local, &remote, overwrite).await?;
         } else if meta.is_file() {
-            upload_one(sftp, local, &remote).await?;
+            upload_one(sftp, local, &remote, overwrite).await?;
         }
         landed.push(format!("sftp://{}/{}", server_id, remote.trim_start_matches('/')));
     }
     Ok(landed)
 }
 
-async fn upload_one(sftp: &SftpSession, local: &Path, remote: &str) -> Result<(), String> {
+async fn upload_one(sftp: &SftpSession, local: &Path, remote: &str, overwrite: bool) -> Result<(), String> {
     use russh_sftp::protocol::OpenFlags;
+    // NB3 fix: refuse uploading onto an existing remote file without a decision
+    // (upload paths pass overwrite=false; save-back passes true for its own file).
+    if !overwrite && sftp.symlink_metadata(remote).await.is_ok() {
+        return Err(format!("“{}” already exists on the server. Nothing was overwritten.", remote.rsplit('/').next().unwrap_or(remote)));
+    }
     let mut input = tokio::fs::File::open(local).await.map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
+    let flags = if overwrite {
+        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+    } else {
+        OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE
+    };
     let mut out = sftp
-        .open_with_flags(remote, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
+        .open_with_flags(remote, flags)
         .await
         .map_err(|e| sftp_error("upload", remote, e))?;
     tokio::io::copy(&mut input, &mut out).await.map_err(|e| format!("Could not upload '{}': {}", local.display(), e))?;
@@ -696,7 +754,7 @@ async fn upload_one(sftp: &SftpSession, local: &Path, remote: &str) -> Result<()
     Ok(())
 }
 
-async fn upload_tree(sftp: &SftpSession, local_dir: &Path, remote_dir: &str) -> Result<(), String> {
+async fn upload_tree(sftp: &SftpSession, local_dir: &Path, remote_dir: &str, overwrite: bool) -> Result<(), String> {
     let mut rd = tokio::fs::read_dir(local_dir).await.map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
     while let Some(entry) = rd.next_entry().await.map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))? {
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| format!("Could not read '{}': {}", entry.path().display(), e))?;
@@ -707,9 +765,9 @@ async fn upload_tree(sftp: &SftpSession, local_dir: &Path, remote_dir: &str) -> 
         let remote = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         if meta.is_dir() {
             let _ = sftp.create_dir(&remote).await;
-            Box::pin(upload_tree(sftp, &entry.path(), &remote)).await?;
+            Box::pin(upload_tree(sftp, &entry.path(), &remote, overwrite)).await?;
         } else if meta.is_file() {
-            upload_one(sftp, &entry.path(), &remote).await?;
+            upload_one(sftp, &entry.path(), &remote, overwrite).await?;
         }
     }
     Ok(())

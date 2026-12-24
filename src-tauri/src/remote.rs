@@ -749,8 +749,24 @@ pub fn rename_remote(server_id: &str, from: &str, to_name: &str, password: &str)
     }
     require_protected(&profile)?;
     let mut ftp = connect_stream(&profile, password)?;
+    // NB3 fix: FTP RNFR/RNTO overwrites silently — probe first, refuse if taken.
+    if to != from && remote_exists(&mut ftp, &to) {
+        let _ = ftp.quit();
+        return Err(format!("“{}” already exists there. Nothing was changed.", to_name));
+    }
     let result = rename_inner(&mut ftp, from, &to);
     finish(ftp, result)
+}
+
+fn remote_exists(ftp: &mut Ftp, path: &str) -> bool {
+    // SIZE succeeds for files; MLSD lists the entry for dirs. Either proves existence.
+    if ftp.size(path).is_ok() {
+        return true;
+    }
+    if let Ok(lines) = ftp.mlsd(Some(path)) {
+        return !lines.is_empty();
+    }
+    false
 }
 
 fn rename_inner(ftp: &mut Ftp, from: &str, to: &str) -> Result<(), String> {
@@ -767,7 +783,14 @@ pub fn move_remote(server_id: &str, from: &str, dest_dir: &str, password: &str) 
         return crate::sftp::move_sftp(server_id, from, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
     }
     require_protected(&profile)?;
+    if to == from {
+        return Ok(format!("ftp://{}/{}", server_id, to.trim_start_matches('/')));
+    }
     let mut ftp = connect_stream(&profile, password)?;
+    if remote_exists(&mut ftp, &to) {
+        let _ = ftp.quit();
+        return Err(format!("“{}” already exists at the destination. Nothing was moved.", name));
+    }
     let result = rename_inner(&mut ftp, from, &to)
         .map(|_| format!("ftp://{}/{}", server_id, to.trim_start_matches('/')));
     finish(ftp, result)
@@ -826,11 +849,16 @@ pub fn download_into(server_id: &str, remote_paths: &[String], dest_dir: &Path, 
         let dest = dest_dir.join(sanitize_local_name(name));
         // Probe: MLSD shape tells file from folder; cwd as fallback.
         let is_dir = is_remote_dir(&mut ftp, remote);
+        // NB3 fix: never truncate an existing local file/folder on download.
+        if dest.exists() {
+            let _ = ftp.quit();
+            return Err(format!("“{}” already exists there. Nothing was overwritten.", name));
+        }
         let result: Result<(), String> = if is_dir {
             fs::create_dir_all(&dest).map_err(|e| format!("Could not create '{}': {}", dest.display(), e))?;
             download_tree(&mut ftp, remote, &dest)
         } else {
-            let mut out = fs::File::create(&dest).map_err(|e| format!("Could not write '{}': {}", dest.display(), e))?;
+            let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| format!("Could not write '{}' (it may already exist): {}", dest.display(), e))?;
             ftp.retr(remote, |stream| {
                 std::io::copy(stream, &mut out).map(|_| ()).map_err(suppaftp::FtpError::ConnectionError)
             })
@@ -880,7 +908,10 @@ fn download_tree(ftp: &mut Ftp, remote_dir: &str, local_dir: &Path) -> Result<()
             fs::create_dir_all(&local_child).map_err(|e| format!("Could not create '{}': {}", local_child.display(), e))?;
             download_tree(ftp, &remote_child, &local_child)?;
         } else if f.is_file() {
-            let mut out = fs::File::create(&local_child).map_err(|e| format!("Could not write '{}': {}", local_child.display(), e))?;
+            if local_child.exists() {
+                continue; // NB3: never truncate existing local files inside trees either
+            }
+            let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&local_child).map_err(|e| format!("Could not write '{}' (it may already exist): {}", local_child.display(), e))?;
             ftp.retr(&remote_child, |stream| {
                 std::io::copy(stream, &mut out).map(|_| ()).map_err(suppaftp::FtpError::ConnectionError)
             })
@@ -893,10 +924,24 @@ fn download_tree(ftp: &mut Ftp, remote_dir: &str, local_dir: &Path) -> Result<()
 /// Upload local files/folders into a remote folder. Returns landed ftp: URLs.
 /// Symlinks are never followed.
 pub fn upload_into(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, password: &str) -> Result<Vec<String>, String> {
+    upload_into_inner(server_id, local_paths, dest_dir, password, false)
+}
+
+/// Internal save-back path may overwrite its OWN staged remote file only.
+pub(crate) fn upload_into_force(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, password: &str) -> Result<Vec<String>, String> {
+    upload_into_inner(server_id, local_paths, dest_dir, password, true)
+}
+
+fn upload_into_inner(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, password: &str, overwrite: bool) -> Result<Vec<String>, String> {
     check_remote_path(dest_dir)?;
     let probe = find_server(server_id)?;
     if is_sftp(&probe) {
-        return crate::sftp::upload_into_sftp(server_id, local_paths, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+        let kp = vault_get(&key_vault_id(server_id));
+        return if overwrite {
+            crate::sftp::upload_into_sftp_force(server_id, local_paths, dest_dir, password, kp.as_deref())
+        } else {
+            crate::sftp::upload_into_sftp(server_id, local_paths, dest_dir, password, kp.as_deref())
+        };
     }
     require_protected(&find_server(server_id)?)?;
     let mut landed = Vec::new();
@@ -911,8 +956,14 @@ pub fn upload_into(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, pas
         let remote = join_remote(dest_dir, name);
         let result: Result<(), String> = if meta.is_dir() {
             let _ = ftp.mkdir(&remote);
-            upload_tree(&mut ftp, local, &remote)
+            upload_tree(&mut ftp, local, &remote, overwrite)
         } else if meta.is_file() {
+            // NB3 fix: FTP STOR overwrites silently — refuse when target exists
+            // (save-back passes overwrite=true for its own staged file only).
+            if !overwrite && remote_exists(&mut ftp, &remote) {
+                let _ = ftp.quit();
+                return Err(format!("“{}” already exists on the server. Nothing was overwritten.", name));
+            }
             let mut input = fs::File::open(local).map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
             ftp.put_file(&remote, &mut input)
                 .map(|_| ())
@@ -926,7 +977,7 @@ pub fn upload_into(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, pas
     Ok(landed)
 }
 
-fn upload_tree(ftp: &mut Ftp, local_dir: &Path, remote_dir: &str) -> Result<(), String> {
+fn upload_tree(ftp: &mut Ftp, local_dir: &Path, remote_dir: &str, overwrite: bool) -> Result<(), String> {
     let read = fs::read_dir(local_dir).map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
     for entry in read {
         let entry = entry.map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
@@ -939,8 +990,11 @@ fn upload_tree(ftp: &mut Ftp, local_dir: &Path, remote_dir: &str) -> Result<(), 
         let remote = join_remote(remote_dir, name);
         if meta.is_dir() {
             let _ = ftp.mkdir(&remote);
-            upload_tree(ftp, &entry.path(), &remote)?;
+            upload_tree(ftp, &entry.path(), &remote, overwrite)?;
         } else if meta.is_file() {
+            if !overwrite && remote_exists(ftp, &remote) {
+                return Err(format!("“{}” already exists on the server. Nothing was overwritten.", name));
+            }
             let mut input = fs::File::open(entry.path()).map_err(|e| format!("Could not read '{}': {}", entry.path().display(), e))?;
             ftp.put_file(&remote, &mut input)
                 .map(|_| ())
@@ -1569,7 +1623,7 @@ mod tests {
             let mut ftp = connect_stream(saved, "secret").unwrap();
             mkdir_inner(&mut ftp, "/up").unwrap();
             mkdir_inner(&mut ftp, "/up/nest").unwrap();
-            upload_tree(&mut ftp, &root.join("local/nest"), "/up/nest").unwrap();
+            upload_tree(&mut ftp, &root.join("local/nest"), "/up/nest", false).unwrap();
             assert_eq!(fs::read_to_string(root.join("srv/up/nest/up.txt")).unwrap(), "UP");
             let _ = ftp.quit();
         });

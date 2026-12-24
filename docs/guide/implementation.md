@@ -71,7 +71,7 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 | IMP-091 | Push repo to GitHub remote (owner provides account/repo) | Done | Pushed 2026-12-24 to yourbossdonpely/superfiles master |
 | IMP-092 | GitHub issues created for every Not started/Partial row | Done | 35 issues created 2026-12-24; re-run tools/sync-github-issues.py idempotently as rows change |
 | IMP-093 | QA gates PG-1/2/4/6 through UI + manual TC/TW/TM/TL/TX | Partial | Engine components measured (bench median-of-3, asserts); UI gates + per-OS manuals pending — see `docs/QA_GATES.md` §4 results log |
-| IMP-094 | Judge re-review after Phase 2 | Not started | `docs/JUDGE_PHASE1.md` verdict was NO at `0cb8b16`; B2–B8 fixed, B1 pending CI/tagger |
+| IMP-094 | Judge re-review after Phase 2 | Partial | `docs/JUDGE_PHASE1.md` verdict was NO at `0cb8b16`; B2–B8 fixed, B1 pending CI/tagger |
 
 ## 5. Gate rules (enforced)
 
@@ -141,4 +141,5 @@ Progress log:
 - 2026-12-24 IMP-052 parquet preview landed (footer schema/rows/key-value, hand Thrift-compact reader, 2 tests); OneNote pending
 - 2026-12-24 Docs sync: all .md counts/status regenerated from verified reality (tools/sync-docs.py); 160/160 tests
 - 2026-12-24 IMP-052 OneNote preview landed (CFB stream inventory + UTF-16 text extraction, .onepkg sections); full page layout pending
+- 2026-12-24 Judge Phase 2 landed (docs/JUDGE_PHASE2.md): NB1/NB2/NB3 fixed same day; B1 release proof remains (IMP-090)
 5. Apple-only features with no Windows/Linux equivalent are listed in `docs/PARITY_CHECKLIST.md` “honest gaps” and marked dropped-with-reason here, never silently omitted.

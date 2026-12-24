@@ -204,7 +204,7 @@ pub(crate) fn save_back_once(staging_id: &str, emit: &Option<tauri::AppHandle>) 
     }
     let parent = meta.remote_path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
     let password = crate::remote::vault_get(&meta.server_id).unwrap_or_default();
-    match crate::remote::upload_into(&meta.server_id, &[staged], parent, &password) {
+    match crate::remote::upload_into_force(&meta.server_id, &[staged], parent, &password) {
         Ok(_) => {
             if let Some(live) = sessions().lock().unwrap().get_mut(staging_id) {
                 live.hash = new_hash;
