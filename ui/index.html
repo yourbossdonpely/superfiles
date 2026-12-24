@@ -26,8 +26,14 @@
       </div>
     </div>
     <nav id="sidebar-nav">
+      <div class="side-section" id="tree-section" hidden>
+        <div class="side-title">Folders <button class="side-mode-btn" id="btn-tree-off" title="Back to favorites">×</button></div>
+        <div id="tree-list"></div>
+      </div>
       <div class="side-section">
-        <div class="side-title">Favorites</div>
+        <div class="side-title">Favorites <button class="side-mode-btn" id="btn-tree-mode" title="Folder tree mode">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 5h4M8 5v5M8 10h5M8 15h4M12 15v4M12 19h6"/></svg>
+        </button></div>
         <div id="places-list"></div>
         <div id="fav-list"></div>
       </div>

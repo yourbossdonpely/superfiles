@@ -16,6 +16,7 @@ pub mod terminal;
 pub mod search_index;
 pub mod ssh_config;
 pub mod track_preview;
+pub mod trash_ops;
 pub mod transfer;
 
 use fs_engine::Entry;
@@ -563,6 +564,30 @@ async fn trash_paths(paths: Vec<String>) -> Result<usize, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Delete items for good after the UI confirmation (Delete Immediately).
+#[tauri::command]
+async fn delete_permanent(paths: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || trash_ops::delete_permanent(paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Item count and bytes in the Trash / Recycle Bin.
+#[tauri::command]
+async fn trash_stats() -> trash_ops::TrashStats {
+    tauri::async_runtime::spawn_blocking(trash_ops::trash_stats)
+        .await
+        .unwrap_or(trash_ops::TrashStats { count: 0, bytes: 0, location: String::new() })
+}
+
+/// Empty the Trash / Recycle Bin and return the new stats.
+#[tauri::command]
+async fn empty_trash() -> Result<trash_ops::TrashStats, String> {
+    tauri::async_runtime::spawn_blocking(trash_ops::empty_trash)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn spawn_detached(program: &str, args: &[&str]) -> Result<(), String> {
     Command::new(program)
         .args(args)
@@ -932,6 +957,9 @@ pub fn run() {
             download_into,
             upload_into,
             trash_paths,
+            delete_permanent,
+            trash_stats,
+            empty_trash,
             open_path,
             reveal_path,
             read_text

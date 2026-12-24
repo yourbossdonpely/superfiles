@@ -872,6 +872,18 @@ body.dual-on #statusbar { display: none; }
 .pane2-strip { display: flex; gap: 6px; overflow-x: auto; padding: 8px; }
 .pane2-tile.small { flex: 0 0 52px; width: 52px; height: 52px; padding: 4px; }
 .pane2-tile.small img { width: 100%; height: 100%; object-fit: cover; border-radius: 5px; }
+.side-mode-btn { margin-left: auto; width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; color: var(--secondary); font-size: 13px; }
+.side-mode-btn:hover { background: var(--hover); color: var(--text); }
+.tree-row { display: flex; align-items: center; gap: 2px; width: 100%; text-align: left; padding: 3px 8px; border-radius: 6px; font-size: 13px; }
+.tree-row:hover { background: var(--hover); }
+.tree-row.active { background: color-mix(in srgb, var(--text) 13%, transparent); font-weight: 500; }
+.tree-chev { width: 16px; height: 16px; flex: 0 0 16px; display: grid; place-items: center; color: var(--secondary); border-radius: 4px; }
+.tree-chev:hover { background: var(--chip); }
+.tree-chev svg { transition: transform .12s; }
+.tree-chev.open svg { transform: rotate(90deg); }
+.tree-chev.leaf { visibility: hidden; }
+.tree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-kids { margin-left: 14px; border-left: 1px solid var(--border); padding-left: 2px; }
 #transfers-panel {
   position: fixed; right: 14px; top: 60px; z-index: 75;
   width: 360px; max-width: 92vw; max-height: 70vh;

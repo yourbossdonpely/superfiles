@@ -399,7 +399,88 @@ function sideItem(name, path, kind) {
   });
   return b;
 }
+const LS_SIDEBAR_TREE = "sf-sidebar-tree";
+let sidebarTreeOpen = new Set();
+let sidebarTreeKids = new Map();
+function sidebarTreeEnabled() { return localStorage.getItem(LS_SIDEBAR_TREE) === "1"; }
+async function toggleSidebarTreeNode(path, depth) {
+  const key = path;
+  if (sidebarTreeOpen.has(key)) { sidebarTreeOpen.delete(key); }
+  else {
+    sidebarTreeOpen.add(key);
+    if (!sidebarTreeKids.has(key)) {
+      try {
+        const kids = await invoke("list_dir", { path, includeHidden: S.includeHidden });
+        sidebarTreeKids.set(key, kids.filter((e) => e.is_dir && !e.is_symlink));
+      } catch (e) { sidebarTreeKids.set(key, []); }
+    }
+  }
+  renderSidebar();
+}
+function buildTreeRows(box, rootPath, depth) {
+  const kids = sidebarTreeKids.get(rootPath);
+  if (!kids) return;
+  for (const entry of kids) {
+    const row = document.createElement("div");
+    row.className = "tree-row" + (entry.path === S.path ? " active" : "");
+    row.dataset.path = entry.path;
+    const isOpen = sidebarTreeOpen.has(entry.path);
+    const chev = document.createElement("button");
+    chev.className = "tree-chev" + (isOpen ? " open" : "");
+    chev.setAttribute("aria-label", isOpen ? "Collapse folder" : "Expand folder");
+    chev.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M9 5l7 7-7 7"/></svg>`;
+    chev.addEventListener("click", (ev) => { ev.stopPropagation(); toggleSidebarTreeNode(entry.path, depth + 1); });
+    const ic = document.createElement("span"); ic.className = "side-ic"; ic.innerHTML = sideIcon(entry.name);
+    const nm = document.createElement("span"); nm.className = "tree-name"; nm.textContent = entry.name; nm.title = entry.path;
+    row.append(chev, ic, nm);
+    row.style.paddingLeft = (8 + depth * 14) + "px";
+    row.addEventListener("click", () => navigate(entry.path));
+    box.appendChild(row);
+    if (isOpen) {
+      const wrapKids = document.createElement("div");
+      wrapKids.className = "tree-kids";
+      box.appendChild(wrapKids);
+      buildTreeRows(wrapKids, entry.path, depth + 1);
+    }
+  }
+}
+function renderSidebarTree() {
+  const box = $("tree-list");
+  const section = $("tree-section");
+  const enabled = sidebarTreeEnabled();
+  if (section) section.hidden = !enabled;
+  document.querySelectorAll("#sidebar-nav .side-section:not(#tree-section)").forEach((el) => {
+    el.style.display = enabled ? "none" : "";
+  });
+  if (!enabled || !box) return;
+  box.innerHTML = "";
+  const roots = S.places.filter((p) => p.kind === "place").map((p) => p.path);
+  if (S.home && !roots.includes(S.home)) roots.unshift(S.home);
+  for (const rootPath of roots) {
+    const row = document.createElement("div");
+    row.className = "tree-row" + (rootPath === S.path ? " active" : "");
+    row.dataset.path = rootPath;
+    const isOpen = sidebarTreeOpen.has(rootPath);
+    const chev = document.createElement("button");
+    chev.className = "tree-chev" + (isOpen ? " open" : "");
+    chev.setAttribute("aria-label", isOpen ? "Collapse folder" : "Expand folder");
+    chev.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M9 5l7 7-7 7"/></svg>`;
+    chev.addEventListener("click", (ev) => { ev.stopPropagation(); toggleSidebarTreeNode(rootPath, 0); });
+    const ic = document.createElement("span"); ic.className = "side-ic"; ic.innerHTML = sideIcon(baseName(rootPath));
+    const nm = document.createElement("span"); nm.className = "tree-name"; nm.textContent = baseName(rootPath); nm.title = rootPath;
+    row.append(chev, ic, nm);
+    row.addEventListener("click", () => navigate(rootPath));
+    box.appendChild(row);
+    if (isOpen) {
+      const wrapKids = document.createElement("div");
+      wrapKids.className = "tree-kids";
+      box.appendChild(wrapKids);
+      buildTreeRows(wrapKids, rootPath, 0);
+    }
+  }
+}
 function renderSidebar() {
+  renderSidebarTree();
   const placesBox = $("places-list"), favBox = $("fav-list"), locBox = $("loc-list"), recBox = $("recent-list");
   placesBox.innerHTML = ""; favBox.innerHTML = ""; locBox.innerHTML = ""; recBox.innerHTML = "";
   for (const p of S.places.filter((x) => x.kind === "place")) placesBox.appendChild(sideItem(p.name, p.path, p.kind));
@@ -489,7 +570,19 @@ function renderSidebar() {
       tagsBox.appendChild(b);
     }
   }
-  for (const p of S.places.filter((x) => x.kind !== "place")) locBox.appendChild(sideItem(p.name, p.path, p.kind));
+  for (const p of S.places.filter((x) => x.kind !== "place")) {
+    const item = sideItem(p.name, p.path, p.kind);
+    if (p.kind === "trash") {
+      item.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { label: "Open Trash", action: () => navigate(p.path) },
+          { label: "Empty Trash…", hint: MOD + "+Shift+⌫", danger: true, action: () => emptyTrashConfirm() },
+        ]);
+      });
+    }
+    locBox.appendChild(item);
+  }
   const srvBox = $("servers-list");
   if (srvBox) {
     srvBox.innerHTML = "";
@@ -2640,9 +2733,12 @@ function entryContextItems(entry) {
     ...(remote ? [] : [{ label: inMulti ? `Duplicate ${targets.length} Items` : "Duplicate", hint: MOD + "+D", action: () => duplicatePaths(targets.map((t) => t.path)) }]),
     ...(targets.length === 2 && targets.every((t) => !t.is_dir && !isRemotePath(t.path)) ? [{ label: "Compare Selected Files…", action: () => compareSelectedModal() }] : []),
     ...(remote ? [] : [{ label: inMulti ? `Compress ${targets.length} Items…` : "Compress…", action: () => compressEntries(targets) }]),
-    remote
-      ? { label: inMulti ? `Delete ${targets.length} Items…` : "Delete…", hint: "Delete", danger: true, action: () => trashEntries(targets) }
-      : { label: inMulti ? `Move ${targets.length} Items to Trash` : "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries(targets) },
+    ...(remote
+      ? [{ label: inMulti ? `Delete ${targets.length} Items…` : "Delete…", hint: "Delete", danger: true, action: () => trashEntries(targets) }]
+      : [
+          { label: inMulti ? `Move ${targets.length} Items to Trash` : "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries(targets) },
+          { label: inMulti ? `Delete ${targets.length} Items Immediately…` : "Delete Immediately…", hint: "⌥" + MOD + "+⌫", danger: true, action: () => deleteImmediately(targets) },
+        ]),
     { sep: true },
     { label: inMulti ? "Copy Paths" : "Copy Path", action: () => { navigator.clipboard.writeText(targets.map((t) => t.path).join("\n")).then(() => toast(inMulti ? "Paths copied" : "Path copied")).catch(() => toast("Could not copy path", true)); } },
     { label: "Get Info", action: () => { renderAll(); renderInspector(); if (document.body.classList.contains("no-inspector")) $("btn-inspector").click(); } },
@@ -2669,11 +2765,13 @@ async function openEntries(list) {
   if (navDir) await navigate(navDir);
 }
 function blankContextItems() {
+  const inTrash = isInTrashPath(S.path);
   return [
     { label: "New Folder", hint: MOD + "+Shift+N", action: () => newItem("dir") },
     { label: "New File", action: () => newItem("file") },
     { sep: true },
     { label: "Select All", hint: MOD + "+A", action: () => selectAll() },
+    ...(inTrash ? [{ label: "Empty Trash…", hint: MOD + "+Shift+⌫", danger: true, action: () => emptyTrashConfirm() }] : []),
     { label: "Refresh", hint: "F5", action: () => loadCurrent() },
   ];
 }
@@ -2919,6 +3017,44 @@ async function trashEntries(entries) {
     await loadCurrent();
     toast(String(e), true);
   }
+}
+async function deleteImmediately(entries) {
+  const list = entries && entries.length ? entries : selectedEntries();
+  if (!list.length) { toast("Select an item first."); return; }
+  if (list.some((e) => isRemotePath(e.path))) { toast("Server items are already deleted permanently with Delete.", true); return; }
+  const ok = await confirmModal({
+    title: `Delete ${list.length === 1 ? "“" + list[0].name + "”" : list.length + " items"} immediately?`,
+    message: "These items are removed right away, without going to the Trash. This cannot be undone.",
+    names: list.map((e) => e.name),
+    confirmLabel: "Delete Permanently",
+  });
+  if (!ok) return;
+  try {
+    const n = await invoke("delete_permanent", { paths: list.map((e) => e.path) });
+    toast(`Deleted ${n} item${n === 1 ? "" : "s"} permanently.`);
+  } catch (e) { toast(String(e), true); }
+  const keep = new Set([...S.selection].filter((p) => !list.some((e) => e.path === p)));
+  await loadCurrent();
+  S.selection = keep;
+  renderAll(); renderInspector();
+}
+async function emptyTrashConfirm() {
+  let stats = { count: 0, bytes: 0, location: IS_MAC ? "Trash" : (isWinPath(S.path) ? "Recycle Bin" : "Trash") };
+  try { stats = await invoke("trash_stats"); } catch (e) { /* default label */ }
+  if (!stats.count) { toast(`${stats.location || "The Trash"} is already empty.`); return; }
+  const ok = await confirmModal({
+    title: `Empty ${stats.location || "Trash"}?`,
+    message: `${stats.count} item${stats.count === 1 ? "" : "s"}${stats.bytes ? " (" + formatSize(stats.bytes) + ")" : ""} will be removed permanently. This cannot be undone.`,
+    confirmLabel: "Empty Trash",
+  });
+  if (!ok) return;
+  try {
+    const after = await invoke("empty_trash");
+    const removed = Math.max(0, stats.count - after.count);
+    toast(`Emptied ${stats.location || "Trash"} (${removed} item${removed === 1 ? "" : "s"} removed).`);
+  } catch (e) { toast(String(e), true); }
+  await loadCurrent();
+  renderAll(); renderInspector();
 }
 
 /* ---------------- search ---------------- */
@@ -3437,6 +3573,14 @@ async function historyModal() {
   await refreshHistory();
   setTimeout(() => redoBtn.focus(), 30);
 }
+$("btn-tree-mode")?.addEventListener("click", () => {
+  localStorage.setItem(LS_SIDEBAR_TREE, "1");
+  renderSidebar();
+});
+$("btn-tree-off")?.addEventListener("click", () => {
+  localStorage.setItem(LS_SIDEBAR_TREE, "0");
+  renderSidebar();
+});
 $("btn-dual")?.addEventListener("click", () => toggleDualPane());
 $("content")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 0) activateSide(0); });
 $("content-2")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 1) activateSide(1); });
@@ -3639,6 +3783,8 @@ function paletteCommands() {
     go("Redo Last", MOD + "+Shift+Z", () => runRedo()),
     go("Show History…", MOD + "+Alt+Z", () => historyModal()),
     go("Show Git Changes…", "", () => { const sel = selectedEntries(); openGitChanges(sel.length === 1 ? sel[0] : { path: S.path, is_dir: true, name: baseName(S.path) }); }),
+    go("Delete Immediately…", "⌥" + MOD + "+⌫", () => deleteImmediately()),
+    go("Empty Trash…", MOD + "+Shift+⌫", () => emptyTrashConfirm()),
     go("Reconcile Search Index", "", () => reconcileIndexNow()),
     go("Start Slideshow", "", () => openSlideshow(paneFiles(), S.galleryIdx)),
     go("Index Sheet (Gallery)", MOD + "+Return", () => openIndexSheet()),
@@ -7414,6 +7560,8 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.key === "[") { ev.preventDefault(); goBack(); return; }
   if (mod && ev.key === "]") { ev.preventDefault(); goForward(); return; }
   if (mod && ev.altKey && ev.key.toLowerCase() === "z") { ev.preventDefault(); historyModal(); return; }
+  if (mod && ev.altKey && (ev.key === "Backspace" || ev.key === "Delete")) { ev.preventDefault(); deleteImmediately(); return; }
+  if (mod && ev.shiftKey && (ev.key === "Backspace" || ev.key === "Delete")) { ev.preventDefault(); emptyTrashConfirm(); return; }
   if (mod && ev.key.toLowerCase() === "z") {
     ev.preventDefault();
     if (ev.shiftKey) { runRedo(); return; }
