@@ -18,6 +18,7 @@ Rule for this repo: **all helper scripts, downloaded tools, and one-off utilitie
 | `sync-github-issues.py` | Creates GitHub issues for every unimplemented IMP ledger row (idempotent). Gate: `docs/guide/implementation.md` §5. |
 | `update-ledger.py` | Flips IMP statuses in `docs/guide/implementation.md` (+ optional progress-log line). Gate helper for ledger updates. |
 | `check-clean.ps1` | Commit-immediately gate: fails if the tree has uncommitted work (run before starting new work). `-AllowClaimed` acknowledges the other AI’s claimed files. |
+| `progress-report.py` | Prints the full zero-to-end checklist (✔️ Done / ◐ Partial / ❌ Not started) from the ledger + parity counts. |
 | `view-shot.ps1` | Screenshots one named view (`icons/list/columns/gallery/disk`) of the fixture: launches the app, presses Ctrl+1..5, captures with PrintWindow. |
 
 ## Run them
