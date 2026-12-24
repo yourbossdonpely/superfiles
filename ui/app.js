@@ -8096,6 +8096,112 @@ async function renderSecondPane() {
       const foot3 = document.createElement("div"); foot3.className = "pane2-foot";
       foot3.textContent = `${kids.length} items · Gallery view · click to activate`;
       body.appendChild(foot3);
+    } else if (pane2View === "columns") {
+      body.className = "pane2-body pane2-columns";
+      const chain = [S.path];
+      if (savedTab.snap?.columns?.length) {
+        for (const c of savedTab.snap.columns) if (c.path && c.path !== S.path) chain.push(c.path);
+      }
+      const colsHost = document.createElement("div");
+      colsHost.className = "pane2-colshost";
+      let chainKids = kids;
+      for (let ci = 0; ci < Math.min(chain.length, 4); ci++) {
+        const colEl = document.createElement("div");
+        colEl.className = "pane2-col";
+        const items = ci === 0 ? kids : (chainKids || []);
+        for (const entry of items.slice(0, 120)) {
+          const row = document.createElement("div");
+          row.className = "colrow pane2-row" + (S.selection.has(entry.path) ? " selected" : "");
+          row.style.height = "24px";
+          row.dataset.path = entry.path;
+          row.dataset.isdir = entry.is_dir ? "1" : "";
+          row.draggable = true;
+          const ic = document.createElement("span"); ic.className = "cicon"; ic.innerHTML = svgKind(entry, 16);
+          const nm = document.createElement("span"); nm.className = "fname"; nm.textContent = displayName(entry); nm.title = entry.name;
+          row.append(ic, nm);
+          if (entry.is_dir) { const ch = document.createElement("span"); ch.className = "chev"; ch.textContent = "›"; row.appendChild(ch); }
+          row.addEventListener("click", async () => {
+            if (W.activeSide !== 1) await activateSide(1);
+            selectOnly(entry.path);
+            renderAll(); renderInspector();
+            renderSecondPane();
+          });
+          row.addEventListener("dblclick", async (ev) => {
+            if (W.activeSide !== 1) await activateSide(1);
+            openEntry(entry, true, ev);
+          });
+          colEl.appendChild(row);
+        }
+        colsHost.appendChild(colEl);
+        if (ci + 1 < chain.length) {
+          try { chainKids = await listDirAny(chain[ci + 1], S.includeHidden); } catch (e) { break; }
+        }
+      }
+      body.appendChild(colsHost);
+      const footC = document.createElement("div"); footC.className = "pane2-foot";
+      footC.textContent = `${kids.length} items · Columns view · click to activate`;
+      body.appendChild(footC);
+    } else if (pane2View === "disk") {
+      body.className = "pane2-body pane2-disk";
+      body.textContent = "Measuring folder sizes…";
+      try {
+        const folders = kids.filter((e) => e.is_dir && !e.is_symlink);
+        const sizes = new Map(S.sizes || []);
+        let idx = 0;
+        const workers = Array.from({ length: Math.min(4, folders.length) }, async () => {
+          while (idx < folders.length) {
+            const f = folders[idx++];
+            try {
+              const r = await invoke("dir_size", { path: f.path, maxEntries: 25000 });
+              if (r.complete) sizes.set(f.path, r.size);
+            } catch (e) { /* tile stays unmeasured */ }
+          }
+        });
+        await Promise.all(workers);
+        const orderedD = sortEntries(kids).map((e) => ({
+          entry: e,
+          size: e.is_dir ? (sizes.has(e.path) ? sizes.get(e.path) : null) : e.size,
+        })).filter((v) => v.size && v.size > 0).sort((a, b) => b.size - a.size);
+        body.innerHTML = "";
+        const totalD = orderedD.reduce((a, b) => a + b.size, 0);
+        const mapEl = document.createElement("div");
+        mapEl.className = "pane2-diskmap";
+        const Wd = Math.max(200, second.clientWidth || 400) - 16;
+        const rects = squarify(orderedD.map((v) => ({ size: v.size, entry: v.entry })), 0, 0, Wd, 220);
+        for (const r of rects) {
+          const tile = document.createElement("div");
+          tile.className = "pane2-disktile";
+          tile.style.left = (r.x + 1) + "px";
+          tile.style.top = (r.y + 1) + "px";
+          tile.style.width = Math.max(2, r.w - 2) + "px";
+          tile.style.height = Math.max(2, r.h - 2) + "px";
+          const e = r.item.entry;
+          tile.style.background = e.is_dir ? folderShade(e.path, document.body.dataset.mode === "dark") : (TREEMAP_COLORS[category(e)] || TREEMAP_COLORS.generic);
+          tile.title = `${e.name}\n${formatSize(r.item.size)} — ${totalD ? ((r.item.size / totalD) * 100).toFixed(1) : 0}%`;
+          if (r.w >= 72 && r.h >= 34) {
+            const lab = document.createElement("div"); lab.className = "pane2-disklabel";
+            lab.textContent = e.name;
+            tile.appendChild(lab);
+          }
+          tile.addEventListener("click", async () => {
+            if (W.activeSide !== 1) await activateSide(1);
+            selectOnly(e.path);
+            renderAll(); renderInspector();
+            renderSecondPane();
+          });
+          tile.addEventListener("dblclick", async () => {
+            if (W.activeSide !== 1) await activateSide(1);
+            openEntry(e);
+          });
+          mapEl.appendChild(tile);
+        }
+        body.appendChild(mapEl);
+        const footD = document.createElement("div"); footD.className = "pane2-foot";
+        footD.textContent = `${orderedD.length} sized items · ${formatSize(totalD)} · Disk Usage · click to activate`;
+        body.appendChild(footD);
+      } catch (e) {
+        body.textContent = String(e);
+      }
     } else {
     const ordered = sortEntries(kids);
     const isActiveSide = W.activeSide === 1;

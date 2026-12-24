@@ -884,6 +884,11 @@ body.dual-on #statusbar { display: none; }
 .tree-chev.leaf { visibility: hidden; }
 .tree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-kids { margin-left: 14px; border-left: 1px solid var(--border); padding-left: 2px; }
+.pane2-colshost { display: flex; overflow-x: auto; min-height: 120px; }
+.pane2-col { flex: 0 0 190px; border-right: 1px solid var(--border); overflow-y: auto; max-height: 320px; padding: 4px 0; }
+.pane2-diskmap { position: relative; height: 236px; margin: 8px; }
+.pane2-disktile { position: absolute; border-radius: 4px; overflow: hidden; cursor: pointer; border: 1px solid rgba(255,255,255,0.5); }
+.pane2-disklabel { position: absolute; inset: 4px 6px auto 6px; color: #fff; font-size: 11px; font-weight: 600; text-shadow: 0 1px 3px rgba(0,0,0,0.45); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
 #transfers-panel {
   position: fixed; right: 14px; top: 60px; z-index: 75;
   width: 360px; max-width: 92vw; max-height: 70vh;
