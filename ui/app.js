@@ -60,6 +60,7 @@ const S = {
   leadPath: null,
   pathEditing: false,
   servers: [],
+  gitCache: new Map(), gitInfo: null, gitStatus: new Map(),
 };
 const pathEditTyper = { typer: null };
 try {
@@ -622,12 +623,15 @@ async function loadCurrent() {
   S.entries = entries;
   syncActiveTabPath();
   if (S.view === "columns") {
-    S.columns = [{ path, entries, width: 230 }];
+    S.columns = [{ path, entries }];
     S.activeCol = 0;
     if (!S.colSel.has(0)) S.colSel.set(0, new Set());
   }
   if (S.view === "disk") startDisk();
   if (!remote) addRecent(path);
+  S.gitCache = new Map();
+  S.gitInfo = null; S.gitStatus = new Map();
+  if (!remote) refreshGit(path, token);
   if (!entries.length && !S.filter && !(S.searchMode === "all" && S.searchResults)) {
     showState("empty", "This folder is empty", path, false);
   } else {
@@ -862,6 +866,8 @@ function buildListRow(row, i) {
   nameCell.appendChild(cellIcon(entry, 22));
   const nm = document.createElement("span"); nm.className = "fname"; nm.textContent = displayName(entry);
   nameCell.appendChild(nm);
+  const gst = gitStatusFor(entry.path);
+  if (gst) nameCell.appendChild(gitBadgeEl(gst));
   const dateCell = document.createElement("div"); dateCell.className = "c-date fsecondary"; dateCell.textContent = formatDate(entry.modified_ms);
   const sizeCell = document.createElement("div"); sizeCell.className = "c-size fsecondary";
   sizeCell.textContent = entry.is_dir ? (S.sizes.has(entry.path) && S.sizes.get(entry.path) !== null ? formatSize(S.sizes.get(entry.path)) : "—") : formatSize(entry.size);
@@ -1443,6 +1449,13 @@ function updateChrome() {
       b.addEventListener("click", (ev) => { ev.stopPropagation(); navigate(c.path); });
       bc.appendChild(b);
     });
+    if (S.gitInfo && S.gitInfo.branch) {
+      const pill = document.createElement("span");
+      pill.className = "git-pill";
+      pill.title = `Git branch ${S.gitInfo.branch}` + (S.gitInfo.total_changes ? ` · ${S.gitInfo.total_changes} changed file${S.gitInfo.total_changes === 1 ? "" : "s"}` : "");
+      pill.textContent = "⎇ " + S.gitInfo.branch;
+      bc.appendChild(pill);
+    }
   }
   const scopeLabel = $("scope-label");
   scopeLabel.textContent = S.searchMode === "all" ? "All Files" : "Folder";
@@ -2100,6 +2113,98 @@ function formatDuration(sec) {
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
   return (h ? `${h}:${String(m).padStart(2, "0")}` : String(m)) + ":" + String(ss).padStart(2, "0");
 }
+function gitKey(p) { return isWinPath(p) ? String(p).toLowerCase() : String(p); }
+async function gitInfoFor(path) {
+  const key = gitKey(path);
+  if (!S.gitCache) S.gitCache = new Map();
+  if (S.gitCache.has(key)) return S.gitCache.get(key);
+  let info = null;
+  try { info = await invoke("git_info", { path }); } catch (e) { info = null; }
+  if (S.gitCache) S.gitCache.set(key, info || null);
+  return info || null;
+}
+async function refreshGit(dir, token) {
+  const info = await gitInfoFor(dir);
+  if (token !== undefined && token !== S.navId) return;
+  S.gitInfo = info;
+  S.gitStatus = new Map(((info && info.changes) || []).map((c) => [gitKey(c.path), c.status]));
+  if (!S.pathEditing) updateChrome();
+  if (S.view === "list") renderListWindow();
+  else if (S.view === "icons") renderGrid();
+}
+function gitStatusWord(status) {
+  const words = { U: "Untracked", M: "Modified", A: "Added", D: "Deleted", R: "Renamed", C: "Copied", "!": "Merge conflict" };
+  return words[status] || "Changed";
+}
+function gitBadgeEl(status) {
+  const b = document.createElement("span");
+  b.className = "git-badge git-" + (status === "!" ? "conflict" : String(status).toLowerCase());
+  b.textContent = status;
+  b.title = "Git: " + gitStatusWord(status);
+  return b;
+}
+function gitStatusFor(path) { return (S.gitStatus && S.gitStatus.get(gitKey(path))) || ""; }
+function gitChangeFor(gi, path) {
+  if (!gi || !gi.changes) return null;
+  const key = gitKey(path);
+  return gi.changes.find((c) => gitKey(c.path) === key) || null;
+}
+async function openGitChanges(entry, preInfo) {
+  const gi = preInfo || await gitInfoFor(entry.is_dir ? entry.path : S.path);
+  const card = modalShell("Git Changes");
+  card.classList.add("wide", "git-modal");
+  const head = document.createElement("div"); head.className = "git-modal-head";
+  head.textContent = gi ? `${baseName(gi.root)} · branch ${gi.branch} · ${gi.total_changes} changed file${gi.total_changes === 1 ? "" : "s"}${gi.truncated ? " (list capped)" : ""}` : "";
+  card.appendChild(head);
+  const split = document.createElement("div"); split.className = "git-modal-split";
+  const list = document.createElement("div"); list.className = "git-file-list";
+  const diff = document.createElement("pre"); diff.className = "git-diff";
+  split.append(list, diff);
+  card.appendChild(split);
+  const btns = document.createElement("div"); btns.className = "modal-btns";
+  const close = document.createElement("button"); close.type = "button"; close.className = "modal-btn"; close.textContent = "Close";
+  close.addEventListener("click", () => closeModal(null));
+  btns.appendChild(close); card.appendChild(btns);
+  const changes = (gi && gi.changes) || [];
+  if (!changes.length) {
+    const none = document.createElement("div"); none.className = "history-empty";
+    none.textContent = gi ? "No uncommitted changes in this repository." : "This folder is not inside a Git repository.";
+    list.appendChild(none);
+    return;
+  }
+  const target = entry && !entry.is_dir ? gitKey(entry.path) : null;
+  const loadDiff = async (ch, row) => {
+    list.querySelectorAll(".git-file-row").forEach((r) => r.classList.toggle("selected", r === row));
+    diff.textContent = "Loading diff…";
+    try {
+      const text = await invoke("git_diff", { path: ch.path });
+      diff.innerHTML = "";
+      const frag = document.createDocumentFragment();
+      for (const line of String(text).split("\n")) {
+        const d = document.createElement("div");
+        const cls = (line.startsWith("+++") || line.startsWith("---")) ? " gd-meta" : line.startsWith("@@") ? " gd-hunk" : line.startsWith("+") ? " gd-add" : line.startsWith("-") ? " gd-del" : "";
+        d.className = "gd" + cls;
+        d.textContent = line || " ";
+        frag.appendChild(d);
+      }
+      diff.appendChild(frag);
+    } catch (e) { diff.textContent = String(e); }
+  };
+  let firstRow = null, targetRow = null, targetChange = null;
+  for (const ch of changes) {
+    const row = document.createElement("button"); row.type = "button"; row.className = "git-file-row"; row.title = ch.path;
+    row.appendChild(gitBadgeEl(ch.status));
+    const nm = document.createElement("span"); nm.className = "gf-name"; nm.textContent = ch.rel;
+    row.appendChild(nm);
+    if (ch.staged) { const st = document.createElement("span"); st.className = "gf-staged"; st.textContent = "staged"; row.appendChild(st); }
+    row.addEventListener("click", () => loadDiff(ch, row));
+    list.appendChild(row);
+    if (!firstRow) firstRow = row;
+    if (target && gitKey(ch.path) === target) { targetRow = row; targetChange = ch; }
+  }
+  if (targetChange) { targetRow.classList.add("selected"); loadDiff(targetChange, targetRow); }
+  else if (firstRow) { firstRow.classList.add("selected"); loadDiff(changes[0], firstRow); }
+}
 async function detectProject(dir) {
   const tryRead = async (rel, maxBytes) => { try { return await invoke("read_text", { path: joinPath(dir, rel), maxBytes: maxBytes || 8192 }); } catch (e) { return null; } };
   let info = null;
@@ -2110,6 +2215,9 @@ async function detectProject(dir) {
       const p = JSON.parse(pkg);
       if (p.name) info.name = String(p.name);
       if (p.version) info.version = String(p.version);
+      if (p.scripts && typeof p.scripts === "object") {
+        info.scripts = Object.entries(p.scripts).filter(([, v]) => typeof v === "string").slice(0, 30).map(([k, v]) => ({ name: k, cmd: "npm run " + k, detail: v }));
+      }
     } catch (e) { /* unreadable manifest still marks a Node project */ }
   }
   if (!info) {
@@ -2126,6 +2234,17 @@ async function detectProject(dir) {
       info = { kind: "Python (pyproject.toml)" };
       const n = py.match(/^\s*name\s*=\s*"([^"]+)"/m); if (n) info.name = n[1];
       const v = py.match(/^\s*version\s*=\s*"([^"]+)"/m); if (v) info.version = v[1];
+      const sc = [];
+      const secs = py.split(/^\s*\[([^\]]+)\]\s*$/m);
+      for (let i = 1; i + 1 < secs.length; i += 2) {
+        if (/^(project|tool\.poetry)\.scripts$/.test(secs[i].trim())) {
+          for (const line of secs[i + 1].split(/\r?\n/)) {
+            const mm = line.match(/^\s*([A-Za-z0-9_.-]+)\s*=\s*"([^"]+)"/);
+            if (mm) sc.push({ name: mm[1], cmd: mm[1], detail: mm[2] });
+          }
+        }
+      }
+      if (sc.length) info.scripts = sc.slice(0, 30);
     }
   }
   if (!info) {
@@ -2136,7 +2255,18 @@ async function detectProject(dir) {
     }
   }
   if (!info && (await tryRead("CMakeLists.txt", 8192))) info = { kind: "CMake (CMakeLists.txt)" };
-  if (!info && (await tryRead("Makefile", 8192))) info = { kind: "Make (Makefile)" };
+  if (!info) {
+    const mfText = await tryRead("Makefile", 16384);
+    if (mfText) {
+      info = { kind: "Make (Makefile)" };
+      const targets = [];
+      for (const line of mfText.split(/\r?\n/)) {
+        const mm = line.match(/^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)/);
+        if (mm && !targets.some((t) => t.name === mm[1])) targets.push({ name: mm[1], cmd: "make " + mm[1] });
+      }
+      if (targets.length) info.scripts = targets.slice(0, 30);
+    }
+  }
   const head = await tryRead(".git/HEAD", 128);
   if (head) {
     if (!info) info = { kind: "Git repository" };
@@ -2182,6 +2312,41 @@ async function appendInspectorCards(body, entry, seq) {
       if (info.version) inspCardRow(card, "Version", info.version);
       if (info.git) inspCardRow(card, "Git", info.git);
       body.appendChild(card);
+      if (info.scripts && info.scripts.length && seq === S.inspSeq) {
+        const sc = inspCard("Scripts");
+        for (const s of info.scripts) {
+          const r = document.createElement("div"); r.className = "insp-script";
+          const sn = document.createElement("span"); sn.className = "is-name"; sn.textContent = s.name;
+          const scCmd = document.createElement("span"); scCmd.className = "is-cmd"; scCmd.textContent = s.cmd; scCmd.title = s.detail || s.cmd;
+          r.append(sn, scCmd);
+          sc.appendChild(r);
+        }
+        const note = document.createElement("div"); note.className = "insp-script-note"; note.textContent = "Listed only — run scripts from your terminal.";
+        sc.appendChild(note);
+        body.appendChild(sc);
+      }
+    }
+  }
+  {
+    const gi = await gitInfoFor(entry.is_dir ? entry.path : S.path);
+    if (seq === S.inspSeq) {
+      if (gi) {
+        const card = inspCard("Git");
+        inspCardRow(card, "Branch", gi.branch || "—");
+        const ch = gitChangeFor(gi, entry.path);
+        inspCardRow(card, "Status", ch ? gitStatusWord(ch.status) + (ch.staged ? " (staged)" : "") : "Clean");
+        inspCardRow(card, "Changes", `${gi.total_changes} file${gi.total_changes === 1 ? "" : "s"}` + (gi.truncated ? " (list capped)" : ""));
+        inspCardRow(card, "Repository", baseName(gi.root));
+        const btn = document.createElement("button"); btn.type = "button"; btn.className = "pill-btn secondary"; btn.textContent = ch ? "View Changes…" : "View Repository Changes…";
+        btn.addEventListener("click", () => openGitChanges(entry, gi));
+        card.appendChild(btn);
+        body.appendChild(card);
+      } else if (entry.is_dir) {
+        const card = inspCard("Git");
+        const none = document.createElement("div"); none.className = "tag-none"; none.textContent = "Not inside a Git repository";
+        card.appendChild(none);
+        body.appendChild(card);
+      }
     }
   }
   {
@@ -3303,6 +3468,7 @@ function paletteCommands() {
     go("Undo Last", MOD + "+Z", () => runUndo()),
     go("Redo Last", MOD + "+Shift+Z", () => runRedo()),
     go("Show History…", MOD + "+Alt+Z", () => historyModal()),
+    go("Show Git Changes…", "", () => { const sel = selectedEntries(); openGitChanges(sel.length === 1 ? sel[0] : { path: S.path, is_dir: true, name: baseName(S.path) }); }),
     go("Reconcile Search Index", "", () => reconcileIndexNow()),
     go("Start Slideshow", "", () => openSlideshow(paneFiles(), S.galleryIdx)),
     go("Index Sheet (Gallery)", MOD + "+Return", () => openIndexSheet()),

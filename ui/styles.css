@@ -530,6 +530,33 @@ body.no-inspector #inspector { display: none; }
 .tag-add .pill-btn { margin-top: 0; padding: 4px 10px; font-size: 12px; }
 .insp-textarea { width: 100%; box-sizing: border-box; resize: vertical; border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; font: inherit; font-size: 12.5px; background: var(--window); color: var(--text); margin-bottom: 8px; }
 .insp-card .pill-btn { margin-top: 0; }
+.git-pill { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 1px 8px; border-radius: 999px; background: var(--chip); color: var(--secondary); font-size: 11.5px; white-space: nowrap; flex: 0 0 auto; }
+.git-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 4px; font-size: 10px; font-weight: 700; line-height: 1; color: #fff; flex: 0 0 auto; }
+.git-badge.git-m { background: #c98a1b; }
+.git-badge.git-a, .git-badge.git-u { background: #2e9e4f; }
+.git-badge.git-d { background: #d0443c; }
+.git-badge.git-r, .git-badge.git-c { background: #4c7fd6; }
+.git-badge.git-conflict { background: #b0322b; }
+.gname .git-badge { margin-left: 4px; vertical-align: 1px; }
+.insp-script { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; font-size: 12px; }
+.insp-script .is-name { font-weight: 600; }
+.insp-script .is-cmd { color: var(--secondary); font-family: ui-monospace, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insp-script-note { color: var(--secondary); font-size: 11px; margin-top: 6px; }
+.modal-card.git-modal { width: min(900px, 94vw); max-height: 88vh; display: flex; flex-direction: column; }
+.git-modal-head { font-size: 12px; color: var(--secondary); margin-bottom: 10px; }
+.git-modal-split { display: flex; gap: 12px; min-height: 0; flex: 1; height: 52vh; margin-bottom: 14px; }
+.git-file-list { flex: 0 0 240px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; padding: 4px; }
+.git-file-row { width: 100%; display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px; font-size: 12px; text-align: left; }
+.git-file-row:hover { background: var(--hover); }
+.git-file-row.selected { background: var(--selection); color: var(--selection-text, #fff); }
+.gf-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gf-staged { font-size: 10px; opacity: .75; }
+.git-diff { flex: 1; min-width: 0; overflow: auto; border: 1px solid var(--border); border-radius: 10px; padding: 8px 0; font: 12px/1.45 ui-monospace, "SF Mono", Consolas, monospace; text-align: left; white-space: pre; margin: 0; }
+.gd { padding: 0 10px; min-height: 1.45em; }
+.gd-add { background: rgba(46, 158, 79, .20); }
+.gd-del { background: rgba(208, 68, 60, .20); }
+.gd-hunk { color: #4c7fd6; }
+.gd-meta { color: var(--secondary); }
 pre.hl { white-space: pre; overflow: auto; }
 .pv-tools { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-bottom: 1px solid var(--border); width: 100%; box-sizing: border-box; }
 .pv-tool { border: 1px solid var(--border); background: var(--chip); color: var(--secondary); border-radius: 6px; font-size: 11px; line-height: 1; padding: 4px 7px; cursor: pointer; }

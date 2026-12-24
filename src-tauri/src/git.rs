@@ -269,7 +269,7 @@ mod tests {
         let a = by_rel("src/a.rs");
         assert_eq!(a.status, "M");
         assert!(!a.staged);
-        assert_eq!(a.path, Path::new("/repo/src/a.rs").to_string_lossy());
+        assert_eq!(a.path, root.join("src/a.rs").to_string_lossy());
         let notes = by_rel("notes.txt");
         assert_eq!(notes.status, "U");
         assert!(!notes.staged);
