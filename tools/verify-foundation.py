@@ -93,6 +93,12 @@ check("implementation ledger exists (hard gate, owner 2026-12-23)",
 check("implementation ledger tracks statuses for backlog",
       "Not started" in ledger and "Partial" in ledger and "Done" in ledger)
 
+check("commit-immediately gate exists (RUNBOOK s3b)",
+      "Commit-immediately gate (hardcoded)" in read("docs/RUNBOOK.md")
+      and "committed immediately" in read("docs/RUNBOOK.md"))
+check("check-clean gate script exists",
+      (ROOT / "tools/check-clean.ps1").exists())
+
 rel_yml = read(".github/workflows/release.yml")
 check("release workflow builds Windows, macOS and Linux",
       all(w in rel_yml for w in ("windows", "macos", "ubuntu"))

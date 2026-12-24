@@ -75,6 +75,15 @@ npm run build:linux                       # AppImage + .deb (needs Linux/CI)
 
 Release = CI on a `v*` tag (`.github/workflows/release.yml`): Windows/macOS/Ubuntu matrix → installers + `SHA256SUMS.txt` GitHub Release. Unsigned v1: expect SmartScreen/Gatekeeper warnings (disclosed in README).
 
+## 3b. Commit-immediately gate (hardcoded)
+
+**Rule (owner, 2026-12-24): all work is committed immediately when it is done.** No finished slice may sit uncommitted while the next feature starts.
+
+1. A slice is done only when: code + tests written, tests run green (`cargo test`, `node --check`), ledger row updated, relevant GitHub issue closed if Done.
+2. Then, in the same turn: `git add -A` → commit (message states what + evidence) → `git push origin master`. Verify with `git status --porcelain` (must be empty except another agent’s claimed in-flight files, which are named in the ledger).
+3. Never batch multiple finished slices into one later commit; never start the next IMP row with a dirty tree of your own work.
+4. `tools/verify-foundation.py` checks this gate text exists. `tools/check-clean.ps1` enforces the clean tree.
+
 ## 4. Commit rules
 
 - Commit per coherent slice; plain message stating what changed and how it was verified.
