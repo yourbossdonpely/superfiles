@@ -1,0 +1,8 @@
+ts	id	event	commit	hash	note	result
+2026-12-23T19:10:08Z	quickaccess-merge	add	058387b	f5051e559aea2c9c	Quick Access Places merge is additive, idempotent, deduplicates normalized Windows/POSIX/UNC paths against places and favorites, and tags imported items	unchecked
+2026-12-23T19:10:08Z	quickaccess-merge	run	058387b	f5051e559aea2c9c	exit 0, 0.2 s	holds
+2026-12-23T19:11:25Z	quickaccess-merge	mutate	058387b	f5051e559aea2c9c	killed 27 (6 by a timeout), survived 28, invalid 0. 55 planted. Report in verify/mutation/quickaccess-merge.txt	killed 27 of 55
+2026-12-23T19:11:45Z	quickaccess-merge	run	058387b	f5051e559aea2c9c	exit 0, 0.2 s	holds
+2026-12-23T19:13:02Z	quickaccess-merge	mutate	058387b	f5051e559aea2c9c	killed 48 (6 by a timeout), survived 7, invalid 0. 55 planted. Report in verify/mutation/quickaccess-merge.txt	killed 48 of 55
+2026-12-23T19:14:45Z	quickaccess-merge	run	058387b	ddbc4592cec7fd2a	exit 0, 0.2 s	holds
+2026-12-23T19:14:46Z	quickaccess-merge	sync	058387b	ddbc4592cec7fd2a	Added TTC face picker and Jupyter notebook preview further down ui/app.js; normalizePlacePath and mergeQuickAccessPlaces unchanged	holds

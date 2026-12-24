@@ -701,6 +701,167 @@ pub struct SearchHit {
     pub score: i64,
 }
 
+/// Large Files finder (upstream sidebar entry = size>500MB search; shipped as
+/// a dedicated ordered query). Files only, hidden/noise excluded by default.
+pub fn large_files(min_size_exclusive: i64, limit: usize) -> Result<Vec<Entry>, String> {
+    let conn = open_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT path,name,ext,size,mtime_ms,is_dir,is_package,is_symlink FROM entries \
+             WHERE is_dir = 0 AND size > ?1 AND is_hidden = 0 AND is_noise = 0 ORDER BY size DESC, path ASC LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![min_size_exclusive, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows.flatten() {
+        out.push(Entry {
+            name: r.1,
+            path: r.0,
+            is_dir: r.5 == 1,
+            is_symlink: r.7 == 1,
+            size: r.3.map(|v| v.max(0) as u64),
+            modified_ms: Some(r.4 as i128),
+            extension: if r.2.is_empty() { None } else { Some(r.2) },
+            created_ms: None,
+            child_count: None,
+            width: None,
+            height: None,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    pub size: u64,
+    pub paths: Vec<String>,
+    pub reclaimable: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicatesResult {
+    pub groups: Vec<DuplicateGroup>,
+    pub total_groups: i64,
+    pub total_reclaimable: u64,
+}
+
+/// Duplicates: same-size candidates >= 1MB, quick hash (first+last 64KiB),
+/// then full SHA-256 streaming. Keeper = first sorted path (never auto-selected
+/// by callers). Hash verification: regular file, no-follow, size unchanged.
+pub fn find_duplicates(min_size: i64, max_groups: usize) -> Result<DuplicatesResult, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let conn = open_db()?;
+    let mut by_size: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, size FROM entries WHERE is_dir = 0 AND is_symlink = 0 AND is_noise = 0 AND is_hidden = 0 AND size >= ?1 ORDER BY path ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![min_size], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())?;
+        for r in rows.flatten() {
+            by_size.entry(r.1).or_default().push(r.0);
+        }
+    }
+    let quick_hash = |p: &Path| -> Option<String> {
+        let mut f = std::fs::File::open(p).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut h = Sha256::new();
+        let head_take = len.min(65536);
+        let mut buf = vec![0u8; head_take as usize];
+        f.read_exact(&mut buf).ok()?;
+        h.update(&buf);
+        if len > 131072 {
+            use std::io::{Seek, SeekFrom};
+            f.seek(SeekFrom::Start(len - 65536)).ok()?;
+            let mut tail = vec![0u8; 65536];
+            f.read_exact(&mut tail).ok()?;
+            h.update(&tail);
+        }
+        Some(format!("{:x}", h.finalize()))
+    };
+    let full_hash = |p: &Path| -> Option<String> {
+        let mut f = std::fs::File::open(p).ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        Some(format!("{:x}", h.finalize()))
+    };
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    let mut total_reclaimable: u64 = 0;
+    let mut sizes_sorted: Vec<i64> = by_size.keys().cloned().collect();
+    sizes_sorted.sort_unstable_by(|a, b| b.cmp(a));
+    for size in sizes_sorted {
+        let paths = by_size.remove(&size).unwrap_or_default();
+        if paths.len() < 2 {
+            continue;
+        }
+        // Dedupe hardlinks by canonical path identity is out of scope v1;
+        // same-size different-content splits by quick hash first.
+        let mut by_quick: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for p in &paths {
+            if let Some(qh) = quick_hash(Path::new(p)) {
+                by_quick.entry(qh).or_default().push(p.clone());
+            }
+        }
+        for (_qh, cands) in by_quick {
+            if cands.len() < 2 {
+                continue;
+            }
+            let mut by_full: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+            for p in &cands {
+                let meta = match std::fs::symlink_metadata(p) {
+                    Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+                    _ => continue,
+                };
+                if meta.len() as i64 != size {
+                    continue;
+                }
+                if let Some(fh) = full_hash(Path::new(p)) {
+                    by_full.entry(fh).or_default().push(p.clone());
+                }
+            }
+            for (_fh, exact) in by_full {
+                if exact.len() < 2 {
+                    continue;
+                }
+                let mut sorted = exact.clone();
+                sorted.sort();
+                let reclaim = (size as u64) * ((sorted.len() - 1) as u64);
+                total_reclaimable = total_reclaimable.saturating_add(reclaim);
+                groups.push(DuplicateGroup { size: size as u64, paths: sorted, reclaimable: reclaim });
+            }
+        }
+    }
+    groups.sort_by(|a, b| b.reclaimable.cmp(&a.reclaimable));
+    let total_groups = groups.len() as i64;
+    groups.truncate(max_groups.max(1));
+    Ok(DuplicatesResult { groups, total_groups, total_reclaimable })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
@@ -972,6 +1133,172 @@ fn build_chips(q: &ParsedQuery) -> Vec<String> {
         }
     }
     chips
+}
+
+/* ---------------- watcher (notify coalescer, IMP-041 first cut) ---------------- */
+
+pub fn watcher_roots() -> Vec<PathBuf> {
+    default_roots().into_iter().map(PathBuf::from).collect()
+}
+
+fn is_own_db_path(p: &Path) -> bool {
+    if let Some(db) = index_db_path() {
+        if let Some(dir) = db.parent() {
+            let dir_s = dir.to_string_lossy().to_lowercase().replace('\\', "/");
+            let ps = p.to_string_lossy().to_lowercase().replace('\\', "/");
+            if ps.starts_with(&dir_s) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Start a background watcher: any filesystem event under a root queues its
+/// parent folder for `refresh_folder` (debounced 500ms bursts in a worker
+/// thread). Returns a status string; never panics. Call once at startup.
+pub fn start_watcher() -> Result<String, String> {
+    use notify::{RecursiveMode, Watcher as _};
+    let roots = watcher_roots();
+    if roots.is_empty() {
+        return Ok("no roots".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(tx).map_err(|e| format!("watcher unavailable: {e}"))?;
+    let index_dir = index_db_path().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut watched = 0usize;
+    for root in &roots {
+        if root.exists() {
+            watcher.watch(root, RecursiveMode::Recursive).map_err(|e| format!("watch {} failed: {}", root.display(), e))?;
+            watched += 1;
+        }
+    }
+    std::mem::forget(watcher); // keep alive for process lifetime (leaked handle)
+    std::thread::spawn(move || {
+        let mut pending: std::collections::HashSet<PathBuf> = HashSet::new();
+        loop {
+            // Drain events with a short timeout, then refresh queued folders.
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Ok(ev)) => {
+                    for p in &ev.paths {
+                        if is_own_db_path(p) {
+                            continue;
+                        }
+                        if let Some(parent) = p.parent() {
+                            pending.insert(parent.to_path_buf());
+                        } else {
+                            pending.insert(p.clone());
+                        }
+                    }
+                }
+                Ok(Err(_)) => {
+                    // Watch error channel: keep going (reconcile on next launch).
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if !pending.is_empty() {
+                        let batch: Vec<PathBuf> = pending.drain().take(128).collect();
+                        for dir in batch {
+                            let _ = refresh_folder(&dir);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = &index_dir;
+    });
+    Ok(format!("watching {} root(s)", watched))
+}
+
+/// Refresh one folder's rows from disk (insert/update/delete diff), then
+/// re-aggregate ancestor sizes. Idempotent; safe to call redundantly.
+pub fn refresh_folder(dir: &Path) -> Result<usize, String> {
+    let conn = open_db()?;
+    let dir_folded = fold(&dir.to_string_lossy().replace('\\', "/"));
+    let current: Vec<IndexRow> = {
+        let mut rows = Vec::new();
+        let depth = dir.components().count() as i32;
+        let parent_hidden = dir.file_name().and_then(|s| s.to_str()).map(|s| s.starts_with('.')).unwrap_or(false);
+        let excl: HashSet<String> = HashSet::new();
+        let noise_roots: Vec<PathBuf> = dirs::home_dir().map(|h| h.join("Library")).into_iter().collect();
+        scan_one_level(dir, depth, parent_hidden, false, &excl, &noise_roots, &mut rows);
+        rows
+    };
+    let mut stmt = conn.prepare("SELECT path FROM entries WHERE parent_folded = ?1").map_err(|e| e.to_string())?;
+    let existing: Vec<String> = stmt.query_map(params![dir_folded], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten().collect();
+    drop(stmt);
+    let current_paths: HashSet<String> = current.iter().map(|r| r.path.clone()).collect();
+    let mut conn = conn;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
+    for old in &existing {
+        if !current_paths.contains(old) {
+            let old_folded = fold(old);
+            tx.execute("DELETE FROM entries WHERE path_folded = ?1 OR path_folded LIKE ?2 ESCAPE '\\'", params![old_folded, format!("{}%", old_folded)]).map_err(|e| e.to_string())?;
+            changed += 1;
+        }
+    }
+    for r in &current {
+        let stem = r.name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&r.name).to_string();
+        tx.execute(
+            "INSERT INTO entries(path,name,name_folded,stem_folded,path_folded,parent_folded,ext,kind,is_dir,is_package,is_symlink,is_hidden,is_noise,size,mtime_ms,depth) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
+             ON CONFLICT(path) DO UPDATE SET name=excluded.name,name_folded=excluded.name_folded,stem_folded=excluded.stem_folded,path_folded=excluded.path_folded,parent_folded=excluded.parent_folded,ext=excluded.ext,kind=excluded.kind,is_dir=excluded.is_dir,is_package=excluded.is_package,is_symlink=excluded.is_symlink,is_hidden=excluded.is_hidden,is_noise=excluded.is_noise,size=excluded.size,mtime_ms=excluded.mtime_ms,depth=excluded.depth",
+            params![r.path, r.name, r.name_folded, fold(&stem), r.path_folded, r.parent_folded, r.ext, r.kind, r.is_dir as i32, r.is_package as i32, r.is_symlink as i32, r.is_hidden as i32, r.is_noise as i32, r.size, r.mtime_ms, r.depth],
+        )
+        .map_err(|e| e.to_string())?;
+        changed += 1;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
+fn scan_one_level(
+    dir: &Path,
+    depth: i32,
+    parent_hidden: bool,
+    parent_noise: bool,
+    exclusions: &HashSet<String>,
+    noise_roots: &[PathBuf],
+    rows: &mut Vec<IndexRow>,
+) {
+    let reader = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let in_library = noise_roots.iter().any(|n| dir.starts_with(n));
+    for item in reader.flatten() {
+        let path = item.path();
+        if is_excluded(&path, exclusions) {
+            continue;
+        }
+        let name = item.file_name().to_string_lossy().into_owned();
+        let meta = match std::fs::symlink_metadata(&path) { Ok(m) => m, Err(_) => continue };
+        let is_symlink = meta.file_type().is_symlink();
+        let is_dir = meta.is_dir() && !is_symlink;
+        let hidden = parent_hidden || name.starts_with('.');
+        let is_noise = parent_noise || in_library || NOISE_NAMES.contains(&name.as_str());
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let is_package = is_dir && (ext == "app" || ext == "framework" || ext == "bundle");
+        let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+        rows.push(IndexRow {
+            path: path.to_string_lossy().into_owned(),
+            name: name.clone(),
+            name_folded: fold(&name),
+            path_folded: fold(&path.to_string_lossy().replace('\\', "/")),
+            ext: ext.clone(),
+            kind: kind_of(&ext).to_string(),
+            is_dir,
+            is_package,
+            is_symlink,
+            is_hidden: hidden,
+            is_noise,
+            size: if is_dir { None } else { Some(meta.len() as i64) },
+            mtime_ms,
+            depth: depth + 1,
+            parent_folded: fold(&dir.to_string_lossy().replace('\\', "/")),
+        });
+    }
 }
 
 #[cfg(test)]

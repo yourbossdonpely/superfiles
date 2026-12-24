@@ -1,0 +1,1553 @@
+﻿//! Remote servers for Super Files by Don PELY (IMP-054, slice 1: FTP/FTPS).
+//!
+//! Saved profiles live in the app data dir WITHOUT secrets; passwords live in
+//! the OS vault (keyring) keyed by server id. Connections are short-lived and
+//! stateless (connect → op → quit), passive mode, 15s connect timeout.
+//! Listings prefer MLSD and fall back to parsed LIST output (POSIX then DOS).
+//! FTPS verifies certificates against Mozilla roots: self-signed servers fail
+//! with a message saying so (no silent trust).
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
+
+pub const SERVICE_NAME: &str = "superfiles-by-don-pely";
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn default_kind() -> String {
+    "ftp".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ServerProfile {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// "explicit" | "implicit" | "plain" (FTP only; SFTP always encrypts)
+    pub protection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// "ftp" | "sftp" (default ftp, so old files keep working)
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// SFTP private-key file (optional; password otherwise)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    /// SFTP: offer the running SSH agent's keys (default true, so old files keep working)
+    #[serde(default = "default_agent")]
+    pub agent: bool,
+    /// SFTP jump chain (ProxyJump hops in order; same credentials as the target)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jumps: Vec<JumpHop>,
+}
+
+/// One ProxyJump hop: `user@host:port` parts (user/port/key fall back to the
+/// profile's own, then to login name / 22).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JumpHop {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+}
+
+fn default_agent() -> bool {
+    true
+}
+
+pub fn is_sftp(profile: &ServerProfile) -> bool {
+    profile.kind == "sftp"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: Option<u64>,
+    pub modified_ms: Option<i128>,
+    pub extension: Option<String>,
+}
+
+pub fn default_port(protection: &str) -> u16 {
+    if protection == "implicit" {
+        990
+    } else {
+        21
+    }
+}
+
+pub fn is_anonymous(profile: &ServerProfile) -> bool {
+    profile.user.as_deref().map(|u| u.is_empty() || u.eq_ignore_ascii_case("anonymous")).unwrap_or(true)
+}
+
+// ---------------- profile store (no secrets) ----------------
+
+pub fn servers_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("superfiles-by-don-pely").join("servers.json"))
+}
+
+pub fn load_servers() -> Vec<ServerProfile> {
+    let Some(path) = servers_path() else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(&path) else { return Vec::new() };
+    let corrupt = |path: &PathBuf| {
+        let _ = fs::rename(path, path.with_extension("json.corrupt"));
+        Vec::new()
+    };
+    let Ok(mut raw) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return corrupt(&path) };
+    let mut list = Vec::with_capacity(raw.len());
+    for mut v in raw.drain(..) {
+        migrate_server_value(&mut v);
+        match serde_json::from_value::<ServerProfile>(v) {
+            Ok(p) => list.push(p),
+            Err(_) => return corrupt(&path),
+        }
+    }
+    list.into_iter().filter(|p| validate_profile(p).is_ok()).collect()
+}
+
+/// One-time upgrade: slice-5 profiles stored a single jump as flat
+/// jump_host/jump_user/jump_port keys; fold them into the jumps chain.
+fn migrate_server_value(v: &mut serde_json::Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    let legacy_host = obj.remove("jump_host");
+    let legacy_user = obj.remove("jump_user");
+    let legacy_port = obj.remove("jump_port");
+    if obj.contains_key("jumps") {
+        return;
+    }
+    let keep = legacy_host
+        .as_ref()
+        .and_then(|h| h.as_str())
+        .map(|h| !h.trim().is_empty())
+        .unwrap_or(false);
+    if !keep {
+        return;
+    }
+    let mut hop = serde_json::Map::new();
+    hop.insert("host".to_string(), legacy_host.unwrap());
+    if let Some(u) = legacy_user {
+        hop.insert("user".to_string(), u);
+    }
+    if let Some(p) = legacy_port {
+        hop.insert("port".to_string(), p);
+    }
+    obj.insert("jumps".to_string(), serde_json::Value::Array(vec![serde_json::Value::Object(hop)]));
+}
+
+fn store_servers(list: &[ServerProfile]) -> Result<(), String> {
+    let path = servers_path().ok_or_else(|| "No data directory available.".to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not save servers: {}", e))?;
+    }
+    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("Could not save servers: {}", e))
+}
+
+pub fn validate_profile(p: &ServerProfile) -> Result<(), String> {
+    if p.name.trim().is_empty() {
+        return Err("Give this server a name.".to_string());
+    }
+    if p.host.trim().is_empty() {
+        return Err("A host name is required.".to_string());
+    }
+    if p.host.contains([' ', '\0', '/', '?', '#']) {
+        return Err("That host name isn’t valid.".to_string());
+    }
+    if !matches!(p.kind.as_str(), "ftp" | "sftp") {
+        return Err("Unknown server kind.".to_string());
+    }
+    let protection_ok = (p.kind == "ftp" && matches!(p.protection.as_str(), "explicit" | "implicit" | "plain"))
+        || (p.kind == "sftp" && p.protection == "sftp");
+    if !protection_ok {
+        return Err("Unknown protection mode.".to_string());
+    }
+    if let Some(path) = p.path.as_deref() {
+        let t = path.trim();
+        if !t.is_empty() && (!t.starts_with('/') || t.contains('\0')) {
+            return Err("The start folder must be an absolute path.".to_string());
+        }
+    }
+    if !p.jumps.is_empty() {
+        if p.kind != "sftp" {
+            return Err("Jump hosts are SFTP-only.".to_string());
+        }
+        let mut seen: Vec<(String, u16)> = Vec::new();
+        for hop in &p.jumps {
+            let host = hop.host.trim();
+            if host.is_empty() || host.contains([' ', '\0', '/', '?', '#']) {
+                return Err("That jump host isn’t valid.".to_string());
+            }
+            let port = hop.port.unwrap_or(22);
+            if host.eq_ignore_ascii_case(p.host.trim()) && port == p.port.unwrap_or(22) {
+                return Err("The jump host is the target itself.".to_string());
+            }
+            let key = (host.to_lowercase(), port);
+            if seen.contains(&key) {
+                return Err("The jump chain visits a host twice.".to_string());
+            }
+            seen.push(key);
+        }
+    }
+    Ok(())
+}
+
+fn new_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{}-{}", nanos, std::process::id(), n)
+}
+
+pub fn key_vault_id(id: &str) -> String {
+    format!("{}.key", id)
+}
+
+/// Vault id for one jump hop's password (`index` = position in the chain).
+pub fn jump_vault_id(id: &str, index: usize) -> String {
+    format!("{}.jump{}", id, index)
+}
+
+/// Vault id for one jump hop's key passphrase.
+pub fn jump_key_vault_id(id: &str, index: usize) -> String {
+    format!("{}.jump{}.key", id, index)
+}
+
+/// Save (insert or replace by id). Secrets, when given, go to the vault;
+/// passing None leaves stored secrets alone. Shrinking the jump chain deletes
+/// the dropped hops' passwords and key passphrases.
+pub fn save_server(
+    mut profile: ServerProfile,
+    password: Option<&str>,
+    key_passphrase: Option<&str>,
+    jump_passwords: Option<&[Option<String>]>,
+    jump_key_passphrases: Option<&[Option<String>]>,
+) -> Result<ServerProfile, String> {
+    profile.name = profile.name.trim().to_string();
+    profile.host = profile.host.trim().trim_matches(|c| c == '[' || c == ']').trim().to_string();
+    if let Some(u) = profile.user.as_mut() {
+        *u = u.trim().to_string();
+        if u.is_empty() {
+            profile.user = None;
+        }
+    }
+    validate_profile(&profile)?;
+    if profile.id.is_empty() {
+        profile.id = new_id();
+    }
+    if let Some(pw) = password {
+        vault_set(&profile.id, pw)?;
+    }
+    if let Some(kp) = key_passphrase {
+        vault_set(&key_vault_id(&profile.id), kp)?;
+    }
+    let mut list = load_servers();
+    let old_len = list.iter().find(|p| p.id == profile.id).map(|p| p.jumps.len()).unwrap_or(0);
+    if let Some(pws) = jump_passwords {
+        for (i, pw) in pws.iter().enumerate() {
+            if let Some(pw) = pw {
+                vault_set(&jump_vault_id(&profile.id, i), pw)?;
+            }
+        }
+    }
+    if let Some(kps) = jump_key_passphrases {
+        for (i, kp) in kps.iter().enumerate() {
+            if let Some(kp) = kp {
+                vault_set(&jump_key_vault_id(&profile.id, i), kp)?;
+            }
+        }
+    }
+    for i in profile.jumps.len()..old_len {
+        let _ = vault_delete(&jump_vault_id(&profile.id, i));
+        let _ = vault_delete(&jump_key_vault_id(&profile.id, i));
+    }
+    if let Some(slot) = list.iter_mut().find(|p| p.id == profile.id) {
+        *slot = profile.clone();
+    } else {
+        list.push(profile.clone());
+    }
+    store_servers(&list)?;
+    Ok(profile)
+}
+
+pub fn delete_server(id: &str) -> Result<(), String> {
+    let servers = load_servers();
+    let doomed = servers.iter().find(|p| p.id == id).cloned();
+    let list: Vec<ServerProfile> = servers.into_iter().filter(|p| p.id != id).collect();
+    store_servers(&list)?;
+    let _ = vault_delete(id);
+    let _ = vault_delete(&key_vault_id(id));
+    if let Some(profile) = doomed {
+        for i in 0..profile.jumps.len() {
+            let _ = vault_delete(&jump_vault_id(id, i));
+            let _ = vault_delete(&jump_key_vault_id(id, i));
+        }
+    }
+    Ok(())
+}
+
+pub fn find_server(id: &str) -> Result<ServerProfile, String> {
+    load_servers().into_iter().find(|p| p.id == id).ok_or_else(|| "Unknown server.".to_string())
+}
+
+/// Shared by the remote.rs and sftp.rs test suites: every test that touches
+/// the real servers file must hold this lock so parallel suites can't clobber
+/// each other's profiles.
+#[cfg(test)]
+pub(crate) static TEST_SERVERS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f` with `profile` saved, holding the shared servers-file lock and
+/// restoring the real file afterwards (tests share it).
+#[cfg(test)]
+pub(crate) fn with_saved_profile<R>(
+    profile: ServerProfile,
+    password: Option<&str>,
+    f: impl FnOnce(&ServerProfile) -> R,
+) -> R {
+    let _guard = TEST_SERVERS_LOCK.lock().unwrap();
+    let bak = servers_path().map(|p| (p.clone(), p.with_extension("json.testbak")));
+    if let Some((p, b)) = bak.as_ref() {
+        let _ = fs::copy(p, b);
+    }
+    let saved = save_server(profile, password, None, None, None).unwrap();
+    let out = f(&saved);
+    if let Some((p, b)) = bak {
+        let _ = fs::remove_file(&p);
+        if b.exists() {
+            let _ = fs::copy(&b, &p);
+            let _ = fs::remove_file(&b);
+        }
+    }
+    out
+}
+
+// ---------------- vault (OS keychain; memory backend under test) ----------------
+
+#[cfg(not(test))]
+fn vault_entry(id: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE_NAME, id).map_err(|e| format!("Credential vault unavailable: {}", e))
+}
+
+#[cfg(test)]
+fn vault_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static STORE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn vault_set(id: &str, password: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        vault_store().lock().unwrap().insert(id.to_string(), password.to_string());
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    {
+        vault_entry(id)?.set_password(password).map_err(|e| format!("Could not save the password: {}", e))
+    }
+}
+
+pub fn vault_get(id: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        return vault_store().lock().unwrap().get(id).cloned();
+    }
+    #[cfg(not(test))]
+    {
+        vault_entry(id).ok()?.get_password().ok()
+    }
+}
+
+pub fn vault_delete(id: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        vault_store().lock().unwrap().remove(id);
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    {
+        match vault_entry(id)?.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("Could not remove the password: {}", e)),
+        }
+    }
+}
+
+// ---------------- server address parsing (mirrors ftpProfile) ----------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedAddress {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub path: String,
+}
+
+/// Parse what was typed into the host field: a bare host or a full URL whose
+/// scheme must agree with the chosen protection. Passwords, queries and
+/// fragments are refused (the password belongs in its own field).
+pub fn parse_server_address(text: &str, protection: &str) -> Result<ParsedAddress, String> {
+    let scheme = match protection {
+        "explicit" => "ftpes",
+        "implicit" => "ftps",
+        "plain" => "ftp",
+        "sftp" => "sftp",
+        _ => return Err("Unknown protection mode.".to_string()),
+    };
+    let typed = text.trim();
+    if typed.is_empty() {
+        return Err("A host name is required.".to_string());
+    }
+    let full = if typed.contains("://") { typed.to_string() } else { format!("{}://{}", scheme, typed) };
+    let (scheme_part, rest) = full.split_once("://").ok_or_else(|| "That address isn’t valid.".to_string())?;
+    if scheme_part.to_lowercase() != scheme {
+        return Err(format!("That URL is {}, but {} protection is selected.", scheme_part.to_lowercase(), protection));
+    }
+    if rest.contains(['?', '#']) {
+        return Err("That address isn’t valid.".to_string());
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err("A host name is required.".to_string());
+    }
+    if authority.contains('@') && authority.matches('@').count() > 1 {
+        return Err("That address isn’t valid.".to_string());
+    }
+    let (user, hostport) = match authority.rfind('@') {
+        Some(i) => (Some(authority[..i].to_string()), &authority[i + 1..]),
+        None => (None, authority),
+    };
+    if let Some(u) = user.as_deref() {
+        if u.is_empty() || u.contains([':', '/', '\0']) {
+            return Err("That user name isn’t valid (a password belongs in its own field).".to_string());
+        }
+    }
+    let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
+        let end = bracketed.find(']').ok_or_else(|| "That host name isn’t valid.".to_string())?;
+        let h = &bracketed[..end];
+        let rest = &bracketed[end + 1..];
+        if h.is_empty() {
+            return Err("A host name is required.".to_string());
+        }
+        let port = if let Some(p) = rest.strip_prefix(':') {
+            Some(parse_port(p)?)
+        } else if !rest.is_empty() {
+            return Err("That address isn’t valid.".to_string());
+        } else {
+            None
+        };
+        (h.to_string(), port)
+    } else {
+        if hostport.is_empty() {
+            return Err("A host name is required.".to_string());
+        }
+        match hostport.rfind(':') {
+            // A second colon without brackets is an unbracketed IPv6 literal:
+            // accept it only without a port.
+            Some(i) if hostport[..i].contains(':') => (hostport.to_string(), None),
+            Some(i) => {
+                let h = &hostport[..i];
+                if h.is_empty() {
+                    return Err("A host name is required.".to_string());
+                }
+                (h.to_string(), Some(parse_port(&hostport[i + 1..])?))
+            }
+            None => (hostport.to_string(), None),
+        }
+    };
+    if host.contains([' ', '\0']) {
+        return Err("That host name isn’t valid.".to_string());
+    }
+    Ok(ParsedAddress { host, user, port, path })
+}
+
+fn parse_port(text: &str) -> Result<u16, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("That port isn’t valid.".to_string());
+    }
+    text.parse::<u16>().map_err(|_| "That port isn’t valid.".to_string())
+}
+
+// ---------------- FTP engine (short-lived connections) ----------------
+
+type Ftp = suppaftp::RustlsFtpStream;
+
+fn tls_config() -> &'static Arc<suppaftp::rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<suppaftp::rustls::ClientConfig>> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut roots = suppaftp::rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // ring has no post-quantum key exchange; fine for file transfer.
+        #[allow(deprecated)]
+        let provider = Arc::new(suppaftp::rustls::crypto::ring::default_provider());
+        Arc::new(
+            suppaftp::rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("rustls provider")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    })
+}
+
+fn ftp_error(e: suppaftp::FtpError) -> String {
+    let s = e.to_string();
+    if s.contains("certificate") || s.contains("Certificate") || s.contains("TLS") || s.contains("tls") || s.contains("SSL") {
+        return format!(
+            "Secure connection failed ({}). This preview only trusts certificates from public authorities; self-signed servers can’t connect yet.",
+            s
+        );
+    }
+    s
+}
+
+fn resolve(addr: &str, port: u16) -> Result<SocketAddr, String> {
+    format!("{}:{}", addr, port)
+        .to_socket_addrs()
+        .map_err(|_| format!("Could not resolve '{}'.", addr))?
+        .next()
+        .ok_or_else(|| format!("Could not resolve '{}'.", addr))
+}
+
+fn connect_stream(profile: &ServerProfile, password: &str) -> Result<Ftp, String> {
+    let port = profile.port.unwrap_or_else(|| default_port(&profile.protection));
+    let addr = resolve(&profile.host, port)?;
+    let mut ftp = match profile.protection.as_str() {
+        "implicit" => {
+            let ctx = suppaftp::RustlsConnector::from(Arc::clone(tls_config()));
+            let stream = std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("Could not reach {}:{} ({}).", profile.host, port, e))?;
+            Ftp::connect_secure_implicit_with_stream(stream, ctx, &profile.host).map_err(ftp_error)?
+        }
+        plain_or_explicit => {
+            let mut ftp = Ftp::connect_timeout(addr, CONNECT_TIMEOUT).map_err(|e| format!("Could not reach {}:{} ({}).", profile.host, port, e))?;
+            if plain_or_explicit == "explicit" {
+                let ctx = suppaftp::RustlsConnector::from(Arc::clone(tls_config()));
+                ftp = ftp.into_secure(ctx, &profile.host).map_err(ftp_error)?;
+            }
+            ftp
+        }
+    };
+    ftp.set_mode(suppaftp::Mode::Passive);
+    let user = profile.user.clone().unwrap_or_else(|| "anonymous".to_string());
+    ftp.login(user.as_str(), password).map_err(|e| format!("Login failed for '{}' ({}).", user, ftp_error(e)))?;
+    Ok(ftp)
+}
+
+fn finish<T>(mut ftp: Ftp, result: Result<T, String>) -> Result<T, String> {
+    let _ = ftp.quit();
+    result
+}
+
+pub(crate) fn check_remote_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') || path.contains('\0') || path.contains('\r') || path.contains('\n') {
+        return Err("That remote path isn’t valid.".to_string());
+    }
+    Ok(())
+}
+
+/// Upstream rule: mutating commands only run on protected (FTPES/FTPS)
+/// servers — never over plaintext, where credentials already traveled.
+fn require_protected(profile: &ServerProfile) -> Result<(), String> {
+    if profile.protection == "plain" {
+        return Err("That change needs a protected server (FTPES or FTPS) — plain FTP is read-only here.".to_string());
+    }
+    Ok(())
+}
+
+fn join_remote(dir: &str, name: &str) -> String {
+    format!("{}/{}", dir.trim_end_matches('/'), name)
+}
+
+pub fn test_connection(
+    profile: &ServerProfile,
+    password: &str,
+    key_passphrase: Option<&str>,
+    jump_passwords: &[Option<String>],
+    jump_key_passphrases: &[Option<String>],
+) -> Result<String, String> {
+    validate_profile(profile)?;
+    if is_sftp(profile) {
+        return crate::sftp::test_connection(profile, password, key_passphrase, jump_passwords, jump_key_passphrases);
+    }
+    let mut ftp = connect_stream(profile, password)?;
+    let pwd = ftp.pwd().unwrap_or_else(|_| "/".to_string());
+    let welcome = ftp.get_welcome_msg().unwrap_or("Connected.").trim().to_string();
+    let _ = ftp.quit();
+    Ok(format!("{} (at {})", if welcome.is_empty() { "Connected.".to_string() } else { welcome }, pwd))
+}
+
+fn entry_from_name(server_id: &str, dir: &str, name: &str, is_dir: bool, is_symlink: bool, size: Option<u64>, modified_ms: Option<i128>) -> RemoteEntry {
+    let extension = (!is_dir)
+        .then(|| name.rsplit('.').next().filter(|_| name.contains('.')).map(|s| s.to_lowercase()))
+        .flatten();
+    RemoteEntry {
+        name: name.to_string(),
+        path: format!("ftp://{}/{}", server_id, join_remote(dir, name).trim_start_matches('/')),
+        is_dir,
+        is_symlink,
+        size,
+        modified_ms,
+        extension,
+    }
+}
+
+fn system_time_ms(t: std::time::SystemTime) -> Option<i128> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as i128)
+}
+
+/// List a remote folder: MLSD first, then parsed LIST (POSIX, then DOS).
+/// Unparseable lines are skipped, never fatal.
+pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<RemoteEntry>, String> {
+    check_remote_path(dir)?;
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) {
+        return crate::sftp::list_sftp(server_id, dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    let mut ftp = connect_stream(&profile, password)?;
+    let result = (|| {
+        if let Ok(lines) = ftp.mlsd(Some(dir)) {
+            let mut out = Vec::new();
+            for line in lines {
+                let Ok(f) = suppaftp::list::ListParser::parse_mlsd(&line) else { continue };
+                if f.name() == "." || f.name() == ".." {
+                    continue;
+                }
+                out.push(entry_from_name(
+                    server_id,
+                    dir,
+                    f.name(),
+                    f.is_directory(),
+                    f.is_symlink(),
+                    Some(f.size() as u64),
+                    system_time_ms(f.modified()),
+                ));
+            }
+            if !out.is_empty() {
+                out.sort_by(|a, b| (!a.is_dir, a.name.to_lowercase()).cmp(&(!b.is_dir, b.name.to_lowercase())));
+                return Ok(out);
+            }
+        }
+        let lines = ftp.list(Some(dir)).map_err(|e| format!("Could not list '{}': {}", dir, ftp_error(e)))?;
+        let mut out = Vec::new();
+        for line in &lines {
+            let parsed = suppaftp::list::ListParser::parse_posix(line)
+                .or_else(|_| suppaftp::list::ListParser::parse_dos(line));
+            let Ok(f) = parsed else { continue };
+            if f.name() == "." || f.name() == ".." {
+                continue;
+            }
+            // A LIST against a file path echoes the file itself: not a folder.
+            out.push(entry_from_name(
+                server_id,
+                dir,
+                f.name(),
+                f.is_directory(),
+                f.is_symlink(),
+                Some(f.size() as u64),
+                system_time_ms(f.modified()),
+            ));
+        }
+        out.sort_by(|a, b| (!a.is_dir, a.name.to_lowercase()).cmp(&(!b.is_dir, b.name.to_lowercase())));
+        Ok(out)
+    })();
+    finish(ftp, result)
+}
+
+pub fn mkdir_remote(server_id: &str, path: &str, password: &str) -> Result<(), String> {
+    check_remote_path(path)?;
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) {
+        return crate::sftp::mkdir_sftp(server_id, path, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    require_protected(&profile)?;
+    let mut ftp = connect_stream(&profile, password)?;
+    let result = mkdir_inner(&mut ftp, path);
+    finish(ftp, result)
+}
+
+fn mkdir_inner(ftp: &mut Ftp, path: &str) -> Result<(), String> {
+    ftp.mkdir(path).map_err(|e| format!("Could not create '{}': {}", path, ftp_error(e)))
+}
+
+pub fn delete_remote(server_id: &str, path: &str, is_dir: bool, password: &str) -> Result<(), String> {
+    check_remote_path(path)?;
+    if path == "/" {
+        return Err("The server’s root folder can’t be deleted.".to_string());
+    }
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) {
+        return crate::sftp::delete_sftp(server_id, path, is_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    require_protected(&profile)?;
+    let mut ftp = connect_stream(&profile, password)?;
+    let result = delete_inner(&mut ftp, path, is_dir);
+    finish(ftp, result)
+}
+
+fn delete_inner(ftp: &mut Ftp, path: &str, is_dir: bool) -> Result<(), String> {
+    (if is_dir { ftp.rmdir(path) } else { ftp.rm(path) })
+        .map_err(|e| format!("Could not delete '{}': {}", path, ftp_error(e)))
+}
+
+pub fn rename_remote(server_id: &str, from: &str, to_name: &str, password: &str) -> Result<(), String> {
+    check_remote_path(from)?;
+    if to_name.is_empty() || to_name.contains(['/', '\0', '\r', '\n']) || to_name == "." || to_name == ".." {
+        return Err("That name isn’t valid.".to_string());
+    }
+    if from == "/" {
+        return Err("The server’s root folder can’t be renamed.".to_string());
+    }
+    let parent = from.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+    let to = join_remote(parent, to_name);
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) {
+        return crate::sftp::rename_sftp(server_id, from, to_name, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    require_protected(&profile)?;
+    let mut ftp = connect_stream(&profile, password)?;
+    let result = rename_inner(&mut ftp, from, &to);
+    finish(ftp, result)
+}
+
+fn rename_inner(ftp: &mut Ftp, from: &str, to: &str) -> Result<(), String> {
+    ftp.rename(from, to).map_err(|e| format!("Could not rename '{}': {}", from, ftp_error(e)))
+}
+
+pub fn move_remote(server_id: &str, from: &str, dest_dir: &str, password: &str) -> Result<String, String> {
+    check_remote_path(from)?;
+    check_remote_path(dest_dir)?;
+    let name = from.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+    let to = join_remote(dest_dir, name);
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) {
+        return crate::sftp::move_sftp(server_id, from, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    require_protected(&profile)?;
+    let mut ftp = connect_stream(&profile, password)?;
+    let result = rename_inner(&mut ftp, from, &to)
+        .map(|_| format!("ftp://{}/{}", server_id, to.trim_start_matches('/')));
+    finish(ftp, result)
+}
+
+/// Download one remote file into a fresh temp dir; returns the local path.
+pub fn download_temp(server_id: &str, remote_path: &str, password: &str) -> Result<String, String> {
+    check_remote_path(remote_path)?;
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) {
+        return crate::sftp::download_temp_sftp(server_id, remote_path, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    let name = remote_path.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+    let mut ftp = connect_stream(&profile, password)?;
+    let result = (|| {
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("superfiles-remote-{}-{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).map_err(|e| format!("Could not stage the download: {}", e))?;
+        let dest = dir.join(sanitize_local_name(name));
+        let mut out = fs::File::create(&dest).map_err(|e| format!("Could not stage the download: {}", e))?;
+        ftp.retr(remote_path, |stream| {
+            std::io::copy(stream, &mut out).map(|_| ()).map_err(suppaftp::FtpError::ConnectionError)
+        })
+        .map_err(|e| format!("Could not download '{}': {}", remote_path, ftp_error(e)))?;
+        Ok(dest.to_string_lossy().into_owned())
+    })();
+    finish(ftp, result)
+}
+
+pub(crate) fn sanitize_local_name(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if "/\\?%*:|\"<>".contains(c) { '_' } else { c }).collect();
+    let clean = clean.trim().trim_matches('.').to_string();
+    if clean.is_empty() {
+        "download".to_string()
+    } else {
+        clean.chars().take(120).collect()
+    }
+}
+
+/// Download remote files/folders into a local folder. Returns landed paths.
+/// Folders recurse; symlinks are skipped (never followed off-server).
+pub fn download_into(server_id: &str, remote_paths: &[String], dest_dir: &Path, password: &str) -> Result<Vec<String>, String> {
+    let meta = fs::symlink_metadata(dest_dir).map_err(|_| format!("'{}' is not a folder.", dest_dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("'{}' is not a folder.", dest_dir.display()));
+    }
+    if is_sftp(&find_server(server_id)?) {
+        return crate::sftp::download_into_sftp(server_id, remote_paths, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    let mut landed = Vec::new();
+    for remote in remote_paths {
+        check_remote_path(remote)?;
+        let profile = find_server(server_id)?;
+        let mut ftp = connect_stream(&profile, password)?;
+        let name = remote.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+        let dest = dest_dir.join(sanitize_local_name(name));
+        // Probe: MLSD shape tells file from folder; cwd as fallback.
+        let is_dir = is_remote_dir(&mut ftp, remote);
+        let result: Result<(), String> = if is_dir {
+            fs::create_dir_all(&dest).map_err(|e| format!("Could not create '{}': {}", dest.display(), e))?;
+            download_tree(&mut ftp, remote, &dest)
+        } else {
+            let mut out = fs::File::create(&dest).map_err(|e| format!("Could not write '{}': {}", dest.display(), e))?;
+            ftp.retr(remote, |stream| {
+                std::io::copy(stream, &mut out).map(|_| ()).map_err(suppaftp::FtpError::ConnectionError)
+            })
+            .map_err(|e| format!("Could not download '{}': {}", remote, ftp_error(e)))
+        };
+        finish(ftp, result)?;
+        landed.push(dest.to_string_lossy().into_owned());
+    }
+    Ok(landed)
+}
+
+fn is_remote_dir(ftp: &mut Ftp, remote: &str) -> bool {
+    // MLSD on a folder lists its children; on a file it lists the file
+    // itself — so a single entry only means "file" when its name matches.
+    if let Ok(lines) = ftp.mlsd(Some(remote)) {
+        if lines.len() != 1 {
+            return true;
+        }
+        let base = remote.rsplit('/').next().unwrap_or("");
+        if let Ok(f) = suppaftp::list::ListParser::parse_mlsd(&lines[0]) {
+            if f.name() != base {
+                return true;
+            }
+            return f.is_directory();
+        }
+    }
+    // Fallback: cwd-and-back (restores state).
+    if ftp.cwd(remote).is_ok() {
+        let _ = ftp.cwd("..");
+        return true;
+    }
+    false
+}
+
+fn download_tree(ftp: &mut Ftp, remote_dir: &str, local_dir: &Path) -> Result<(), String> {
+    let lines = ftp.list(Some(remote_dir)).map_err(|e| format!("Could not list '{}': {}", remote_dir, e))?;
+    for line in &lines {
+        let parsed = suppaftp::list::ListParser::parse_posix(line)
+            .or_else(|_| suppaftp::list::ListParser::parse_dos(line));
+        let Ok(f) = parsed else { continue };
+        if f.name() == "." || f.name() == ".." || f.is_symlink() {
+            continue;
+        }
+        let remote_child = join_remote(remote_dir, f.name());
+        let local_child = local_dir.join(sanitize_local_name(f.name()));
+        if f.is_directory() {
+            fs::create_dir_all(&local_child).map_err(|e| format!("Could not create '{}': {}", local_child.display(), e))?;
+            download_tree(ftp, &remote_child, &local_child)?;
+        } else if f.is_file() {
+            let mut out = fs::File::create(&local_child).map_err(|e| format!("Could not write '{}': {}", local_child.display(), e))?;
+            ftp.retr(&remote_child, |stream| {
+                std::io::copy(stream, &mut out).map(|_| ()).map_err(suppaftp::FtpError::ConnectionError)
+            })
+            .map_err(|e| format!("Could not download '{}': {}", remote_child, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Upload local files/folders into a remote folder. Returns landed ftp: URLs.
+/// Symlinks are never followed.
+pub fn upload_into(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, password: &str) -> Result<Vec<String>, String> {
+    check_remote_path(dest_dir)?;
+    let probe = find_server(server_id)?;
+    if is_sftp(&probe) {
+        return crate::sftp::upload_into_sftp(server_id, local_paths, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
+    require_protected(&find_server(server_id)?)?;
+    let mut landed = Vec::new();
+    for local in local_paths {
+        let meta = fs::symlink_metadata(local).map_err(|_| format!("'{}' does not exist.", local.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = local.file_name().and_then(|s| s.to_str()).ok_or_else(|| format!("'{}' has no usable name.", local.display()))?;
+        let profile = find_server(server_id)?;
+        let mut ftp = connect_stream(&profile, password)?;
+        let remote = join_remote(dest_dir, name);
+        let result: Result<(), String> = if meta.is_dir() {
+            let _ = ftp.mkdir(&remote);
+            upload_tree(&mut ftp, local, &remote)
+        } else if meta.is_file() {
+            let mut input = fs::File::open(local).map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
+            ftp.put_file(&remote, &mut input)
+                .map(|_| ())
+                .map_err(|e| format!("Could not upload '{}': {}", local.display(), ftp_error(e)))
+        } else {
+            Ok(())
+        };
+        finish(ftp, result)?;
+        landed.push(format!("ftp://{}/{}", server_id, remote.trim_start_matches('/')));
+    }
+    Ok(landed)
+}
+
+fn upload_tree(ftp: &mut Ftp, local_dir: &Path, remote_dir: &str) -> Result<(), String> {
+    let read = fs::read_dir(local_dir).map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| format!("Could not read '{}': {}", entry.path().display(), e))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let remote = join_remote(remote_dir, name);
+        if meta.is_dir() {
+            let _ = ftp.mkdir(&remote);
+            upload_tree(ftp, &entry.path(), &remote)?;
+        } else if meta.is_file() {
+            let mut input = fs::File::open(entry.path()).map_err(|e| format!("Could not read '{}': {}", entry.path().display(), e))?;
+            ftp.put_file(&remote, &mut input)
+                .map(|_| ())
+                .map_err(|e| format!("Could not upload '{}': {}", entry.path().display(), ftp_error(e)))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("superfiles-remote-{}-{}-{}", tag, std::process::id(), n));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    // ---------- minimal in-process FTP server (plain FTP only) ----------
+
+    struct ToyFtp {
+        port: u16,
+        handle: Option<std::thread::JoinHandle<()>>,
+        stop: Arc<AtomicU64>,
+    }
+
+    impl ToyFtp {
+        fn spawn(root: PathBuf, mlsd: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicU64::new(0));
+            let stop_clone = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || Self::serve(listener, root, mlsd, stop_clone));
+            ToyFtp { port, handle: Some(handle), stop }
+        }
+
+        fn serve(listener: TcpListener, root: PathBuf, mlsd: bool, stop: Arc<AtomicU64>) {
+            loop {
+                if stop.load(Ordering::Relaxed) != 0 {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => Self::handle(stream, &root, mlsd),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn handle(stream: TcpStream, root: &Path, mlsd: bool) {
+            // Accepted sockets inherit the listener's non-blocking mode:
+            // reads must block (with a timeout) for the command loop.
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut cwd = PathBuf::from("/");
+            let mut user = String::new();
+            let mut logged_in = false;
+            let mut pasv: Option<TcpListener> = None;
+            let mut rnfr: Option<PathBuf> = None;
+            let reply = |w: &mut TcpStream, s: &str| {
+                let _ = w.write_all(format!("{}\r\n", s).as_bytes());
+                let _ = w.flush();
+            };
+            reply(&mut writer, "220 toy ftp ready");
+            let resolve = |cwd: &PathBuf, arg: &str| -> Option<PathBuf> {
+                let joined = if arg.starts_with('/') {
+                    PathBuf::from(arg)
+                } else if cwd.as_os_str() == "/" {
+                    PathBuf::from(format!("/{}", arg))
+                } else {
+                    cwd.join(arg)
+                };
+                let mut clean = PathBuf::from("/");
+                for comp in joined.components() {
+                    use std::path::Component::*;
+                    match comp {
+                        RootDir | CurDir | Prefix(_) => {}
+                        ParentDir => {
+                            clean.pop();
+                        }
+                        Normal(c) => clean.push(c),
+                    }
+                }
+                Some(clean)
+            };
+            let local = |vpath: &Path| -> PathBuf {
+                let rel = vpath.strip_prefix("/").unwrap_or(vpath);
+                root.join(rel)
+            };
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let text = line.trim_end_matches(['\r', '\n']).to_string();
+                let (verb, arg) = match text.split_once(' ') {
+                    Some((v, a)) => (v.to_uppercase(), a.trim().to_string()),
+                    None => (text.to_uppercase(), String::new()),
+                };
+                match verb.as_str() {
+                    "USER" => {
+                        user = arg;
+                        reply(&mut writer, "331 password please");
+                    }
+                    "PASS" => {
+                        if (user == "tester" && arg == "secret") || user.eq_ignore_ascii_case("anonymous") {
+                            logged_in = true;
+                            reply(&mut writer, "230 logged in");
+                        } else {
+                            reply(&mut writer, "530 login failed");
+                        }
+                    }
+                    "SYST" => reply(&mut writer, "215 UNIX Type: L8"),
+                    "FEAT" => {
+                        reply(&mut writer, "211-Features:");
+                        reply(&mut writer, "211 End");
+                    }
+                    "PWD" => reply(&mut writer, &format!("257 \"{}\" is current", cwd.display())),
+                    "TYPE" => reply(&mut writer, "200 type set"),
+                    "QUIT" => {
+                        reply(&mut writer, "221 bye");
+                        break;
+                    }
+                    _ if !logged_in => reply(&mut writer, "530 login first"),
+                    "CWD" => {
+                        let v = resolve(&cwd, &arg).unwrap();
+                        if local(&v).is_dir() {
+                            cwd = v;
+                            reply(&mut writer, "250 ok");
+                        } else {
+                            reply(&mut writer, "550 no such dir");
+                        }
+                    }
+                    "PASV" => {
+                        let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let p = data.local_addr().unwrap().port();
+                        pasv = Some(data);
+                        reply(&mut writer, &format!("227 Entering Passive Mode (127,0,0,1,{},{}).", p / 256, p % 256));
+                    }
+                    "LIST" | "NLST" | "MLSD" => {
+                        if verb == "MLSD" && !mlsd {
+                            reply(&mut writer, "502 MLSD not implemented");
+                            continue;
+                        }
+                        let v = if arg.is_empty() { cwd.clone() } else { resolve(&cwd, &arg).unwrap() };
+                        let target = local(&v);
+                        let Some(data) = pasv.take() else {
+                            reply(&mut writer, "425 use PASV first");
+                            continue;
+                        };
+                        reply(&mut writer, "150 opening data");
+                        let mut body = String::new();
+                        if target.is_dir() {
+                            let mut names: Vec<_> = fs::read_dir(&target).map(|rd| rd.filter_map(|e| e.ok()).collect()).unwrap_or_default();
+                            names.sort_by_key(|e| e.file_name());
+                            for entry in names {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                let meta = fs::symlink_metadata(entry.path()).unwrap();
+                                if verb == "MLSD" {
+                                    let kind = if meta.is_dir() { "dir" } else { "file" };
+                                    body.push_str(&format!("type={};size={};modify=20240102150405; {}\r\n", kind, meta.len(), name));
+                                } else if verb == "NLST" {
+                                    body.push_str(&format!("{}\r\n", name));
+                                } else if meta.is_dir() {
+                                    body.push_str(&format!("drwxr-xr-x 2 owner group 4096 Jan  2 15:04 {}\r\n", name));
+                                } else {
+                                    body.push_str(&format!("-rw-r--r-- 1 owner group {} Jan  2 15:04 {}\r\n", meta.len(), name));
+                                }
+                            }
+                        } else if target.is_file() {
+                            let name = target.file_name().unwrap().to_string_lossy().into_owned();
+                            let meta = fs::symlink_metadata(&target).unwrap();
+                            if verb == "MLSD" {
+                                body.push_str(&format!("type=file;size={};modify=20240102150405; {}\r\n", meta.len(), name));
+                            } else if verb == "NLST" {
+                                body.push_str(&format!("{}\r\n", name));
+                            } else {
+                                body.push_str(&format!("-rw-r--r-- 1 owner group {} Jan  2 15:04 {}\r\n", meta.len(), name));
+                            }
+                        }
+                        if let Ok((mut data_stream, _)) = data.accept() {
+                            let _ = data_stream.write_all(body.as_bytes());
+                        }
+                        reply(&mut writer, "226 done");
+                    }
+                    "RETR" => {
+                        let v = resolve(&cwd, &arg).unwrap();
+                        let target = local(&v);
+                        let Ok(bytes) = fs::read(&target) else {
+                            reply(&mut writer, "550 not found");
+                            continue;
+                        };
+                        let Some(data) = pasv.take() else {
+                            reply(&mut writer, "425 use PASV first");
+                            continue;
+                        };
+                        reply(&mut writer, "150 opening data");
+                        if let Ok((mut s, _)) = data.accept() {
+                            let _ = s.write_all(&bytes);
+                        }
+                        reply(&mut writer, "226 done");
+                    }
+                    "STOR" => {
+                        let v = resolve(&cwd, &arg).unwrap();
+                        let target = local(&v);
+                        let Some(data) = pasv.take() else {
+                            reply(&mut writer, "425 use PASV first");
+                            continue;
+                        };
+                        reply(&mut writer, "150 opening data");
+                        let mut bytes = Vec::new();
+                        if let Ok((mut s, _)) = data.accept() {
+                            let _ = s.read_to_end(&mut bytes);
+                        }
+                        if let Some(parent) = target.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&target, &bytes);
+                        reply(&mut writer, "226 done");
+                    }
+                    "DELE" => {
+                        let v = resolve(&cwd, &arg).unwrap();
+                        if fs::remove_file(local(&v)).is_ok() {
+                            reply(&mut writer, "250 deleted");
+                        } else {
+                            reply(&mut writer, "550 not found");
+                        }
+                    }
+                    "MKD" => {
+                        let v = resolve(&cwd, &arg).unwrap();
+                        if fs::create_dir(local(&v)).is_ok() {
+                            reply(&mut writer, "257 created");
+                        } else {
+                            reply(&mut writer, "550 failed");
+                        }
+                    }
+                    "RMD" => {
+                        let v = resolve(&cwd, &arg).unwrap();
+                        if fs::remove_dir(local(&v)).is_ok() {
+                            reply(&mut writer, "250 removed");
+                        } else {
+                            reply(&mut writer, "550 failed");
+                        }
+                    }
+                    "RNFR" => {
+                        rnfr = Some(resolve(&cwd, &arg).unwrap());
+                        reply(&mut writer, "350 ready");
+                    }
+                    "RNTO" => {
+                        if let Some(from) = rnfr.take() {
+                            let to = resolve(&cwd, &arg).unwrap();
+                            if fs::rename(local(&from), local(&to)).is_ok() {
+                                reply(&mut writer, "250 renamed");
+                            } else {
+                                reply(&mut writer, "550 failed");
+                            }
+                        } else {
+                            reply(&mut writer, "503 bad sequence");
+                        }
+                    }
+                    _ => reply(&mut writer, "502 not implemented"),
+                }
+            }
+        }
+    }
+
+    impl Drop for ToyFtp {
+        fn drop(&mut self) {
+            self.stop.store(1, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Run `f` with a saved toy profile (shared lock via `with_saved_profile`).
+    fn with_saved_toy<R>(root: &Path, toy: &ToyFtp, f: impl FnOnce(&ServerProfile) -> R) -> R {
+        super::with_saved_profile(toy_profile(root, toy), Some("secret"), f)
+    }
+
+    fn toy_profile(root: &Path, toy: &ToyFtp) -> ServerProfile {
+        let _ = root;
+        ServerProfile {
+            id: format!("test-{}-{}", std::process::id(), toy.port),
+            name: "Toy".to_string(),
+            host: "127.0.0.1".to_string(),
+            user: Some("tester".to_string()),
+            port: Some(toy.port),
+            protection: "plain".to_string(),
+            path: Some("/".to_string()),
+            kind: "ftp".to_string(),
+            key_path: None,
+            agent: true,
+            jumps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn address_parsing_mirrors_profile_rules() {
+        let p = parse_server_address("example.com", "plain").unwrap();
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.user, None);
+        assert_eq!(p.port, None);
+        let p = parse_server_address("ftp://me@example.com:2121/srv", "plain").unwrap();
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.user.as_deref(), Some("me"));
+        assert_eq!(p.port, Some(2121));
+        assert_eq!(p.path, "/srv");
+        assert!(parse_server_address("ftps://example.com", "plain").unwrap_err().contains("plain"));
+        assert!(parse_server_address("ftp://me:pw@example.com", "plain").is_err());
+        assert!(parse_server_address("ftp://example.com/x?q=1", "plain").is_err());
+        assert!(parse_server_address("ftp://example.com:notaport", "plain").unwrap_err().contains("port"));
+        assert!(parse_server_address("", "plain").is_err());
+        let p = parse_server_address("[::1]:2121", "explicit").unwrap();
+        assert_eq!(p.host, "::1");
+        assert_eq!(p.port, Some(2121));
+        let p = parse_server_address("user@[2001:db8::1]", "explicit").unwrap();
+        assert_eq!(p.host, "2001:db8::1");
+        assert_eq!(parse_server_address("example.com", "implicit").unwrap().host, "example.com");
+        assert_eq!(default_port("implicit"), 990);
+        assert_eq!(default_port("explicit"), 21);
+    }
+
+    #[test]
+    fn profile_store_roundtrip_and_validation() {
+        let _guard = super::TEST_SERVERS_LOCK.lock().unwrap();
+        // Back up the real servers file; tests share it.
+        let bak = servers_path().map(|p| (p.clone(), p.with_extension("json.testbak")));
+        if let Some((p, b)) = bak.as_ref() {
+            let _ = fs::copy(p, b);
+        }
+        let profile = ServerProfile {
+            id: String::new(),
+            name: "  Office  ".to_string(),
+            host: "ftp.example.com".to_string(),
+            user: Some("me".to_string()),
+            port: Some(21),
+            protection: "explicit".to_string(),
+            path: Some("/pub".to_string()),
+            kind: "ftp".to_string(),
+            key_path: None,
+            agent: true,
+            jumps: Vec::new(),
+        };
+        let saved = save_server(profile, Some("s3cret"), None, None, None).unwrap();
+        assert!(!saved.id.is_empty());
+        assert_eq!(saved.name, "Office");
+        assert_eq!(vault_get(&saved.id).as_deref(), Some("s3cret"));
+        assert!(load_servers().iter().any(|p| p.id == saved.id));
+        let mut bad = saved.clone();
+        bad.host = String::new();
+        assert!(save_server(bad, None, None, None, None).is_err());
+        delete_server(&saved.id).unwrap();
+        assert!(!load_servers().iter().any(|p| p.id == saved.id));
+        assert_eq!(vault_get(&saved.id), None);
+        if let Some((p, b)) = bak {
+            let _ = fs::remove_file(&p);
+            if b.exists() {
+                let _ = fs::copy(&b, &p);
+                let _ = fs::remove_file(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn ftp_list_via_mlsd() {
+        let root = temp_root("mlsd");
+        fs::create_dir_all(root.join("srv/docs")).unwrap();
+        fs::write(root.join("srv/docs/a.txt"), "AAA").unwrap();
+        fs::write(root.join("srv/top.txt"), "T").unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), true);
+        with_saved_toy(&root, &toy, |saved| {
+            let entries = list_remote(&saved.id, "/", "secret").unwrap();
+            let names: Vec<_> = entries.iter().map(|e| e.name.clone()).collect();
+            assert_eq!(names, vec!["docs", "top.txt"]);
+            assert!(entries[0].is_dir);
+            assert_eq!(entries[1].size, Some(1));
+            assert_eq!(entries[1].path, format!("ftp://{}/top.txt", saved.id));
+            assert_eq!(entries[1].extension.as_deref(), Some("txt"));
+            assert!(entries[1].modified_ms.unwrap_or(0) > 0);
+        });
+        drop(toy);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ftp_list_falls_back_to_parsed_list() {
+        let root = temp_root("list");
+        fs::create_dir_all(root.join("srv/d")).unwrap();
+        fs::write(root.join("srv/f.txt"), "FF").unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), false);
+        with_saved_toy(&root, &toy, |saved| {
+            let entries = list_remote(&saved.id, "/", "secret").unwrap();
+            assert_eq!(entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), vec!["d", "f.txt"]);
+        });
+        drop(toy);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ftp_auth_and_errors() {
+        let root = temp_root("auth");
+        fs::create_dir_all(root.join("srv")).unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), true);
+        with_saved_toy(&root, &toy, |saved| {
+            assert!(list_remote(&saved.id, "/", "wrong").unwrap_err().contains("Login failed"));
+            assert!(list_remote("no-such-server", "/", "x").unwrap_err().contains("Unknown server"));
+            assert!(list_remote(&saved.id, "relative", "secret").unwrap_err().contains("isn’t valid"));
+        });
+        drop(toy);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_stage_refuses_plain_ftp() {
+        let root = temp_root("editguard");
+        fs::create_dir_all(root.join("srv")).unwrap();
+        fs::write(root.join("srv/note.txt"), "v1").unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), true);
+        with_saved_toy(&root, &toy, |saved| {
+            let err = crate::remote_edit::stage_remote_edit(&saved.id, "/note.txt", None).unwrap_err();
+            assert!(err.contains("read-only"), "got: {}", err);
+        });
+    }
+
+    fn jump_base() -> ServerProfile {
+        ServerProfile {
+            id: "j".into(),
+            name: "J".into(),
+            host: "target.example".into(),
+            user: None,
+            port: None,
+            protection: "sftp".into(),
+            path: None,
+            kind: "sftp".into(),
+            key_path: None,
+            agent: true,
+            jumps: vec![
+                JumpHop { host: "one.example".into(), user: None, port: None, key_path: None },
+                JumpHop { host: "two.example".into(), user: Some("me".into()), port: Some(2222), key_path: None },
+            ],
+        }
+    }
+
+    #[test]
+    fn jump_profile_rules() {
+        let base = jump_base();
+        assert!(validate_profile(&base).is_ok());
+        let mut ftp = base.clone();
+        ftp.kind = "ftp".into();
+        ftp.protection = "explicit".into();
+        assert!(validate_profile(&ftp).unwrap_err().contains("SFTP-only"));
+        let mut slf = base.clone();
+        slf.jumps[1].host = "TARGET.example".into();
+        slf.jumps[1].port = None;
+        assert!(validate_profile(&slf).unwrap_err().contains("itself"));
+        let mut bad = base.clone();
+        bad.jumps[0].host = "not a host".into();
+        assert!(validate_profile(&bad).unwrap_err().contains("jump host"));
+        let mut dup = base.clone();
+        dup.jumps[1].host = "ONE.example".into();
+        dup.jumps[1].port = None;
+        assert!(validate_profile(&dup).unwrap_err().contains("twice"));
+        let mut empty = base.clone();
+        empty.jumps.push(JumpHop { host: "  ".into(), user: None, port: None, key_path: None });
+        assert!(validate_profile(&empty).unwrap_err().contains("jump host"));
+    }
+
+    #[test]
+    fn shell_refuses_ftp() {
+        let root = temp_root("shellguard");
+        fs::create_dir_all(root.join("srv")).unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), true);
+        with_saved_toy(&root, &toy, |saved| {
+            let err = crate::terminal::open_remote_shell(&saved.id, 80, 24).unwrap_err();
+            assert!(err.contains("SFTP"), "got: {}", err);
+        });
+    }
+
+    #[test]
+    fn jump_secrets_vault_lifecycle() {
+        super::with_saved_profile(jump_base(), None, |saved| {
+            let pws = vec![Some("h0".to_string()), Some("h1".to_string())];
+            let kps = vec![Some("k0".to_string()), Some("k1".to_string())];
+            save_server(saved.clone(), None, None, Some(&pws), Some(&kps)).unwrap();
+            assert_eq!(vault_get(&jump_vault_id(&saved.id, 0)).as_deref(), Some("h0"));
+            assert_eq!(vault_get(&jump_vault_id(&saved.id, 1)).as_deref(), Some("h1"));
+            assert_eq!(vault_get(&jump_key_vault_id(&saved.id, 0)).as_deref(), Some("k0"));
+            assert_eq!(vault_get(&jump_key_vault_id(&saved.id, 1)).as_deref(), Some("k1"));
+            // Shrinking the chain deletes the dropped hop's secrets only.
+            let mut shrunk = saved.clone();
+            shrunk.jumps.truncate(1);
+            save_server(shrunk, None, None, None, None).unwrap();
+            assert_eq!(vault_get(&jump_vault_id(&saved.id, 0)).as_deref(), Some("h0"));
+            assert_eq!(vault_get(&jump_vault_id(&saved.id, 1)), None);
+            assert_eq!(vault_get(&jump_key_vault_id(&saved.id, 0)).as_deref(), Some("k0"));
+            assert_eq!(vault_get(&jump_key_vault_id(&saved.id, 1)), None);
+            delete_server(&saved.id).unwrap();
+            assert_eq!(vault_get(&jump_vault_id(&saved.id, 0)), None);
+            assert_eq!(vault_get(&jump_key_vault_id(&saved.id, 0)), None);
+            assert!(find_server(&saved.id).is_err());
+        });
+    }
+
+    #[test]
+    fn legacy_jump_field_migrates() {
+        let _guard = super::TEST_SERVERS_LOCK.lock().unwrap();
+        let bak = servers_path().map(|p| (p.clone(), p.with_extension("json.testbak")));
+        if let Some((p, b)) = bak.as_ref() {
+            let _ = fs::copy(p, b);
+        }
+        let legacy = serde_json::json!([{
+            "id": "mig", "name": "Mig", "host": "target.example",
+            "protection": "sftp", "kind": "sftp",
+            "jump_host": "bastion.example", "jump_user": "me", "jump_port": 2222,
+        }]);
+        let path = servers_path().unwrap();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+        let loaded = load_servers();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].jumps, vec![JumpHop {
+            host: "bastion.example".into(),
+            user: Some("me".into()),
+            port: Some(2222),
+            key_path: None,
+        }]);
+        if let Some((p, b)) = bak {
+            let _ = fs::remove_file(&p);
+            if b.exists() {
+                let _ = fs::copy(&b, &p);
+                let _ = fs::remove_file(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn protection_guard_blocks_plain_mutations() {
+        let plain = ServerProfile {
+            id: "x".into(),
+            name: "P".into(),
+            host: "h".into(),
+            user: None,
+            port: None,
+            protection: "plain".into(),
+            path: None,
+            kind: "ftp".into(),
+            key_path: None,
+            agent: true,
+            jumps: Vec::new(),
+        };
+        let mut explicit = plain.clone();
+        explicit.protection = "explicit".into();
+        let mut implicit = plain.clone();
+        implicit.protection = "implicit".into();
+        assert!(require_protected(&plain).unwrap_err().contains("protected server"));
+        assert!(require_protected(&explicit).is_ok());
+        assert!(require_protected(&implicit).is_ok());
+    }
+
+    #[test]
+    fn ftp_mutations_roundtrip() {
+        let root = temp_root("mut");
+        fs::create_dir_all(root.join("srv")).unwrap();
+        fs::write(root.join("srv/old.txt"), "O").unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), true);
+        with_saved_toy(&root, &toy, |saved| {
+            // The guard refuses plain profiles before any wire traffic.
+            assert!(mkdir_remote(&saved.id, "/newdir", "secret").unwrap_err().contains("protected server"));
+            // Wire flow runs through the inner fns on a plain test connection.
+            let mut ftp = connect_stream(saved, "secret").unwrap();
+            mkdir_inner(&mut ftp, "/newdir").unwrap();
+            rename_inner(&mut ftp, "/old.txt", "/new.txt").unwrap();
+            rename_inner(&mut ftp, "/new.txt", "/newdir/new.txt").unwrap();
+            assert!(root.join("srv/newdir/new.txt").exists());
+            delete_inner(&mut ftp, "/newdir/new.txt", false).unwrap();
+            assert!(!root.join("srv/newdir/new.txt").exists());
+            assert!(delete_remote(&saved.id, "/", true, "secret").unwrap_err().contains("root"));
+            assert!(rename_remote(&saved.id, "/newdir", "bad/name", "secret").is_err());
+            delete_inner(&mut ftp, "/newdir", true).unwrap();
+            assert!(!root.join("srv/newdir").exists());
+            let _ = ftp.quit();
+        });
+        drop(toy);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ftp_download_upload_roundtrip() {
+        let root = temp_root("xfer");
+        fs::create_dir_all(root.join("srv/sub")).unwrap();
+        fs::write(root.join("srv/sub/deep.bin"), vec![7u8; 3000]).unwrap();
+        fs::create_dir_all(root.join("local/nest")).unwrap();
+        fs::write(root.join("local/nest/up.txt"), "UP").unwrap();
+        let toy = ToyFtp::spawn(root.join("srv"), true);
+        with_saved_toy(&root, &toy, |saved| {
+            // Download a tree.
+            let landed = download_into(&saved.id, &["/sub".to_string()], &root.join("local"), "secret").unwrap();
+            assert_eq!(landed.len(), 1);
+            assert_eq!(fs::read(root.join("local/sub/deep.bin")).unwrap().len(), 3000);
+            // Temp download for open/preview.
+            let tmp = download_temp(&saved.id, "/sub/deep.bin", "secret").unwrap();
+            assert_eq!(fs::read(&tmp).unwrap().len(), 3000);
+            let _ = fs::remove_dir_all(PathBuf::from(&tmp).parent().unwrap());
+            // Uploads refuse plain profiles at the guard (upstream rule).
+            assert!(upload_into(&saved.id, &[root.join("local/nest")], "/up", "secret")
+                .unwrap_err()
+                .contains("protected server"));
+            // Wire flow through the inner fns on a plain test connection.
+            let mut ftp = connect_stream(saved, "secret").unwrap();
+            mkdir_inner(&mut ftp, "/up").unwrap();
+            mkdir_inner(&mut ftp, "/up/nest").unwrap();
+            upload_tree(&mut ftp, &root.join("local/nest"), "/up/nest").unwrap();
+            assert_eq!(fs::read_to_string(root.join("srv/up/nest/up.txt")).unwrap(), "UP");
+            let _ = ftp.quit();
+        });
+        drop(toy);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

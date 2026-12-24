@@ -32,7 +32,8 @@ def read(rel):
 readme = read("README.md")
 check("README exists", bool(readme))
 check("README title is Super Files by Don PELY",
-      readme.startswith("# Super Files by Don PELY"))
+      readme.startswith("# Super Files by Don PELY")
+      or '<h1 align="center">Super Files by Don PELY</h1>' in readme[:2000])
 check("README states GPL-3.0", "GPL-3.0" in readme)
 check("README attributes upstream Cristian Pufu", "Cristian Pufu" in readme)
 check("author name is Don PELY (owner correction 2026-12-23)",

@@ -505,7 +505,7 @@ pub fn validate_new_name(new_name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn unique_temp_sibling(dir: &Path) -> PathBuf {
+pub(crate) fn unique_temp_sibling(dir: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -660,6 +660,50 @@ pub fn plan_trash(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
     selected.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
     Ok(selected)
+}
+
+/// Whether `a` and `b` live on the same volume (drag-and-drop default: move
+/// within a volume, copy across). Never fails: anything unreadable reports
+/// "different volume" so the caller falls back to copying (safe default).
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    volume_id(a).zip(volume_id(b)).map(|(x, y)| x == y).unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn volume_id(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    // Follow links: the volume that holds the target is what a move needs.
+    fs::metadata(p).map(|m| m.dev()).ok()
+}
+
+#[cfg(windows)]
+fn volume_id(p: &Path) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    // Drive letter (or UNC host+share) identifies the volume for everyday
+    // layouts. Mounted volumes under an NTFS folder share their drive letter
+    // and will read as same-volume: the transfer engine moves by
+    // copy-then-remove-original, so the worst case is a slower move, never a
+    // lost file.
+    let canon = fs::canonicalize(p).ok()?;
+    let s = canon.to_string_lossy().to_uppercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let key = if let Some(rest) = s.strip_prefix(r"UNC\") {
+        // \\?\UNC\host\share\... -> host\share
+        let mut parts = rest.split('\\');
+        format!("UNC\\{}\\{}", parts.next().unwrap_or(""), parts.next().unwrap_or(""))
+    } else {
+        // C:\... -> C:
+        s.chars().take(2).collect()
+    };
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    Some(h.finish())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_id(_p: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -957,5 +1001,38 @@ mod tests {
         assert!(plan_trash(&[]).is_err());
 
         cleanup(&root);
+    }
+
+    #[test]
+    fn same_volume_true_within_one_tree_missing_is_false() {
+        let root = temp_root("samevol");
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        assert!(same_volume(&a, &b));
+        assert!(same_volume(&a, &a));
+        assert!(!same_volume(&root.join("ghost-a"), &root.join("ghost-b")));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn same_volume_false_across_drives_when_present() {
+        // Only meaningful where a second readable root exists; elsewhere the
+        // test passes vacuously (documented, not skipped silently).
+        #[cfg(windows)]
+        {
+            let here = std::env::temp_dir();
+            let candidates = ["D:\\", "E:\\", "F:\\"];
+            let other = candidates.iter().map(PathBuf::from).find(|p| p.is_dir());
+            match other {
+                Some(o) => assert!(!same_volume(&here, &o), "volumes must differ"),
+                None => eprintln!("same_volume cross-drive case: no second drive, vacuous pass"),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("same_volume cross-device case needs a second mount; vacuous pass");
+        }
     }
 }

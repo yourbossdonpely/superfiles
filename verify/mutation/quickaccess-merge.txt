@@ -1,0 +1,81 @@
+$ node verify/quickaccess-merge.mjs
+mutate quickaccess-merge
+files ui/app.js (lines 275 to 314)
+planted 55 edits, every one this command can make here.
+killed    48 (6 by a timeout). The check failed on a planted defect.
+survived  7. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     48 of 55 caught of the defects that ran, 87.3%. Without the 6 that only ran out of time: 42 of 55, 76.4%.
+
+survivors. Each is a defect the check did not notice.
+  ui/app.js:278  condition: !s becomes false
+  ui/app.js:292  condition: !Array.isArray(places) becomes false
+  ui/app.js:292  throw: delete throw new Error("places must be an array");
+  ui/app.js:293  condition: !Array.isArray(favs) becomes false
+  ui/app.js:293  throw: delete throw new Error("favs must be an array");
+  ui/app.js:299  condition: k becomes true
+  ui/app.js:303  condition: k becomes true
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    ui/app.js:276  condition: typeof p !== "string" becomes true. exit 1
+  killed    ui/app.js:276  condition: typeof p !== "string" becomes false. exit 1
+  killed    ui/app.js:276  compare: !== becomes ===. exit 1
+  killed    ui/app.js:276  word: "string" becomes "place". exit 1
+  killed    ui/app.js:276  word: "string" becomes "quickaccess". exit 1
+  killed    ui/app.js:278  condition: !s becomes true. exit 1
+  survived  ui/app.js:278  condition: !s becomes false
+  killed    ui/app.js:279  logic: || becomes &&. exit 1
+  killed    ui/app.js:279  logic: || becomes &&. exit 1
+  killed    ui/app.js:280  condition: win becomes true. exit 1
+  killed    ui/app.js:280  condition: win becomes false. exit 1
+  killed    ui/app.js:283  arithmetic: + becomes -. exit 1
+  killed    ui/app.js:283  number: 2 becomes 3. exit 1
+  killed    ui/app.js:284  condition: !/^[A-Za-z]:\\$/.test(s) && s !== "\\\\" becomes true. exit 1
+  killed    ui/app.js:284  condition: !/^[A-Za-z]:\\$/.test(s) && s !== "\\\\" becomes false. exit 1
+  killed    ui/app.js:284  operand: delete !/^[A-Za-z]:\\$/.test(s) &&. exit 1
+  killed    ui/app.js:284  operand: delete && s !== "\\\\". exit 1
+  killed    ui/app.js:284  logic: && becomes ||. exit 1
+  killed    ui/app.js:284  compare: !== becomes ===. exit 1
+  killed    ui/app.js:288  condition: s.length > 1 becomes true. exit 1
+  killed    ui/app.js:288  condition: s.length > 1 becomes false. exit 1
+  killed    ui/app.js:288  compare: > becomes >=. exit 1
+  killed    ui/app.js:288  number: 1 becomes 0. exit 1
+  killed    ui/app.js:292  condition: !Array.isArray(places) becomes true. exit 1
+  survived  ui/app.js:292  condition: !Array.isArray(places) becomes false
+  survived  ui/app.js:292  throw: delete throw new Error("places must be an array");
+  killed    ui/app.js:292  throw: throw new Error("places must be an array"); becomes return places;. exit 1
+  killed    ui/app.js:293  condition: !Array.isArray(favs) becomes true. exit 1
+  survived  ui/app.js:293  condition: !Array.isArray(favs) becomes false
+  survived  ui/app.js:293  throw: delete throw new Error("favs must be an array");
+  killed    ui/app.js:293  throw: throw new Error("favs must be an array"); becomes return places;. exit 1
+  killed    ui/app.js:294  condition: !Array.isArray(pinPaths) becomes true. exit 1
+  killed    ui/app.js:294  condition: !Array.isArray(pinPaths) becomes false. exit 1
+  killed    ui/app.js:294  throw: delete throw new Error("pinPaths must be an array");. exit 1
+  killed    ui/app.js:294  throw: throw new Error("pinPaths must be an array"); becomes return places;. exit 1
+  killed    ui/app.js:298  logic: && becomes ||. timed out after 10 s
+  survived  ui/app.js:299  condition: k becomes true
+  killed    ui/app.js:299  condition: k becomes false. timed out after 10 s
+  killed    ui/app.js:302  logic: && becomes ||. exit 1
+  survived  ui/app.js:303  condition: k becomes true
+  killed    ui/app.js:303  condition: k becomes false. exit 1
+  killed    ui/app.js:306  condition: typeof raw !== "string" becomes true. exit 1
+  killed    ui/app.js:306  condition: typeof raw !== "string" becomes false. exit 1
+  killed    ui/app.js:306  compare: !== becomes ===. exit 1
+  killed    ui/app.js:306  word: "string" becomes "place". exit 1
+  killed    ui/app.js:306  word: "string" becomes "quickaccess". exit 1
+  killed    ui/app.js:309  condition: !k || seen.has(k) becomes true. exit 1
+  killed    ui/app.js:309  condition: !k || seen.has(k) becomes false. timed out after 10 s
+  killed    ui/app.js:309  operand: delete !k ||. timed out after 10 s
+  killed    ui/app.js:309  operand: delete || seen.has(k). timed out after 10 s
+  killed    ui/app.js:309  logic: || becomes &&. timed out after 10 s
+  killed    ui/app.js:311  word: "place" becomes "string". exit 1
+  killed    ui/app.js:311  word: "place" becomes "quickaccess". exit 1
+  killed    ui/app.js:311  word: "quickaccess" becomes "string". exit 1
+  killed    ui/app.js:311  word: "quickaccess" becomes "place". exit 1

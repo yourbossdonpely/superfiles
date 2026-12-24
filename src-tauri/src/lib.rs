@@ -1,7 +1,20 @@
 // Super Files by Don PELY — Tauri command layer over the Rust filesystem engine.
 // Every command that can walk a large tree runs in spawn_blocking so the UI never waits on disk.
+pub mod agent;
+pub mod archive;
+pub mod book_preview;
+pub mod cert_preview;
+pub mod font_preview;
 pub mod fs_engine;
+pub mod grid_preview;
+pub mod quickaccess;
+pub mod remote;
+pub mod remote_edit;
+pub mod sftp;
+pub mod terminal;
 pub mod search_index;
+pub mod ssh_config;
+pub mod track_preview;
 pub mod transfer;
 
 use fs_engine::Entry;
@@ -145,6 +158,14 @@ async fn get_drives() -> Vec<Place> {
     .unwrap_or_default()
 }
 
+/// Best-effort import of pinned Windows Quick Access folders on startup.
+#[tauri::command]
+async fn import_quick_access() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(quickaccess::quick_access_pins)
+        .await
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 async fn list_dir(path: String, include_hidden: bool) -> Result<Vec<Entry>, String> {
     tauri::async_runtime::spawn_blocking(move || fs_engine::list_dir(Path::new(&path), include_hidden))
@@ -155,6 +176,11 @@ async fn list_dir(path: String, include_hidden: bool) -> Result<Vec<Entry>, Stri
 #[tauri::command]
 fn entry_info(path: String) -> Result<Entry, String> {
     fs_engine::entry_for(Path::new(&path))
+}
+
+#[tauri::command]
+fn same_volume(a: String, b: String) -> bool {
+    fs_engine::same_volume(Path::new(&a), Path::new(&b))
 }
 
 #[tauri::command]
@@ -189,6 +215,318 @@ async fn create_file(dir: String, name: String) -> Result<Entry, String> {
 #[tauri::command]
 async fn rename_path(old_path: String, new_name: String) -> Result<Entry, String> {
     tauri::async_runtime::spawn_blocking(move || fs_engine::rename_path(Path::new(&old_path), &new_name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn batch_rename(items: Vec<(String, String)>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed: Vec<(PathBuf, String)> =
+            items.into_iter().map(|(p, n)| (PathBuf::from(p), n)).collect();
+        transfer::batch_rename(&parsed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_delimited(path: String, offset: usize) -> Result<grid_preview::DelimPage, String> {
+    tauri::async_runtime::spawn_blocking(move || grid_preview::preview_delimited(Path::new(&path), offset))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_sqlite_tables(path: String) -> Result<Vec<grid_preview::SqliteTableInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || grid_preview::preview_sqlite_tables(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_sqlite_rows(
+    path: String,
+    table: String,
+    offset: usize,
+    sort_col: Option<String>,
+    ascending: bool,
+) -> Result<grid_preview::SqlitePage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        grid_preview::preview_sqlite_rows(Path::new(&path), &table, offset, sort_col.as_deref(), ascending)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_workbook_sheets(path: String) -> Result<grid_preview::WorkbookInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || grid_preview::preview_workbook_sheets(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_workbook_page(path: String, sheet: usize, page: usize) -> Result<grid_preview::WorkbookPage, String> {
+    tauri::async_runtime::spawn_blocking(move || grid_preview::preview_workbook_page(Path::new(&path), sheet, page))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_epub(path: String) -> Result<book_preview::EpubPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || book_preview::preview_epub(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_comic_info(path: String) -> Result<book_preview::ComicInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || book_preview::preview_comic_info(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_comic_page(path: String, index: usize) -> Result<book_preview::ComicPage, String> {
+    tauri::async_runtime::spawn_blocking(move || book_preview::preview_comic_page(Path::new(&path), index))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_3mf_parts(path: String) -> Result<book_preview::ManufacturingParts, String> {
+    tauri::async_runtime::spawn_blocking(move || book_preview::preview_3mf_parts(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_font(path: String) -> Result<font_preview::FontPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || font_preview::preview_font(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_font_face(path: String, index: usize) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || font_preview::preview_font_face(Path::new(&path), index))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_cert(path: String) -> Result<cert_preview::CertPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || cert_preview::preview_cert(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_track(path: String) -> Result<track_preview::TrackPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || track_preview::preview_track(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_servers() -> Vec<remote::ServerProfile> {
+    remote::load_servers()
+}
+
+#[tauri::command]
+fn parse_server_address(text: String, protection: String) -> Result<remote::ParsedAddress, String> {
+    remote::parse_server_address(&text, &protection)
+}
+
+#[tauri::command]
+fn lookup_ssh_config_host(alias: String) -> Result<ssh_config::SshHostHit, String> {
+    ssh_config::lookup_ssh_host(&alias)
+}
+
+#[tauri::command]
+fn list_ssh_config_hosts() -> Vec<String> {
+    ssh_config::list_ssh_config_hosts()
+}
+
+#[tauri::command]
+fn save_server(
+    profile: remote::ServerProfile,
+    password: Option<String>,
+    key_passphrase: Option<String>,
+    jump_passwords: Option<Vec<Option<String>>>,
+    jump_key_passphrases: Option<Vec<Option<String>>>,
+) -> Result<remote::ServerProfile, String> {
+    remote::save_server(
+        profile,
+        password.as_deref(),
+        key_passphrase.as_deref(),
+        jump_passwords.as_deref(),
+        jump_key_passphrases.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn delete_server(id: String) -> Result<(), String> {
+    remote::delete_server(&id)
+}
+
+#[tauri::command]
+async fn test_server_connection(
+    profile: remote::ServerProfile,
+    password: Option<String>,
+    key_passphrase: Option<String>,
+    jump_passwords: Option<Vec<Option<String>>>,
+    jump_key_passphrases: Option<Vec<Option<String>>>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        remote::validate_profile(&profile)?;
+        let pw = password.or_else(|| remote::vault_get(&profile.id)).unwrap_or_default();
+        let kp = key_passphrase.or_else(|| remote::vault_get(&remote::key_vault_id(&profile.id)));
+        let hpw = jump_passwords.unwrap_or_default();
+        let hkp = jump_key_passphrases.unwrap_or_default();
+        remote::test_connection(&profile, &pw, kp.as_deref(), &hpw, &hkp)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_remote(server_id: String, path: String) -> Result<Vec<remote::RemoteEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::list_remote(&server_id, &path, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mkdir_remote(server_id: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::mkdir_remote(&server_id, &path, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_remote(server_id: String, path: String, is_dir: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::delete_remote(&server_id, &path, is_dir, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_remote(server_id: String, from: String, to_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::rename_remote(&server_id, &from, &to_name, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn move_remote(server_id: String, from: String, dest_dir: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::move_remote(&server_id, &from, &dest_dir, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_temp(server_id: String, remote_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::download_temp(&server_id, &remote_path, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_into(server_id: String, remote_paths: Vec<String>, dest_dir: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::download_into(&server_id, &remote_paths, Path::new(&dest_dir), &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn upload_into(server_id: String, local_paths: Vec<String>, dest_dir: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        let bufs: Vec<PathBuf> = local_paths.into_iter().map(PathBuf::from).collect();
+        remote::upload_into(&server_id, &bufs, &dest_dir, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stage_remote_edit(
+    app: tauri::AppHandle,
+    server_id: String,
+    remote_path: String,
+) -> Result<remote_edit::EditSession, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        remote_edit::stage_remote_edit(&server_id, &remote_path, Some(app))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_remote_edit(staging_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || remote_edit::close_remote_edit(&staging_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_remote_shell(
+    server_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<terminal::ShellSession, String> {
+    tauri::async_runtime::spawn_blocking(move || terminal::open_remote_shell(&server_id, cols, rows))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn write_remote_shell(session_id: String, data: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || terminal::write_remote_shell(&session_id, &data))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn poll_remote_shell(session_id: String) -> Result<terminal::ShellPoll, String> {
+    tauri::async_runtime::spawn_blocking(move || terminal::poll_remote_shell(&session_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn resize_remote_shell(session_id: String, cols: u32, rows: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || terminal::resize_remote_shell(&session_id, cols, rows))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_remote_shell(session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || terminal::close_remote_shell(&session_id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -325,6 +663,97 @@ async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify
 }
 
 #[tauri::command]
+async fn enqueue_transfer(sources: Vec<String>, dest_dir: String, mode: String, verify: Option<bool>) -> Result<transfer::JobInfo, String> {
+    // Upstream default: Verify copies OFF (Prefs.verifyCopies absent = false).
+    let verify = verify.unwrap_or(false);
+    let mode_enum = if mode == "move" { transfer::CopyMode::Move } else { transfer::CopyMode::Copy };
+    transfer::enqueue(sources, dest_dir, mode_enum, verify)
+}
+
+#[tauri::command]
+fn list_transfer_jobs() -> Vec<transfer::JobInfo> {
+    transfer::list_jobs()
+}
+
+#[tauri::command]
+fn decide_transfer_job(id: String, resolutions: Vec<String>) -> Result<(), String> {
+    let parsed: Vec<transfer::Resolution> = resolutions
+        .iter()
+        .map(|r| match r.as_str() {
+            "replace" => transfer::Resolution::Replace,
+            "skip" => transfer::Resolution::Skip,
+            _ => transfer::Resolution::KeepBoth,
+        })
+        .collect();
+    transfer::decide_job(&id, parsed)
+}
+
+#[tauri::command]
+fn pause_transfer_job(id: String) -> Result<(), String> {
+    transfer::pause_job(&id)
+}
+
+#[tauri::command]
+fn resume_transfer_job(id: String) -> Result<(), String> {
+    transfer::resume_job(&id)
+}
+
+#[tauri::command]
+fn cancel_transfer_job(id: String) -> Result<(), String> {
+    transfer::cancel_job(&id)
+}
+
+#[tauri::command]
+fn clear_finished_transfers() -> usize {
+    transfer::clear_finished_jobs()
+}
+
+#[tauri::command]
+fn undo_last_transfer() -> Result<String, String> {
+    transfer::undo_last()
+}
+
+#[tauri::command]
+async fn list_archive(path: String) -> Result<archive::ArchiveListing, String> {
+    tauri::async_runtime::spawn_blocking(move || archive::list_archive(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn extract_archive(path: String, dest_dir: String, members: Option<Vec<String>>) -> Result<archive::ExtractReport, String> {
+    tauri::async_runtime::spawn_blocking(move || archive::extract_archive(Path::new(&path), Path::new(&dest_dir), members))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_archive_member(path: String, member: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || archive::read_archive_member(Path::new(&path), &member, 262144))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn large_files(min_size: i64, limit: usize) -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || search_index::large_files(min_size, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn find_duplicates(min_size: i64) -> Result<search_index::DuplicatesResult, String> {
+    tauri::async_runtime::spawn_blocking(move || search_index::find_duplicates(min_size, 500))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn start_index_watcher() -> Result<String, String> {
+    search_index::start_watcher()
+}
+
+#[tauri::command]
 fn win_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
@@ -352,6 +781,7 @@ pub fn run() {
             initial_folder,
             get_places,
             get_drives,
+            import_quick_access,
             win_close,
             win_minimize,
             win_toggle_maximize,
@@ -359,13 +789,64 @@ pub fn run() {
             search_index_status,
             build_search_index,
             copy_paths,
+            enqueue_transfer,
+            list_transfer_jobs,
+            decide_transfer_job,
+            pause_transfer_job,
+            resume_transfer_job,
+            cancel_transfer_job,
+            clear_finished_transfers,
+            undo_last_transfer,
+            list_archive,
+            extract_archive,
+            read_archive_member,
+            large_files,
+            find_duplicates,
+            start_index_watcher,
             list_dir,
             entry_info,
+            same_volume,
             dir_size,
             search_names,
             create_dir,
             create_file,
             rename_path,
+            batch_rename,
+            preview_delimited,
+            preview_sqlite_tables,
+            preview_sqlite_rows,
+            preview_workbook_sheets,
+            preview_workbook_page,
+            preview_epub,
+            preview_comic_info,
+            preview_comic_page,
+            preview_3mf_parts,
+            preview_font,
+            preview_font_face,
+            preview_track,
+            preview_cert,
+            list_servers,
+            parse_server_address,
+            lookup_ssh_config_host,
+            list_ssh_config_hosts,
+            save_server,
+            delete_server,
+            test_server_connection,
+            list_remote,
+            mkdir_remote,
+            delete_remote,
+            rename_remote,
+            move_remote,
+            download_temp,
+            stage_remote_edit,
+            close_remote_edit,
+            open_remote_shell,
+            write_remote_shell,
+            poll_remote_shell,
+            resize_remote_shell,
+            close_remote_shell,
+            download_into,
+            upload_into,
             trash_paths,
             open_path,
             reveal_path,

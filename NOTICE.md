@@ -47,6 +47,14 @@ An MIT-licensed work may be incorporated into a GPL-3.0 work; the MIT
 notice above is retained for the upstream-derived portions, and the
 work as a whole is distributed under GPL-3.0 as stated in LICENSE.
 
+## Vendored dependencies
+
+`ui/vendor/xterm/` contains unmodified builds of **xterm.js**
+(@xterm/xterm 6.0.0) and **xterm-addon-fit** (@xterm/addon-fit 0.11.0),
+Copyright (c) 2019 The xterm.js authors (https://github.com/xtermjs/xterm.js),
+MIT License. The full MIT text is in `ui/vendor/xterm/LICENSE` and applies
+to those files; the work as a whole is distributed under GPL-3.0.
+
 ## Trademarks and affiliation
 
 "Strata Files" is the name of the upstream project and is not claimed

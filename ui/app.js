@@ -18,7 +18,7 @@ const convertFileSrc = (p) => core.convertFileSrc(p);
 const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || "");
 const MOD = IS_MAC ? "⌘" : "Ctrl";
 const ROW_H = 26;
-const LS_VIEW = "sf-view", LS_THEME = "sf-theme", LS_FAVS = "sf-favs", LS_RECENTS = "sf-recents", LS_DENSITY = "sf-density", LS_ICON = "sf-icon-size", LS_TEXT = "sf-text-size", LS_ALTERNATE = "sf-alternate-rows", LS_EXT = "sf-name-extensions", LS_FOLDER = "sf-folder-settings";
+const LS_VIEW = "sf-view", LS_THEME = "sf-theme", LS_FAVS = "sf-favs", LS_RECENTS = "sf-recents", LS_DENSITY = "sf-density", LS_ICON = "sf-icon-size", LS_TEXT = "sf-text-size", LS_ALTERNATE = "sf-alternate-rows", LS_EXT = "sf-name-extensions", LS_FOLDER = "sf-folder-settings", LS_TOOLBAR = "sf-toolbar";
 // Upstream view modes (raw values): list0 grid1 columns2 treemap3 gallery4.
 const VIEW_IDX = { icons: 1, list: 0, columns: 2, gallery: 4, disk: 3 };
 const IDX_VIEW = ["list", "icons", "columns", "disk", "gallery"];
@@ -33,6 +33,7 @@ const S = {
   focusIndex: -1,
   view: localStorage.getItem(LS_VIEW) === "grid" ? "grid" : "list",
   sortKey: "name", sortDir: 1,
+  groupBy: "none", // "none" | "kind" (upstream FolderGrouping; per-folder pref)
   includeHidden: false,
   filter: "",
   searchMode: "folder", // "folder" (filter here) | "all" (search Home)
@@ -56,7 +57,10 @@ const S = {
   diskSeq: 0, diskData: null, diskState: null,
   paletteOpen: false, paletteIdx: 0, paletteItems: [],
   leadPath: null,
+  pathEditing: false,
+  servers: [],
 };
+const pathEditTyper = { typer: null };
 try {
   const t = JSON.parse(localStorage.getItem(LS_THEME) || "{}");
   if (t.id) S.themeId = t.id;
@@ -88,6 +92,7 @@ function splitPath(rawP) {
   return out;
 }
 function parentPath(p) {
+  if (isRemotePath(p)) return remoteParent(p) || p;
   const parts = splitPath(p.replace(/[\\/]+$/, "") || p);
   return parts.length > 1 ? parts[parts.length - 2] : parts[0] || p;
 }
@@ -155,7 +160,7 @@ function category(e) {
 function kindLabel(e) {
   if (e.is_dir) return "Folder";
   const x = extOf(e);
-  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation" };
+  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", ipynb: "Jupyter Notebook", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", tsv: "TSV Document", psv: "PSV Document", db: "SQLite Database", sqlite: "SQLite Database", sqlite3: "SQLite Database", db3: "SQLite Database", ods: "ODS Spreadsheet", xlsm: "Excel Macro Workbook", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation", ttf: "Font", otf: "Font", ttc: "Font Collection", woff: "Web Font", woff2: "Web Font", epub: "EPUB Book", cbz: "Comic Book", cbt: "Comic Book", cbr: "Comic Book", srt: "Subtitles", vtt: "Subtitles", jsonl: "JSON Lines", ndjson: "JSON Lines", har: "HTTP Archive", xcstrings: "Strings Catalog", gpx: "GPX Track", kml: "KML Map", geojson: "GeoJSON Map", stl: "STL 3D Model", "3mf": "3MF 3D Model" };
   return map[x] || (x ? x.toUpperCase() + " File" : "File");
 }
 
@@ -190,6 +195,13 @@ function svgKind(e, size) {
   if (c === "archive") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2" fill="#f4c14f" stroke="#c99a2e"/><rect x="5" y="3.5" width="14" height="4.2" rx="2" fill="#dfae3d"/><rect x="10.6" y="9.4" width="2.8" height="5.4" rx="1.2" fill="#fff7e0"/></svg>`;
   if (c === "markdown") return svgDoc(size, "#3b82c4");
   if (c === "text") return svgDoc(size, "#9aa3b2");
+  const fx = extOf(e);
+  if (["ttf", "otf", "ttc", "woff", "woff2"].includes(fx)) return `<svg width="${size}" height="${size}" viewBox="0 0 24 24"><text x="12" y="17" text-anchor="middle" font-size="13" font-weight="700" fill="#0a84ff">Aa</text></svg>`;
+  if (fx === "epub") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2" fill="#7c5cf0"/><path d="M8.5 3.5v17" stroke="#ffffff" stroke-width="1.4" opacity="0.7"/><path d="M11.5 8h5M11.5 11h5M11.5 14h3.5" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round"/></svg>`;
+  if (["cbz", "cbt", "cbr"].includes(fx)) return `<svg width="${size}" height="${size}" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" fill="#ffffff" stroke="#b7bdc8"/><circle cx="8.5" cy="10" r="2" fill="#ffb340"/><path d="M3.5 17.5 9 12l3.5 3.2L17 11l3.5 3.4V19H3.5Z" fill="#5eb2f2"/></svg>`;
+  if (["gpx", "kml", "geojson"].includes(fx)) return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#30a46c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18c3-6 5-3 8-8s5-4 8-6"/><circle cx="4" cy="18" r="1.8" fill="#30a46c" stroke="none"/><circle cx="20" cy="4" r="1.8" fill="#e0322a" stroke="none"/></svg>`;
+  if (fx === "stl" || fx === "3mf") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#7c5cf0" stroke-width="1.6" stroke-linejoin="round"><path d="M12 3.5 20 8v8l-8 4.5L4 16V8Z"/><path d="M12 3.5V12m0 0 8-4m-8 4L4 8"/></svg>`;
+  if (fx === "ipynb") return svgDoc(size, "#f37626");
   return svgDoc(size, "#0a84ff");
 }
 function sideIcon(name) {
@@ -206,6 +218,9 @@ function sideIcon(name) {
   if (n.includes("document")) return s + `<path d="M6.5 3.5h7l4 4.2v12.8H6.5Z"/><path d="M13.5 3.5v4.2h4"/></svg>`;
   if (/^[a-z]:$/i.test(name) || n.includes("macintosh") || n.includes("root") || n.includes("hd")) return s + `<rect x="3" y="7" width="18" height="10" rx="2"/><circle cx="17.5" cy="12" r="1.3" fill="currentColor" stroke="none"/><path d="M6.5 10v.01M6.5 14v.01"/></svg>`;
   return `<span style="display:inline-block;width:16px;height:16px">${svgFolder(16)}</span>`;
+}
+function serverIcon() {
+  return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="8.2"/><path d="M3.8 9.5h16.4M3.8 14.5h16.4M12 3.8c-4.6 3.4-4.6 13 0 16.4M12 3.8c4.6 3.4 4.6 13 0 16.4"/></svg>`;
 }
 
 /* ---------------- themes ---------------- */
@@ -258,6 +273,46 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", (
 /* ---------------- sidebar ---------------- */
 function getFavs() { try { return JSON.parse(localStorage.getItem(LS_FAVS) || "[]"); } catch (e) { return []; } }
 function getRecents() { try { return JSON.parse(localStorage.getItem(LS_RECENTS) || "[]"); } catch (e) { return []; } }
+function normalizePlacePath(p) {
+  if (typeof p !== "string") return "";
+  let s = p.trim();
+  if (!s) return "";
+  const win = /^[A-Za-z]:/.test(s) || s.startsWith("\\\\") || s.includes("\\");
+  if (win) {
+    s = s.replace(/\//g, "\\");
+    const unc = s.startsWith("\\\\");
+    s = unc ? "\\\\" + s.slice(2).replace(/\\+/g, "\\") : s.replace(/\\+/g, "\\");
+    if (!/^[A-Za-z]:\\$/.test(s) && s !== "\\\\") s = s.replace(/\\+$/, "");
+    return s.toLowerCase();
+  }
+  s = s.replace(/\/+/g, "/");
+  if (s.length > 1) s = s.replace(/\/+$/, "");
+  return s;
+}
+function mergeQuickAccessPlaces(places, favs, pinPaths) {
+  if (!Array.isArray(places)) throw new Error("places must be an array");
+  if (!Array.isArray(favs)) throw new Error("favs must be an array");
+  if (!Array.isArray(pinPaths)) throw new Error("pinPaths must be an array");
+  const out = places.slice();
+  const seen = new Set();
+  for (const p of out) {
+    const k = normalizePlacePath(p && p.path);
+    if (k) seen.add(k);
+  }
+  for (const f of favs) {
+    const k = normalizePlacePath(f && f.path);
+    if (k) seen.add(k);
+  }
+  for (const raw of pinPaths) {
+    if (typeof raw !== "string") continue;
+    const path = raw.trim();
+    const k = normalizePlacePath(path);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push({ name: baseName(path), path, kind: "place", source: "quickaccess" });
+  }
+  return out;
+}
 function addRecent(path) {
   if (!path || path === "/" || /^[A-Za-z]:\\?$/.test(path)) return;
   let r = getRecents().filter((p) => p !== path);
@@ -269,7 +324,7 @@ function sideItem(name, path, kind) {
   b.className = "side-item";
   b.dataset.path = path;
   b.title = path;
-  const ic = document.createElement("span"); ic.className = "side-ic"; ic.innerHTML = sideIcon(name);
+  const ic = document.createElement("span"); ic.className = "side-ic"; ic.innerHTML = kind === "server" ? serverIcon() : sideIcon(name);
   const nm = document.createElement("span"); nm.className = "side-name"; nm.textContent = name;
   b.append(ic, nm);
   b.addEventListener("click", () => navigate(path));
@@ -292,12 +347,68 @@ function renderSidebar() {
     });
     favBox.appendChild(item);
   }
+  const savedBox = $("saved-list");
+  if (savedBox) {
+    savedBox.innerHTML = "";
+    const saved = getSavedSearches();
+    $("saved-section").hidden = !saved.length;
+    for (const s of saved) {
+      const item = sideItem(s.name, s.scopePath || S.home || S.path, "saved");
+      item.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        S.searchMode = "all";
+        $("search").value = s.query;
+        onSearchInput();
+      });
+      item.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { label: "Remove Saved Search", danger: true, action: () => { localStorage.setItem(LS_SAVED, JSON.stringify(getSavedSearches().filter((x) => !(x.name === s.name && x.query === s.query)))); renderSidebar(); } },
+        ]);
+      });
+      savedBox.appendChild(item);
+    }
+  }
   const recents = getRecents();
   $("recent-section").style.display = recents.length ? "" : "none";
   for (const p of recents) recBox.appendChild(sideItem(baseName(p), p, "recent"));
   for (const p of S.places.filter((x) => x.kind !== "place")) locBox.appendChild(sideItem(p.name, p.path, p.kind));
-  // mark active (exact place match)
-  document.querySelectorAll(".side-item").forEach((el) => el.classList.toggle("active", el.dataset.path === S.path));
+  const srvBox = $("servers-list");
+  if (srvBox) {
+    srvBox.innerHTML = "";
+    for (const s of (S.servers || [])) {
+      const start = s.path && s.path.trim() ? s.path.trim() : "/";
+      const item = sideItem(s.name, remoteUrl(s.id, start), "server");
+      item.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const items = [
+          { label: "Open", action: () => navigate(remoteUrl(s.id, start)) },
+        ];
+        if (s.kind === "sftp") items.push({ label: "Open Terminal", action: () => openTerminal(s.id) });
+        items.push(
+          { label: "Edit…", action: () => connectServerModal(s) },
+          { sep: true },
+          { label: "Remove Server", danger: true, action: () => removeServerModal(s) },
+        );
+        showContextMenu(ev.clientX, ev.clientY, items);
+      });
+      srvBox.appendChild(item);
+    }
+    const add = document.createElement("button");
+    add.className = "side-item side-add";
+    add.title = "Connect to Server";
+    add.innerHTML = `<span class="side-ic">＋</span><span class="side-name">Connect to Server…</span>`;
+    add.addEventListener("click", () => connectServerModal());
+    srvBox.appendChild(add);
+  }
+  // mark active (exact place match; any folder on the same server counts)
+  document.querySelectorAll(".side-item").forEach((el) => {
+    const same = el.dataset.path === S.path
+      || (isRemotePath(el.dataset.path) && isRemotePath(S.path) && parseRemoteUrl(el.dataset.path) && parseRemoteUrl(S.path)
+        && parseRemoteUrl(el.dataset.path).id === parseRemoteUrl(S.path).id);
+    el.classList.toggle("active", same);
+  });
 }
 function updateFavStar() {
   const fav = getFavs().some((f) => f.path === S.path);
@@ -337,6 +448,15 @@ function visibleRows() {
       if (entry.is_dir && S.expanded.has(entry.path) && S.children.has(entry.path)) walk(S.children.get(entry.path), depth + 1);
     }
   };
+  if (groupedByKind()) {
+    // Headings have no entry: files below them keep their identity, so expand,
+    // selection and commands use the same hierarchy as an ungrouped list.
+    for (const sec of groupSections(sortEntries(base))) {
+      rows.push({ heading: sec.kind, entry: null, depth: 0 });
+      walk(sec.items, 0);
+    }
+    return rows;
+  }
   walk(base, 0);
   return rows;
 }
@@ -368,8 +488,9 @@ async function loadCurrent() {
   S.children.clear(); S.expanded.clear(); S.searchResults = null; S.sizes.clear();
   setStatus("Loading…");
   let entries;
+  const remote = isRemotePath(path);
   try {
-    entries = await invoke("list_dir", { path, includeHidden: S.includeHidden });
+    entries = await listDirAny(path, S.includeHidden);
   } catch (err) {
     if (token !== S.navId) return;
     S.entries = []; S.selection.clear();
@@ -386,16 +507,17 @@ async function loadCurrent() {
     if (!S.colSel.has(0)) S.colSel.set(0, new Set());
   }
   if (S.view === "disk") startDisk();
-  addRecent(path);
+  if (!remote) addRecent(path);
   if (!entries.length && !S.filter && !(S.searchMode === "all" && S.searchResults)) {
     showState("empty", "This folder is empty", path, false);
   } else {
     hideState();
   }
   renderAll();
-  startFolderSizes(entries.filter((e) => e.is_dir), token);
+  if (!remote) startFolderSizes(entries.filter((e) => e.is_dir), token);
 }
 async function navigate(path, record) {
+  if (S.pathEditing) cancelPathEditing();
   if (record !== false && S.path && S.path !== path) { S.past.push(S.path); S.future = []; }
   const prevPath = S.path;
   if (prevPath && prevPath !== path) saveFolderPrefs();
@@ -470,12 +592,13 @@ function applyFolderPrefs() {
   if (rec && VIEW_KEYS.includes(rec.mode)) S.view = rec.mode;
   if (rec && rec.sort && ["name", "date", "size", "kind"].includes(rec.sort)) S.sortKey = rec.sort;
   if (rec) S.sortDir = rec.ascending === false ? -1 : 1;
+  S.groupBy = rec && rec.grouping === "kind" ? "kind" : "none";
 }
 function saveFolderPrefs() {
   if (!S.path || S.searchMode === "all" || S.searchResults) return;
   const all = readFolderSettings();
   const k = folderKey(S.path);
-  const rec = { mode: VIEW_KEYS.includes(S.view) ? S.view : "list", sort: S.sortKey, ascending: S.sortDir > 0, iconSize: S.iconSize };
+  const rec = { mode: VIEW_KEYS.includes(S.view) ? S.view : "list", sort: S.sortKey, ascending: S.sortDir > 0, iconSize: S.iconSize, grouping: S.groupBy === "kind" ? "kind" : "none" };
   if (JSON.stringify(all[k]) === JSON.stringify(rec)) return;
   all[k] = rec;
   writeFolderSettings(all);
@@ -485,23 +608,53 @@ async function setView(mode, recordPref) {
   localStorage.setItem(LS_VIEW, S.view);
   if (recordPref !== false) saveFolderPrefs();
   if (S.view === "columns") await initColumns();
-  if (S.view === "gallery") { S.galleryIdx = Math.max(0, (S.rows || []).findIndex((r) => S.selection.has(r.entry.path))); }
+  if (S.view === "gallery") { S.galleryIdx = Math.max(0, (S.rows || []).findIndex((r) => r.entry && S.selection.has(r.entry.path))); }
   if (S.view === "disk") startDisk();
   renderAll();
 }
+const CODE_EXTS = new Set(["swift","js","ts","jsx","tsx","py","rs","go","java","c","h","cpp","hpp","cs","rb","php","sh","bat","ps1","json","jsonl","yml","yaml","toml","xml","html","htm","css","sql","ini","cfg","conf"]);
+const DOC_EXTS = new Set(["doc","docx","xls","xlsx","ppt","pptx","odt","ods","odp","rtf","epub","mobi","azw3","cbz","cbr","numbers","pages","key"]);
+const APP_EXTS = new Set(["app","exe","msi","dmg","pkg","deb","rpm","apk"]);
+// Upstream FileKindGroup titles in enum order (Model/FileKindGroup.swift + Views/FileCollection.swift).
+const KIND_ORDER = ["Folders", "Images", "Video", "Audio", "Code", "Archives", "Documents", "PDFs", "Apps", "Other"];
 function kindGroup(e) {
   if (e.is_dir) return "Folders";
+  const x = extOf(e);
+  if (APP_EXTS.has(x)) return "Apps";
   const c = category(e);
   if (c === "image") return "Images";
   if (c === "video") return "Video";
   if (c === "audio") return "Audio";
   if (c === "archive") return "Archives";
   if (c === "pdf") return "PDFs";
-  if (c === "text" || c === "markdown") return "Documents";
-  const x = extOf(e);
-  if (["swift","js","ts","jsx","tsx","py","rs","go","java","c","h","cpp","hpp","cs","rb","php","sh","json","yml","yaml","toml"].includes(x)) return "Code";
-  if (["app","exe","dmg","pkg"].includes(x)) return "Apps";
+  if (CODE_EXTS.has(x)) return "Code";
+  if (c === "text" || c === "markdown" || DOC_EXTS.has(x)) return "Documents";
   return "Other";
+}
+// Grouping is presentation-only: List/Icons views, never search results or filtered lists (upstream ListKindSections).
+function groupedByKind() {
+  return S.groupBy === "kind" && (S.view === "list" || S.view === "icons") && S.searchMode !== "all" && !S.searchResults && !S.filter;
+}
+// The folder's sort order is already established; partitioning preserves it inside each kind (upstream FileKindSections).
+function groupSections(sorted) {
+  const buckets = new Map();
+  for (const e of sorted) {
+    const k = kindGroup(e);
+    if (!buckets.has(k)) buckets.set(k, []);
+    buckets.get(k).push(e);
+  }
+  return KIND_ORDER.filter((k) => buckets.has(k)).map((k) => ({ kind: k, items: buckets.get(k) }));
+}
+// Nearest file row to idx, searching in delta's direction first (headings are never focused).
+function nearestFileIndex(rows, idx, delta) {
+  if (!rows.length) return -1;
+  let i = Math.max(0, Math.min(rows.length - 1, idx));
+  const step = delta >= 0 ? 1 : -1;
+  while (i >= 0 && i < rows.length && !rows[i].entry) i += step;
+  if (i >= 0 && i < rows.length) return i;
+  i = Math.max(0, Math.min(rows.length - 1, idx));
+  while (i >= 0 && i < rows.length && !rows[i].entry) i -= step;
+  return (i >= 0 && i < rows.length) ? i : -1;
 }
 function renderAll() {
   S.rows = visibleRows();
@@ -556,10 +709,21 @@ function cellIcon(entry, size) {
   return holder;
 }
 function buildListRow(row, i) {
+  if (!row.entry) {
+    const div = document.createElement("div");
+    div.className = "fheading";
+    div.dataset.index = String(i);
+    div.style.top = i * rowHeight() + "px";
+    div.setAttribute("role", "heading");
+    div.textContent = row.heading;
+    return div;
+  }
   const { entry, depth } = row;
   const div = document.createElement("div");
   div.className = "frow" + (S.selection.has(entry.path) ? " selected" : "");
   div.dataset.path = entry.path;
+  div.dataset.isdir = entry.is_dir ? "1" : "";
+  div.draggable = true;
   div.dataset.index = String(i);
   div.style.top = i * rowHeight() + "px";
   const nameCell = document.createElement("div"); nameCell.className = "c-name fsecondary";
@@ -615,10 +779,14 @@ function renderGrid() {
   const inner = document.createElement("div"); inner.className = "grid-inner";
   inner.style.gridTemplateColumns = `repeat(auto-fill, minmax(${minCell}px, 1fr))`;
   const cap = 1500;
-  for (const entry of items.slice(0, cap)) {
+  const sections = groupedByKind() ? groupSections(sortEntries(items)) : null;
+  let shown = 0;
+  const addTile = (entry) => {
     const tile = document.createElement("div");
     tile.className = "grow" + (S.selection.has(entry.path) ? " selected" : "");
     tile.dataset.path = entry.path;
+    tile.dataset.isdir = entry.is_dir ? "1" : "";
+    tile.draggable = true;
     const ic = document.createElement("div"); ic.className = "gicon";
     ic.style.width = box + "px"; ic.style.height = box + "px";
     if (category(entry) === "image") {
@@ -635,6 +803,23 @@ function renderGrid() {
     else det.textContent = formatSize(entry.size);
     tile.append(ic, nm, det);
     inner.appendChild(tile);
+  };
+  if (sections) {
+    for (const sec of sections) {
+      if (shown >= cap) break;
+      const h = document.createElement("div");
+      h.className = "gheading";
+      h.setAttribute("role", "heading");
+      h.textContent = sec.kind;
+      inner.appendChild(h);
+      for (const entry of sec.items) {
+        if (shown >= cap) break;
+        addTile(entry);
+        shown++;
+      }
+    }
+  } else {
+    for (const entry of items.slice(0, cap)) addTile(entry);
   }
   if (items.length > cap) {
     const note = document.createElement("div"); note.className = "grid-note";
@@ -654,7 +839,7 @@ async function initColumns() {
     S.selection = new Set([first.path]);
     if (first.is_dir && !first.is_symlink) {
       try {
-        const kids = await invoke("list_dir", { path: first.path, includeHidden: S.includeHidden });
+        const kids = await listDirAny(first.path, S.includeHidden);
         if (S.view === "columns") S.columns.push({ path: first.path, entries: kids, width: 230 });
       } catch (e) { /* preview pane covers it */ }
     }
@@ -748,7 +933,7 @@ async function activateColumn(ci, path) {
     S.columns = S.columns.slice(0, ci + 1);
     if (!nextExists) {
       try {
-        const kids = await invoke("list_dir", { path: entry.path, includeHidden: S.includeHidden });
+        const kids = await listDirAny(entry.path, S.includeHidden);
         S.columns.push({ path: entry.path, entries: kids, width: 230 });
         S.colSel.set(ci + 1, new Set());
       } catch (e) { toast(String(e), true); }
@@ -756,7 +941,7 @@ async function activateColumn(ci, path) {
   } else {
     S.columns = S.columns.slice(0, ci + 1);
   }
-  S.focusIndex = (S.rows || []).findIndex((r) => r.entry.path === entry.path);
+  S.focusIndex = (S.rows || []).findIndex((r) => r.entry && r.entry.path === entry.path);
   renderAll(); renderInspector();
 }
 function moveColumn(dir) {
@@ -791,15 +976,28 @@ function renderGallery() {
   pv.innerHTML = "";
   if (category(entry) === "image") {
     const img = document.createElement("img"); img.alt = entry.name;
-    img.src = convertFileSrc(entry.path);
     img.onerror = () => { pv.innerHTML = `<div style="display:grid;place-items:center">${svgKind(entry, 160)}</div>`; };
+    if (isRemotePath(entry.path)) {
+      const r = parseRemoteUrl(entry.path);
+      invoke("download_temp", { serverId: r.id, remotePath: r.path })
+        .then((tmp) => { img.src = convertFileSrc(tmp); })
+        .catch(() => { pv.innerHTML = `<div style="display:grid;place-items:center">${svgKind(entry, 160)}</div>`; });
+    } else {
+      img.src = convertFileSrc(entry.path);
+    }
     pv.appendChild(img);
-  } else if (category(entry) === "video") {
-    const v = document.createElement("video"); v.controls = true; v.preload = "metadata"; v.src = convertFileSrc(entry.path);
-    v.style.maxHeight = "100%"; pv.appendChild(v);
-  } else if (category(entry) === "audio") {
-    const a = document.createElement("audio"); a.controls = true; a.src = convertFileSrc(entry.path);
-    pv.appendChild(a);
+  } else if (category(entry) === "video" || category(entry) === "audio") {
+    if (isRemotePath(entry.path)) {
+      const d = document.createElement("div");
+      d.innerHTML = `<div style="display:grid;place-items:center;padding:10px">${svgKind(entry, 160)}</div><div class="pv-note">Download to play.</div>`;
+      pv.appendChild(d);
+    } else if (category(entry) === "video") {
+      const v = document.createElement("video"); v.controls = true; v.preload = "metadata"; v.src = convertFileSrc(entry.path);
+      v.style.maxHeight = "100%"; pv.appendChild(v);
+    } else {
+      const a = document.createElement("audio"); a.controls = true; a.src = convertFileSrc(entry.path);
+      pv.appendChild(a);
+    }
   } else {
     const d = document.createElement("div");
     d.innerHTML = `<div style="display:grid;place-items:center;padding:10px">${svgKind(entry, 160)}</div>`;
@@ -876,6 +1074,7 @@ async function measureTree(root, token) {
   return { items: top, sizes };
 }
 async function startDisk() {
+  if (isRemotePath(S.path)) { toast("Disk Usage isn’t available for servers.", true); S.diskState = "idle"; if (S.view === "disk") setView("list"); return; }
   const token = ++S.diskSeq;
   S.diskState = "measuring";
   renderDisk();
@@ -1017,7 +1216,7 @@ function renderDisk(skipStatus) {
       tile.appendChild(lab);
     }
     tile.addEventListener("click", () => {
-      if (r.item.entry) { selectOnly(r.item.entry.path); S.focusIndex = (S.rows || []).findIndex((x) => x.entry.path === r.item.entry.path); renderAll(); renderInspector(); }
+      if (r.item.entry) { selectOnly(r.item.entry.path); S.focusIndex = (S.rows || []).findIndex((x) => x.entry && x.entry.path === r.item.entry.path); renderAll(); renderInspector(); }
     });
     tile.addEventListener("dblclick", () => { if (r.item.entry) openEntry(r.item.entry); });
     map.appendChild(tile);
@@ -1057,7 +1256,7 @@ async function toggleExpand(entry) {
     if (!S.children.has(entry.path)) {
       const token = S.navId;
       try {
-        const kids = await invoke("list_dir", { path: entry.path, includeHidden: S.includeHidden });
+        const kids = await listDirAny(entry.path, S.includeHidden);
         if (token !== S.navId) return;
         S.children.set(entry.path, kids);
       } catch (e) { toast(String(e), true); S.expanded.delete(entry.path); }
@@ -1074,25 +1273,31 @@ function updateChrome() {
   $("btn-hidden").title = S.includeHidden ? "Hide hidden files" : "Show hidden files";
   document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === S.view));
   const bc = $("breadcrumb");
-  bc.innerHTML = "";
-  const parts = splitPath(S.path);
-  parts.forEach((p, i) => {
-    if (i > 0) { const sep = document.createElement("span"); sep.className = "crumb-sep"; sep.textContent = "›"; bc.appendChild(sep); }
-    const b = document.createElement("button");
-    b.className = "crumb";
-    b.textContent = i === 0 ? (isWinPath(p) ? p : (IS_MAC ? "Macintosh HD" : "Root")) : baseName(p);
-    b.title = p;
-    b.addEventListener("click", (ev) => { ev.stopPropagation(); navigate(p); });
-    bc.appendChild(b);
-  });
+  if (!S.pathEditing) {
+    bc.innerHTML = "";
+    const crumbs = isRemotePath(S.path)
+      ? buildRemoteCrumbs(S.path, serverName(parseRemoteUrl(S.path).id))
+      : splitPath(S.path).map((p, i) => ({ label: i === 0 ? (isWinPath(p) ? p : (IS_MAC ? "Macintosh HD" : "Root")) : baseName(p), path: p }));
+    crumbs.forEach((c, i) => {
+      if (i > 0) { const sep = document.createElement("span"); sep.className = "crumb-sep"; sep.textContent = "›"; bc.appendChild(sep); }
+      const b = document.createElement("button");
+      b.className = "crumb";
+      b.textContent = c.label;
+      b.title = c.path;
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); navigate(c.path); });
+      bc.appendChild(b);
+    });
+  }
   const scopeLabel = $("scope-label");
   scopeLabel.textContent = S.searchMode === "all" ? "All Files" : "Folder";
   $("btn-scope").title = S.searchMode === "all" ? "Searching all files in Home (click to search this folder)" : "Filtering this folder (click to search all files)";
   updateFavStar();
+  refreshToolbarState();
 }
 function setStatus(t) { $("status-text").textContent = t; }
 function renderStatus() {
-  const n = (S.rows || []).length;
+  let n = 0;
+  for (const r of (S.rows || [])) if (r.entry) n++;
   const sel = selectedEntries();
   let txt = `${n} item${n === 1 ? "" : "s"}`;
   if (sel.length) {
@@ -1119,21 +1324,30 @@ function renderStatus() {
 }
 
 /* ---------------- selection & opening ---------------- */
-function selectOnly(path) { S.selection = new Set(path ? [path] : []); S.anchor = path; S.focusIndex = (S.rows || []).findIndex((r) => r.entry.path === path); }
+function selectOnly(path) { S.selection = new Set(path ? [path] : []); S.anchor = path; S.focusIndex = (S.rows || []).findIndex((r) => r.entry && r.entry.path === path); }
 async function openEntry(entry, isDouble) {
   if (entry.is_dir && !entry.is_symlink) { await navigate(entry.path); return; }
+  if (isRemotePath(entry.path)) {
+    const r = parseRemoteUrl(entry.path);
+    toast(`Downloading “${entry.name}”…`);
+    try {
+      const tmp = await invoke("download_temp", { serverId: r.id, remotePath: r.path });
+      await invoke("open_path", { path: tmp });
+    } catch (e) { toast(String(e), true); }
+    return;
+  }
   try { await invoke("open_path", { path: entry.path }); }
   catch (e) { toast(String(e), true); }
 }
 function handleRowClick(entry, ev) {
-  const idx = (S.rows || []).findIndex((r) => r.entry.path === entry.path);
+  const idx = (S.rows || []).findIndex((r) => r.entry && r.entry.path === entry.path);
   if (ev.shiftKey && S.anchor !== null) {
-    const a = (S.rows || []).findIndex((r) => r.entry.path === S.anchor);
+    const a = (S.rows || []).findIndex((r) => r.entry && r.entry.path === S.anchor);
     if (a < 0) {
       selectOnly(entry.path);
     } else {
       const lo = Math.min(a, idx), hi = Math.max(a, idx);
-      S.selection = new Set((S.rows || []).slice(lo, hi + 1).map((r) => r.entry.path));
+      S.selection = new Set((S.rows || []).slice(lo, hi + 1).filter((r) => r.entry).map((r) => r.entry.path));
     }
   } else if (ev.metaKey || ev.ctrlKey) {
     if (S.selection.has(entry.path)) S.selection.delete(entry.path); else S.selection.add(entry.path);
@@ -1183,16 +1397,26 @@ function renderMarkdown(src) {
   return html || "<p>(empty)</p>";
 }
 function previewContent(entry, big) {
+  if (typeof pvModelCleanup === "function") { try { pvModelCleanup(); } catch (e) {} pvModelCleanup = null; }
   const wrap = document.createElement("div");
   wrap.style.width = "100%";
   const cat = category(entry);
   const note = (t) => { const d = document.createElement("div"); d.className = "pv-note"; d.textContent = t; wrap.appendChild(d); };
+  if (isRemotePath(entry.path) && !entry.is_dir) {
+    note("Downloading from server…");
+    const r = parseRemoteUrl(entry.path);
+    invoke("download_temp", { serverId: r.id, remotePath: r.path }).then((tmp) => {
+      wrap.innerHTML = "";
+      wrap.appendChild(previewContent({ ...entry, path: tmp }, big));
+    }).catch((e) => { wrap.innerHTML = ""; note(String(e)); });
+    return wrap;
+  }
   if (cat === "folder") {
     const list = document.createElement("div");
     list.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.5";
     list.textContent = "Loading folder…";
     wrap.appendChild(list);
-    invoke("list_dir", { path: entry.path, includeHidden: S.includeHidden })
+    listDirAny(entry.path, S.includeHidden)
       .then((kids) => {
         list.innerHTML = "";
         if (!kids.length) { list.textContent = "(empty folder)"; return; }
@@ -1218,7 +1442,39 @@ function previewContent(entry, big) {
   if (cat === "video") { const v = document.createElement("video"); v.controls = true; v.preload = "metadata"; v.src = convertFileSrc(entry.path); wrap.appendChild(v); return wrap; }
   if (cat === "audio") { const a = document.createElement("audio"); a.controls = true; a.src = convertFileSrc(entry.path); wrap.appendChild(a); return wrap; }
   if (cat === "pdf") { const em = document.createElement("embed"); em.type = "application/pdf"; em.src = convertFileSrc(entry.path); wrap.appendChild(em); return wrap; }
-  if (cat === "archive") { note("Archive preview (browse inside without extracting) arrives in Phase 3.\nPress Enter to open it with your archive app."); return wrap; }
+  if (cat === "archive") {
+    const list = document.createElement("div");
+    list.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.5";
+    list.textContent = "Loading archive…";
+    wrap.appendChild(list);
+    invoke("list_archive", { path: entry.path })
+      .then((listing) => {
+        if (!listing.entries?.length) { list.textContent = "(empty archive)"; return; }
+        const ul = document.createElement("ul");
+        ul.style.cssText = "list-style:none";
+        for (const a of listing.entries.slice(0, 120)) {
+          const li = document.createElement("li");
+          li.textContent = (a.is_dir ? "📁 " : "") + a.path + (a.is_dir ? "" : "  ·  " + formatSize(a.size));
+          li.title = a.path;
+          ul.appendChild(li);
+        }
+        if (!listing.complete) { const li = document.createElement("li"); li.textContent = "… (listing truncated)"; ul.appendChild(li); }
+        list.appendChild(ul);
+        const actions = document.createElement("div"); actions.style.cssText = "margin-top:10px;display:flex;gap:8px";
+        const ex = document.createElement("button"); ex.className = "modal-btn primary"; ex.textContent = "Extract Here…";
+        ex.addEventListener("click", async () => {
+          try {
+            const rep = await invoke("extract_archive", { path: entry.path, destDir: parentPath(entry.path), members: null });
+            toast(`Extracted ${rep.landed.length} item(s).`);
+            loadCurrent();
+          } catch (e) { toast(String(e), true); }
+        });
+        actions.appendChild(ex);
+        list.appendChild(actions);
+      })
+      .catch((e) => { list.textContent = String(e); });
+    return wrap;
+  }
   if (cat === "markdown") {
     const div = document.createElement("div");
     div.className = "pv-md";
@@ -1229,6 +1485,19 @@ function previewContent(entry, big) {
       .catch((e) => { div.textContent = "Preview unavailable: " + e; });
     return wrap;
   }
+  const pvExt = extOf(entry);
+  if (pvExt === "csv" || pvExt === "tsv" || pvExt === "psv") return gridPreviewCsv(entry, wrap, note);
+  if (pvExt === "db" || pvExt === "sqlite" || pvExt === "sqlite3" || pvExt === "db3") return gridPreviewSqlite(entry, wrap, note);
+  if (pvExt === "xlsx" || pvExt === "xlsm" || pvExt === "ods") return gridPreviewWorkbook(entry, wrap, note);
+  if (pvExt === "ttf" || pvExt === "otf" || pvExt === "ttc" || pvExt === "woff" || pvExt === "woff2") return previewFont(entry, wrap, note);
+  if (pvExt === "epub") return previewEpub(entry, wrap, note);
+  if (pvExt === "cbz" || pvExt === "cbt" || pvExt === "cbr") return previewComic(entry, wrap, note);
+  if (pvExt === "srt" || pvExt === "vtt") return previewSubs(entry, wrap, note);
+  if (pvExt === "jsonl" || pvExt === "ndjson" || pvExt === "har" || pvExt === "xcstrings") return previewJsonLines(entry, wrap, note, pvExt);
+  if (pvExt === "gpx" || pvExt === "kml" || pvExt === "geojson") return previewTrack(entry, wrap, note);
+  if (pvExt === "stl") return previewModel(entry, wrap, note, "stl");
+  if (pvExt === "3mf") return previewModel(entry, wrap, note, "3mf");
+  if (pvExt === "ipynb") return previewNotebook(entry, wrap, note);
   if (cat === "text") {
     const pre = document.createElement("pre"); pre.textContent = "Loading preview…"; wrap.appendChild(pre);
     invoke("read_text", { path: entry.path, maxBytes: 262144 })
@@ -1262,7 +1531,7 @@ async function renderInspector() {
   const sizeVal = addRow("Size", entry.is_dir ? "Calculating…" : formatSize(entry.size));
   addRow("Modified", formatDate(entry.modified_ms));
   addRow("Where", parentPath(entry.path));
-  if (entry.is_dir) {
+  if (entry.is_dir && !isRemotePath(entry.path)) {
     invoke("dir_size", { path: entry.path, maxEntries: 250000 }).then((r) => {
       if (seq !== S.inspSeq) return;
       if (r.complete) S.sizes.set(entry.path, r.size);
@@ -1271,16 +1540,21 @@ async function renderInspector() {
   }
   const actions = document.createElement("div"); actions.className = "insp-actions";
   const mkBtn = (label, cls, fn) => { const b = document.createElement("button"); b.className = "pill-btn " + (cls || ""); b.textContent = label; b.addEventListener("click", fn); actions.appendChild(b); };
+  const remoteInsp = isRemotePath(entry.path);
   mkBtn(entry.is_dir ? "Open Folder" : "Open", "", () => openEntry(entry));
-  mkBtn("Reveal", "secondary", () => invoke("reveal_path", { path: entry.path }).catch((e) => toast(String(e), true)));
+  if (remoteInsp) mkBtn("Download…", "secondary", () => {
+    const dl = (S.places || []).find((p) => p.name === "Downloads");
+    downloadRemoteEntries([entry], (dl && dl.path) || S.home);
+  });
+  else mkBtn("Reveal", "secondary", () => invoke("reveal_path", { path: entry.path }).catch((e) => toast(String(e), true)));
   mkBtn("Copy Path", "secondary", () => { navigator.clipboard.writeText(entry.path).then(() => toast("Path copied")).catch(() => toast("Could not copy path", true)); });
-  mkBtn("Move to Trash", "secondary", () => trashEntries([entry]));
+  mkBtn(remoteInsp ? "Delete…" : "Move to Trash", "secondary", () => trashEntries([entry]));
   body.append(pv, title, kind, rows, actions);
 }
 
 /* ---------------- quick look (Space) ---------------- */
 function openQuickLook(entry) {
-  const idx = (S.rows || []).findIndex((r) => r.entry.path === entry.path);
+  const idx = (S.rows || []).findIndex((r) => r.entry && r.entry.path === entry.path);
   S.qlIndex = idx >= 0 ? idx : 0;
   renderQuickLook();
   $("quicklook").hidden = false;
@@ -1292,7 +1566,7 @@ function closeQuickLook() {
 }
 function renderQuickLook() {
   const row = (S.rows || [])[S.qlIndex];
-  if (!row) { closeQuickLook(); return; }
+  if (!row || !row.entry) { closeQuickLook(); return; }
   const entry = row.entry;
   selectOnly(entry.path);
   if ((S.rows || []).length) { renderAll(); renderInspector(); }
@@ -1301,9 +1575,13 @@ function renderQuickLook() {
   body.appendChild(previewContent(entry, true));
 }
 function stepQuickLook(dir) {
-  const n = (S.rows || []).length;
+  const rows = S.rows || [];
+  const n = rows.length;
   if (!n) return;
-  S.qlIndex = (S.qlIndex + dir + n) % n;
+  for (let k = 0; k < n; k++) {
+    S.qlIndex = (S.qlIndex + dir + n) % n;
+    if (rows[S.qlIndex] && rows[S.qlIndex].entry) break;
+  }
   renderQuickLook();
   renderAll(); renderInspector();
 }
@@ -1341,15 +1619,31 @@ function entryContextItems(entry) {
   const inMulti = S.selection.has(entry.path) && S.selection.size > 1;
   const targets = inMulti ? selectedEntries() : [entry];
   const revealLabel = IS_MAC ? "Reveal in Finder" : (/Win/i.test(navigator.platform || "") ? "Reveal in Explorer" : "Reveal in Files");
+  const remote = isRemotePath(entry.path);
   const items = [
     { label: inMulti ? `Open ${targets.length} Items` : "Open", hint: "Enter", action: () => openEntries(targets) },
   ];
   if (!entry.is_dir && !inMulti) items.push({ label: "Quick Look", hint: "Space", action: () => openQuickLook(entry) });
+  if (remote && !entry.is_dir && !inMulti) {
+    const staged = (S.editSessions || {})[entry.path];
+    items.push(staged
+      ? { label: "Finish Editing", action: () => finishEditing(entry) }
+      : { label: "Open for Editing…", action: () => openForEditing(entry) });
+  }
+  if (remote) {
+    items.push({ label: inMulti ? `Download ${targets.length} Items…` : "Download…", action: () => {
+      const dl = (S.places || []).find((p) => p.name === "Downloads");
+      downloadRemoteEntries(targets, (dl && dl.path) || S.home);
+    } });
+  } else {
+    items.push({ label: revealLabel, action: () => invoke("reveal_path", { path: targets[0].path }).catch((e) => toast(String(e), true)) });
+  }
   items.push(
-    { label: revealLabel, action: () => invoke("reveal_path", { path: targets[0].path }).catch((e) => toast(String(e), true)) },
     { sep: true },
-    { label: "Rename…", hint: "F2", action: () => { if (inMulti) toast("Select one item to rename (batch rename arrives in Phase 3)."); else renameEntry(entry); } },
-    { label: inMulti ? `Move ${targets.length} Items to Trash` : "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries(targets) },
+    { label: inMulti ? `Rename ${targets.length} Items…` : "Rename…", hint: inMulti ? "" : "F2", action: () => { if (inMulti) batchRenameModal(targets); else renameEntry(entry); } },
+    remote
+      ? { label: inMulti ? `Delete ${targets.length} Items…` : "Delete…", hint: "Delete", danger: true, action: () => trashEntries(targets) }
+      : { label: inMulti ? `Move ${targets.length} Items to Trash` : "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries(targets) },
     { sep: true },
     { label: inMulti ? "Copy Paths" : "Copy Path", action: () => { navigator.clipboard.writeText(targets.map((t) => t.path).join("\n")).then(() => toast(inMulti ? "Paths copied" : "Path copied")).catch(() => toast("Could not copy path", true)); } },
     { label: "Get Info", action: () => { renderAll(); renderInspector(); if (document.body.classList.contains("no-inspector")) $("btn-inspector").click(); } },
@@ -1359,10 +1653,21 @@ function entryContextItems(entry) {
 async function openEntries(list) {
   if (!list.length) return;
   if (list.length === 1) return openEntry(list[0]);
+  let navDir = null;
   for (const e of list) {
-    try { await invoke("open_path", { path: e.path }); }
+    try {
+      if (isRemotePath(e.path)) {
+        if (e.is_dir && !e.is_symlink) { if (!navDir) navDir = e.path; continue; }
+        const r = parseRemoteUrl(e.path);
+        const tmp = await invoke("download_temp", { serverId: r.id, remotePath: r.path });
+        await invoke("open_path", { path: tmp });
+      } else {
+        await invoke("open_path", { path: e.path });
+      }
+    }
     catch (err) { toast(String(err), true); break; }
   }
+  if (navDir) await navigate(navDir);
 }
 function blankContextItems() {
   return [
@@ -1373,7 +1678,7 @@ function blankContextItems() {
     { label: "Refresh", hint: "F5", action: () => loadCurrent() },
   ];
 }
-function selectAll() { S.selection = new Set((S.rows || []).map((r) => r.entry.path)); renderAll(); renderInspector(); }
+function selectAll() { S.selection = new Set((S.rows || []).filter((r) => r.entry).map((r) => r.entry.path)); renderAll(); renderInspector(); }
 
 /* ---------------- modals ---------------- */
 let modalOpen = false;
@@ -1453,7 +1758,12 @@ function shortcutsModal() {
       ["F2", "Rename selected item"],
       [`${MOD}+Shift+N`, "New Folder"],
       ["Delete / ⌫", `Move selected item(s) to ${IS_MAC ? "Trash" : "Recycle Bin"}`],
-      ["F5", "Refresh folder"],
+      ["F5", "Copy selection to other pane (Dual Pane) · Refresh folder otherwise"],
+      ["F6", "Move selection to other pane (needs Dual Pane)"],
+      [`${MOD}+\\`, "Toggle Dual Pane"],
+      [`${MOD}+L`, "Edit path bar (type a path, Tab completes)"],
+      [`${MOD}+Shift+G`, "Go to Folder…"],
+      [`${MOD}+Alt+K`, "Connect to Server…"],
       ["Esc", "Close preview / menus, or clear search"],
     ];
     const table = document.createElement("table"); table.className = "shortcuts-table";
@@ -1477,13 +1787,26 @@ async function refreshKeepingSelection(selectPath) {
   await loadCurrent();
   if (selectPath) {
     selectOnly(selectPath);
-    const idx = (S.rows || []).findIndex((r) => r.entry.path === selectPath);
+    const idx = (S.rows || []).findIndex((r) => r.entry && r.entry.path === selectPath);
     if (idx >= 0) { S.focusIndex = idx; ensureVisible(idx); }
     renderAll(); renderInspector();
   }
 }
 async function newItem(kind) {
   const isDir = kind === "dir";
+  if (isRemotePath(S.path) && !isDir) { toast("New files can't be created on servers — upload one instead.", true); return; }
+  if (isRemotePath(S.path) && isDir) {
+    const name = await promptModal({ title: "New Folder", label: "Folder name", value: "Untitled Folder", confirmLabel: "Create" });
+    if (!name) return;
+    if (!name.trim() || /[\/\0]/.test(name)) { toast("That name isn’t valid.", true); return; }
+    const r = parseRemoteUrl(S.path);
+    try {
+      await invoke("mkdir_remote", { serverId: r.id, path: (r.path === "/" ? "" : r.path) + "/" + name.trim() });
+      toast("Folder created");
+      await refreshKeepingSelection(remoteJoin(S.path, name.trim()));
+    } catch (e) { toast(String(e), true); }
+    return;
+  }
   if (isInTrashPath(S.path)) { toast("Items in Trash can't be created here — restore or empty Trash from your system Trash first.", true); return; }
   const name = await promptModal({
     title: isDir ? "New Folder" : "New File",
@@ -1506,6 +1829,15 @@ async function renameEntry(entry) {
   const name = await promptModal({ title: "Rename", label: "New name for “" + target.name + "”", value: target.name, confirmLabel: "Rename" });
   if (name === target.name) return;
   if (!name || !name.trim()) { toast("New name cannot be empty.", true); return; }
+  if (isRemotePath(target.path)) {
+    const r = parseRemoteUrl(target.path);
+    try {
+      await invoke("rename_remote", { serverId: r.id, from: r.path, toName: name.trim() });
+      toast("Renamed.");
+      await refreshKeepingSelection(remoteJoin(remoteParent(target.path) || remoteUrl(r.id, "/"), name.trim()));
+    } catch (e) { toast(String(e), true); }
+    return;
+  }
   try {
     const updated = await invoke("rename_path", { oldPath: target.path, newName: name });
     toast("Renamed to “" + updated.name + "”");
@@ -1515,6 +1847,30 @@ async function renameEntry(entry) {
 async function trashEntries(entries) {
   const list = entries && entries.length ? entries : selectedEntries();
   if (!list.length) { toast("Select an item first."); return; }
+  if (list.some((e) => isRemotePath(e.path))) {
+    if (list.some((e) => !isRemotePath(e.path))) { toast("Select either server items or local items, not both.", true); return; }
+    const ok = await confirmModal({
+      title: `Delete ${list.length === 1 ? "“" + list[0].name + "”" : list.length + " items"} from the server?`,
+      message: "Server deletions are permanent — there is no Trash on the other end.",
+      names: list.map((e) => e.name),
+      confirmLabel: "Delete",
+    });
+    if (!ok) return;
+    let n = 0;
+    for (const e of list) {
+      const r = parseRemoteUrl(e.path);
+      try {
+        await invoke("delete_remote", { serverId: r.id, path: r.path, isDir: !!e.is_dir });
+        n++;
+      } catch (err) { toast(`${e.name}: ${String(err)}`, true); }
+    }
+    if (n) toast(`Deleted ${n} item${n === 1 ? "" : "s"} from the server.`);
+    const keep = new Set([...S.selection].filter((p) => !list.some((e) => e.path === p)));
+    await loadCurrent();
+    S.selection = keep;
+    renderAll(); renderInspector();
+    return;
+  }
   if (list.some((e) => isInTrashPath(e.path))) { toast("Items already in Trash can't be moved again here.", true); return; }
   const place = IS_MAC ? "Trash" : (isWinPath(S.path) ? "Recycle Bin" : "Trash");
   const ok = await confirmModal({
@@ -1646,7 +2002,7 @@ function toggleThemeMenu(anchor) {
 function rowEntryFromEvent(ev) {
   const rowEl = ev.target.closest(".frow, .grow");
   if (!rowEl) return null;
-  return findEntry(rowEl.dataset.path) || (S.rows || []).find((r) => r.entry.path === rowEl.dataset.path)?.entry || null;
+  return findEntry(rowEl.dataset.path) || (S.rows || []).find((r) => r.entry && r.entry.path === rowEl.dataset.path)?.entry || null;
 }
 $("list-scroll").addEventListener("scroll", () => { if (S.view === "list") renderListWindow(); }, { passive: true });
 $("list-scroll").addEventListener("click", (ev) => { const e = rowEntryFromEvent(ev); if (e) handleRowClick(e, ev); });
@@ -1729,6 +2085,87 @@ $("gal-strip")?.addEventListener("dblclick", (ev) => {
   if (entry) openEntry(entry);
 });
 window.addEventListener("resize", () => { if (S.view === "disk") renderDisk(); if (S.view === "list") renderListWindow(); });
+let transfersTimer = null;
+async function pollTransfers() {
+  try {
+    const jobs = await invoke("list_transfer_jobs");
+    renderTransfers(jobs);
+    return jobs;
+  } catch (e) { return []; }
+}
+function renderTransfers(jobs) {
+  const list = $("transfers-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!jobs.length) {
+    list.innerHTML = `<div class="tp-empty">No transfers yet.<br>Copy or move files (F5/F6 in Dual Pane) to see them here.</div>`;
+    return;
+  }
+  for (const job of jobs) {
+    const pct = job.total_bytes > 0 ? Math.min(100, Math.round(100 * job.done_bytes / job.total_bytes)) : (job.state === "Finished" ? 100 : 0);
+    const row = document.createElement("div"); row.className = "tp-job";
+    const head = document.createElement("div"); head.className = "tp-head";
+    const nm = document.createElement("span"); nm.className = "tp-name";
+    nm.textContent = (job.mode === "Move" ? "Move" : "Copy") + " → " + baseName(job.dest_dir);
+    const st = document.createElement("span"); st.className = "tp-state"; st.textContent = job.state;
+    head.append(nm, st);
+    const bar = document.createElement("div"); bar.className = "tp-bar";
+    const fill = document.createElement("div"); fill.className = "tp-fill"; fill.style.width = pct + "%";
+    bar.appendChild(fill);
+    const det = document.createElement("div"); det.className = "tp-detail";
+    det.textContent = job.current_name ? `${job.current_name} · ` : "";
+    det.textContent += `${formatSize(job.done_bytes)} of ${formatSize(job.total_bytes)} · ${pct}%`;
+    if (job.error) det.textContent += " · " + job.error;
+    row.append(head, bar, det);
+    const btns = document.createElement("div"); btns.className = "tp-btns";
+    const mk = (label, fn) => { const b = document.createElement("button"); b.className = "modal-btn"; b.textContent = label; b.addEventListener("click", fn); btns.appendChild(b); };
+    if (job.state === "Running" || job.state === "Scanning" || job.state === "Queued") mk("Pause", () => invoke("pause_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
+    if (job.state === "Paused") mk("Resume", () => invoke("resume_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
+    if (["Running", "Paused", "Queued", "Scanning"].includes(job.state)) mk("Cancel", () => invoke("cancel_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
+    if (job.state === "AwaitingDecision") mk("Resolve…", () => resolveConflicts(job));
+    if (btns.children.length) row.appendChild(btns);
+    list.appendChild(row);
+  }
+}
+async function resolveConflicts(job) {
+  for (let i = 0; i < job.conflicts.length; i++) {
+    const c = job.conflicts[i];
+    const choice = await promptModal({
+      title: "Name conflict",
+      label: `Replace “${baseName(c.dest)}”?\nSource size ${formatSize(c.incoming_size)} · existing ${formatSize(c.existing_size)}\nType: replace / skip / keepboth (keep both copies)`,
+      value: "keepboth",
+      confirmLabel: "Decide",
+    });
+    if (choice === null) {
+      await invoke("decide_transfer_job", { id: job.id, resolutions: job.conflicts.map(() => "skip") }).catch(() => {});
+      toast("Transfer cancelled — nothing was changed.", true);
+      return;
+    }
+    const v = (choice || "").trim().toLowerCase();
+    job.conflicts[i]._choice = v === "replace" ? "replace" : v === "skip" ? "skip" : "keepboth";
+  }
+  try {
+    await invoke("decide_transfer_job", { id: job.id, resolutions: job.conflicts.map((c) => c._choice || "keepboth") });
+    toast("Transfer resumed.");
+    pollTransfers();
+  } catch (e) { toast(String(e), true); }
+}
+function toggleTransfersPanel() {
+  const panel = $("transfers-panel");
+  const open = panel.hidden;
+  panel.hidden = !open;
+  $("btn-transfers")?.setAttribute("aria-pressed", String(open));
+  if (open) {
+    pollTransfers();
+    clearInterval(transfersTimer);
+    transfersTimer = setInterval(pollTransfers, 500);
+  } else {
+    clearInterval(transfersTimer);
+  }
+}
+$("btn-transfers")?.addEventListener("click", toggleTransfersPanel);
+$("tp-clear")?.addEventListener("click", () => invoke("clear_finished_transfers").then(pollTransfers).catch(() => {}));
+$("tp-undo")?.addEventListener("click", () => invoke("undo_last_transfer").then((m) => { toast(m); loadCurrent(); }).catch((e) => toast(String(e), true)));
 $("btn-dual")?.addEventListener("click", () => toggleDualPane());
 $("content")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 0) activateSide(0); });
 $("content-2")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 1) activateSide(1); });
@@ -1755,9 +2192,59 @@ $("btn-fav-current").addEventListener("click", () => {
   renderSidebar();
   toast(favs.some((f) => f.path === S.path) ? "Added to Favorites" : "Removed from Favorites");
 });
+async function openLargeFiles() {
+  await ensureIndex();
+  try {
+    const files = await invoke("large_files", { minSize: 500000000, limit: 500 });
+    S.searchMode = "all"; S.searchResults = files; S.searchQuery = "large files (>500 MB)";
+    S.selection.clear();
+    renderAll();
+  } catch (e) { toast(String(e), true); }
+}
+async function openDuplicates() {
+  await ensureIndex();
+  toast("Finding duplicates (same-size files, hashed)…");
+  try {
+    const res = await invoke("find_duplicates", { minSize: 1000000 });
+    if (!res.groups?.length) { toast("No duplicates ≥1 MB found."); return; }
+    const flat = [];
+    for (const g of res.groups) for (const p of g.paths) {
+      try {
+        const meta = await invoke("entry_info", { path: p });
+        flat.push(meta);
+      } catch (e) { /* vanished since index */ }
+    }
+    S.searchMode = "all"; S.searchResults = flat; S.searchQuery = `duplicates (${res.groups.length} groups · ${formatSize(res.total_reclaimable)} reclaimable)`;
+    S.selection.clear();
+    renderAll();
+    toast(`${res.groups.length} duplicate group(s) — ${formatSize(res.total_reclaimable)} reclaimable. Keeper per group is the first path; review before trashing.`);
+  } catch (e) { toast(String(e), true); }
+}
+const LS_SAVED = "sf-saved-searches";
+function getSavedSearches() { try { return JSON.parse(localStorage.getItem(LS_SAVED) || "[]"); } catch (e) { return []; } }
+function saveSavedSearch(name, query, scopePath) {
+  const triple = { name: name || query, query, scopePath: scopePath || null };
+  const all = getSavedSearches();
+  if (all.some((s) => s.name === triple.name && s.query === triple.query && (s.scopePath || null) === triple.scopePath)) {
+    toast("That saved search already exists."); return;
+  }
+  all.push(triple);
+  localStorage.setItem(LS_SAVED, JSON.stringify(all));
+  renderSidebar();
+}
+async function saveCurrentSearch() {
+  const q = $("search").value.trim();
+  if (!q) { toast("Type a search first."); return; }
+  const name = await promptModal({ title: "Save Search", label: "Name", value: q, confirmLabel: "Save" });
+  if (!name) return;
+  saveSavedSearch(name, q, S.searchMode === "all" ? null : S.path);
+  toast("Saved search added to the sidebar.");
+}
 $("btn-shortcuts").addEventListener("click", () => shortcutsModal());
-$("insight-large").addEventListener("click", () => toast("Large Files arrives with the search index in Phase 2."));
-$("insight-dup").addEventListener("click", () => toast("Duplicates finder arrives with the search index in Phase 2."));
+$("insight-large").addEventListener("click", openLargeFiles);
+$("insight-dup").addEventListener("click", openDuplicates);
+$("btn-scope").insertAdjacentHTML("afterend", `<button class="scope-btn" id="btn-save-search" title="Save this search">★</button>`);
+$("btn-save-search")?.addEventListener("click", saveCurrentSearch);
 $("btn-theme").addEventListener("click", (ev) => toggleThemeMenu(ev.currentTarget));
 $("btn-scope").addEventListener("click", () => {
   S.searchMode = S.searchMode === "all" ? "folder" : "all";
@@ -1775,7 +2262,7 @@ $("search").addEventListener("keydown", (ev) => {
       const sel = selectedEntries();
       if (sel.length) openEntries(sel); else openEntry(S.searchResults[0]);
     }
-    else if (S.rows && S.rows.length) { const first = S.rows.find((r) => S.selection.has(r.entry.path)) || S.rows[0]; if (first) openEntry(first.entry); }
+    else if (S.rows && S.rows.length) { const first = S.rows.find((r) => r.entry && S.selection.has(r.entry.path)) || S.rows.find((r) => r.entry); if (first && first.entry) openEntry(first.entry); }
   } else if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); $("search").blur(); }
 });
 $("pal-input")?.addEventListener("input", (ev) => buildPaletteItems(ev.target.value));
@@ -1785,6 +2272,14 @@ $("ql-backdrop").addEventListener("mousedown", closeQuickLook);
 
 let mainWindow = null;
 try { mainWindow = window.__TAURI__.window.getCurrentWindow(); } catch (e) { mainWindow = null; }
+try {
+  const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
+  if (tauriEvent && tauriEvent.listen) tauriEvent.listen("remote-saved-back", (ev) => {
+    const p = (ev && ev.payload) || {};
+    if (p.ok) toast(p.detail || `Saved “${p.name || "file"}” back to the server.`);
+    else toast(p.detail ? `Could not save back: ${p.detail}` : "Could not save back to the server.", true);
+  }).catch(() => {});
+} catch (e) { /* events unavailable (plain browser preview) */ }
 async function updateMaximized() {
   if (!mainWindow) return;
   try { document.body.classList.toggle("maximized", await mainWindow.isMaximized()); } catch (e) { /* ignore */ }
@@ -1851,6 +2346,14 @@ function paletteCommands() {
     go("Toggle Inspector", MOD + "I", () => $("btn-inspector").click()),
     ...VIEW_KEYS.map((v, i) => go(`View: ${v[0].toUpperCase() + v.slice(1)}`, `${MOD}+${i + 1}`, () => setView(v))),
     go("Appearance", "", () => toggleThemeMenu($("btn-theme"))),
+    go("Customize Toolbar…", "", () => customizeToolbarModal()),
+    go("Copy To…", "", () => copyMoveTo("copy")),
+    go("Move To…", "", () => copyMoveTo("move")),
+    go("Batch Rename…", "", () => batchRenameModal()),
+    go("Connect to Server…", MOD + "+Alt+K", () => connectServerModal()),
+    ...(isRemotePath(S.path) && serverKind(parseRemoteUrl(S.path)?.id) === "sftp"
+      ? [go("Open Remote Terminal", "", () => openTerminal(parseRemoteUrl(S.path).id))]
+      : []),
   ];
 }
 function buildPaletteItems(q) {
@@ -1938,13 +2441,3321 @@ function cycleTab(dir) {
   const next = (s.shown + dir + s.tabs.length) % s.tabs.length;
   focusTab(W.activeSide, next);
 }
+/* ---------------- path bar editing + Go to Folder (IMP-033; upstream PathBar/PathSuggestions) ---------------- */
+// Pure bits (headless-tested): fuzzy match, typed-path resolve, completion, ranking.
+function fuzzyMatch(needle, hay) {
+  const n = String(needle).toLowerCase(), h = String(hay).toLowerCase();
+  if (!n) return { score: 0, indices: [] };
+  const indices = [];
+  let hi = 0, score = 0, consec = 0;
+  for (let ni = 0; ni < n.length; ni++) {
+    const found = h.indexOf(n[ni], hi);
+    if (found < 0) return null;
+    indices.push(found);
+    let s = 10;
+    if (found === 0) s += 25;
+    else if (/[\\/_\-. ]/.test(h[found - 1])) s += 20;
+    if (found === hi) { consec++; s += 15 + consec * 5; } else consec = 0;
+    score += s;
+    hi = found + 1;
+  }
+  return { score, indices };
+}
+function isAbsoluteTyped(t) {
+  return t.startsWith("/") || t.startsWith("~") || /^[A-Za-z]:([\\/]|$)/.test(t) || t.startsWith("\\\\");
+}
+function expandTilde(text, home) {
+  if (text === "~") return home;
+  if (text.startsWith("~/") || text.startsWith("~\\")) return home + text.slice(1);
+  return text;
+}
+// Lexical resolution (upstream TypedPath walks the kernel; this folds ../. by
+// letters — same result except through symlinked parents, where the disk rules
+// at commit time via entry_info).
+function resolveTyped(text, current, home) {
+  let t = String(text).trim();
+  if (!t) return "";
+  t = expandTilde(t, home);
+  const winCtx = /^[A-Za-z]:[\\/]/.test(t) || t.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(current) || current.startsWith("\\\\");
+  const sep = winCtx ? "\\" : "/";
+  const absolute = /^[A-Za-z]:([\\/]|$)/.test(t) || t.startsWith("\\\\") || t.startsWith("/");
+  let abs = absolute ? t : current.replace(/[\\/]+$/, "") + sep + t;
+  const unc = winCtx && /^[\\/]{2}/.test(abs);
+  if (unc) abs = abs.replace(/^[\\/]+/, "");
+  abs = abs.replace(/[\\/]+/g, sep);
+  let prefix = unc ? sep + sep : "";
+  if (!unc && abs.startsWith(sep)) { prefix = sep; abs = abs.slice(1); }
+  let drive = "";
+  if (!prefix && winCtx && /^[A-Za-z]:/.test(abs)) { drive = abs.slice(0, 2); abs = abs.slice(2).replace(/^\\/, ""); }
+  const out = [];
+  for (const p of abs.split(sep)) {
+    if (p === "" || p === ".") continue;
+    if (p === "..") { if (out.length) out.pop(); continue; }
+    out.push(p);
+  }
+  return (drive ? drive + sep : prefix) + out.join(sep) || sep;
+}
+function splitDirLast(p) {
+  const raw = String(p);
+  const m = raw.replace(/[\\/]+$/, "");
+  if (!m) return { dir: raw[0] === "\\" ? "\\" : "/", last: "" };
+  const i = Math.max(m.lastIndexOf("/"), m.lastIndexOf("\\"));
+  if (i < 0) {
+    if (/^[A-Za-z]:$/.test(m)) return { dir: m + "\\", last: "" };
+    return { dir: "", last: m };
+  }
+  let dir = m.slice(0, i) || (m[0] === "/" || m[0] === "\\" ? m[0] : "");
+  if (/^[A-Za-z]:$/.test(dir)) dir += "\\";
+  return { dir, last: m.slice(i + 1) };
+}
+function commonPrefix(names) {
+  if (!names.length) return "";
+  let end = names[0].length;
+  for (let i = 1; i < names.length; i++) {
+    const a = names[0].toLowerCase(), b = names[i].toLowerCase();
+    let j = 0;
+    while (j < end && j < b.length && a[j] === b[j]) j++;
+    end = j;
+  }
+  return names[0].slice(0, end);
+}
+function tildePath(p, home) {
+  if (home && (p === home || p.startsWith(home + "/") || p.startsWith(home + "\\"))) return "~" + p.slice(home.length);
+  return p;
+}
+// Dedup by path (keep best score), score desc, name tiebreak, limit 12.
+function mergeSuggestions(lists, limit) {
+  const best = new Map();
+  for (const list of lists) for (const s of list) {
+    const k = s.url.toLowerCase();
+    if (!best.has(k) || best.get(k).score < s.score) best.set(k, s);
+  }
+  return [...best.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).slice(0, limit || 12);
+}
+async function pgListDir(T, dir, includeHidden) {
+  const key = dir + (includeHidden ? "\0h" : "");
+  if (!T.listings.has(key)) {
+    try {
+      const entries = await invoke("list_dir", { path: dir, includeHidden });
+      T.listings.set(key, entries.filter((e) => e.is_dir && (e.extension || "").toLowerCase() !== "app").slice(0, 5000));
+    } catch (e) { T.listings.set(key, []); }
+  }
+  return T.listings.get(key);
+}
+// Folders in dirPath matching prefix (all when empty), starts-with first.
+async function pgInside(T, dirPath, prefix) {
+  if (!dirPath) return [];
+  const showHidden = S.includeHidden || prefix.startsWith(".");
+  const folders = await pgListDir(T, dirPath, showHidden);
+  const out = [];
+  for (const e of folders) {
+    if (!prefix) out.push({ url: e.path, name: e.name, score: 0, matches: [] });
+    else {
+      const m = fuzzyMatch(prefix, e.name);
+      if (m) out.push({ url: e.path, name: e.name, score: m.score + (e.name.toLowerCase().startsWith(prefix.toLowerCase()) ? 40 : 0), matches: m.indices });
+    }
+  }
+  out.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return out.slice(0, 40);
+}
+async function pgSuggest(T, text, current) {
+  const typed = text.trim();
+  if (!typed) return [];
+  const trailSep = /[\\/]$/.test(typed);
+  if (isAbsoluteTyped(typed)) {
+    const abs = resolveTyped(typed, current, S.home);
+    if (trailSep) return pgInside(T, abs, "");
+    const { dir, last } = splitDirLast(abs);
+    return pgInside(T, dir, last);
+  }
+  if (/[\\/]/.test(typed)) {
+    // Relative to this folder first, then `github/acme`-style root lookups.
+    const { dir, last } = trailSep ? { dir: typed, last: "" } : splitDirLast(typed);
+    const rel = (await pgInside(T, dir ? resolveTyped(dir, current, S.home) : current, last)).map((s) => ({ ...s, score: s.score + 40 }));
+    const extra = [];
+    for (const root of T.roots) {
+      if (!dir) continue;
+      const base = resolveTyped(dir, root, S.home);
+      const { dir: parent, last: part } = trailSep ? { dir: base, last: "" } : splitDirLast(base);
+      const folders = await pgListDir(T, parent, S.includeHidden || part.startsWith("."));
+      for (const e of folders.slice(0, 12)) {
+        if (!part || e.name.toLowerCase() === part.toLowerCase()) extra.push({ url: e.path, name: e.name, score: 70, matches: [] });
+        else if (e.name.toLowerCase().startsWith(part.toLowerCase())) extra.push({ url: e.path, name: e.name, score: 30, matches: [] });
+      }
+    }
+    return mergeSuggestions([rel, extra]);
+  }
+  // A bare name: folders here, folders you use, then the index.
+  const here = (await pgInside(T, current, typed)).map((s) => ({ ...s, score: s.score + 30 }));
+  const used = [];
+  T.visited.forEach((url, rank) => {
+    const m = fuzzyMatch(typed, baseName(url));
+    if (m) used.push({ url, name: baseName(url), score: m.score + Math.max(0, 24 - rank / 2) + 10, matches: m.indices });
+  });
+  let indexed = [];
+  if (typed.length >= 2 && indexState === "ready") {
+    try {
+      const res = await invoke("search_index", { query: "kind:folder " + typed, limit: 30 });
+      for (const h of (res.hits || [])) {
+        if (!h.entry || !h.entry.is_dir) continue;
+        const m = fuzzyMatch(typed, h.entry.name);
+        indexed.push({ url: h.entry.path, name: h.entry.name, score: Math.max(0, (h.score || 0) - 1000) / 2 + 8, matches: m ? m.indices : [] });
+      }
+    } catch (e) { /* index optional for suggestions */ }
+  }
+  return mergeSuggestions([here, used, indexed]);
+}
+function shakeEl(el) {
+  el.classList.remove("shake");
+  void el.offsetWidth;
+  el.classList.add("shake");
+  setTimeout(() => el.classList.remove("shake"), 450);
+}
+// Shared typing controller for the in-place path field and the Go to Folder
+// dialog: debounced suggestions, arrow choice, Tab completion, Return commit.
+function makePathTyper({ input, panel, modal, current, onGo }) {
+  const T = {
+    listings: new Map(),
+    items: [], forText: null, chosen: -1, autoFirst: false, seq: 0, timer: null,
+    visited: getRecents().slice(0, 400),
+    roots: [...new Set([S.home, ...getFavs().map((f) => f.path), ...getRecents(), ...(S.places || []).map((p) => p.path)].filter(Boolean))].slice(0, 16),
+  };
+  function paintSel() {
+    const sel = T.chosen >= 0 ? T.chosen : (T.autoFirst && T.items.length ? 0 : -1);
+    panel.querySelectorAll(".psg-row").forEach((el, i) => el.classList.toggle("sel", i === sel));
+    const s = panel.querySelector(".psg-row.sel");
+    if (s) s.scrollIntoView({ block: "nearest" });
+  }
+  function closeList() {
+    T.items = []; T.forText = null; T.chosen = -1; T.autoFirst = false;
+    panel.hidden = true;
+  }
+  function showList(items, text, highlightFirst) {
+    T.items = items; T.forText = text; T.chosen = -1; T.autoFirst = highlightFirst;
+    if (!items.length) { panel.hidden = true; return; }
+    panel.innerHTML = "";
+    for (const it of items) {
+      const row = document.createElement("div");
+      row.className = "psg-row";
+      const ic = document.createElement("span"); ic.className = "psg-ic"; ic.innerHTML = svgFolder(18);
+      const nm = document.createElement("span"); nm.className = "psg-name";
+      const chars = [...it.name];
+      chars.forEach((c, i) => {
+        if (it.matches.includes(i)) { const b = document.createElement("b"); b.textContent = c; nm.appendChild(b); }
+        else nm.appendChild(document.createTextNode(c));
+      });
+      nm.title = it.url;
+      const loc = document.createElement("span"); loc.className = "psg-loc"; loc.textContent = tildePath(parentPath(it.url), S.home);
+      row.append(ic, nm, loc);
+      row.addEventListener("mousedown", (ev) => { ev.preventDefault(); pick(it); });
+      row.addEventListener("mouseenter", () => { T.chosen = items.indexOf(it); paintSel(); });
+      panel.appendChild(row);
+    }
+    const foot = document.createElement("div"); foot.className = "psg-foot";
+    foot.textContent = "↑↓ Choose · Enter Go · Tab Complete · Esc Close";
+    panel.appendChild(foot);
+    if (!modal) {
+      const r = $("breadcrumb").getBoundingClientRect();
+      panel.style.left = Math.max(8, r.left) + "px";
+      panel.style.top = r.bottom + 6 + "px";
+      panel.style.width = Math.max(r.width, 420) + "px";
+    }
+    panel.hidden = false;
+    paintSel();
+  }
+  function resetChoice() { T.chosen = -1; T.autoFirst = false; paintSel(); }
+  function schedule() {
+    clearTimeout(T.timer);
+    T.timer = setTimeout(refresh, 70);
+  }
+  async function refresh() {
+    const seq = ++T.seq;
+    const text = input.value;
+    const cur = current();
+    const found = await pgSuggest(T, text, cur);
+    if (seq !== T.seq || input.value !== text) return;
+    const resolved = text.trim() ? resolveTyped(text.trim(), cur, S.home) : "";
+    if (found.length === 1 && found[0].url.toLowerCase() === resolved.toLowerCase()) return closeList();
+    let highlightFirst = true;
+    if (resolved) {
+      try {
+        const e = await invoke("entry_info", { path: resolved });
+        if (seq !== T.seq || input.value !== text) return;
+        highlightFirst = !(e && e.is_dir);
+      } catch (e) { highlightFirst = true; }
+    }
+    if (seq !== T.seq || input.value !== text) return;
+    showList(found, text, highlightFirst);
+  }
+  function move(delta) {
+    if (!T.items.length) return;
+    T.chosen = T.chosen < 0 ? (delta > 0 ? 0 : T.items.length - 1) : Math.max(0, Math.min(T.items.length - 1, T.chosen + delta));
+    paintSel();
+  }
+  function pick(it) { onGo(it.url, null); }
+  async function commit() {
+    if (T.chosen >= 0 && T.items[T.chosen]) return pick(T.items[T.chosen]);
+    const text = input.value, seq = ++T.seq;
+    const resolved = text.trim() ? resolveTyped(text.trim(), current(), S.home) : "";
+    if (!resolved) return shakeEl(input);
+    try {
+      const e = await invoke("entry_info", { path: resolved });
+      if (seq !== T.seq || input.value !== text) return;
+      if (e.is_dir && !e.is_symlink) return onGo(resolved, null);
+      return onGo(parentPath(resolved), resolved);
+    } catch (err) {
+      if (T.forText === text && T.items.length) return pick(T.items[0]);
+      const found = await pgSuggest(T, text, current());
+      if (seq !== T.seq || input.value !== text) return;
+      if (found.length) return pick(found[0]);
+      shakeEl(input);
+    }
+  }
+  async function complete() {
+    if (T.chosen >= 0 && T.items[T.chosen]) {
+      const url = T.items[T.chosen].url;
+      input.value = tildePath(url, S.home) + sepOf(url);
+      input.setSelectionRange(input.value.length, input.value.length);
+      resetChoice(); schedule(); return;
+    }
+    const text = input.value, seq = ++T.seq;
+    const typed = text.trim();
+    const trail = /[\\/]$/.test(typed);
+    const abs = typed ? resolveTyped(typed, current(), S.home) : "";
+    const dir = trail ? abs : (splitDirLast(abs).dir || abs);
+    const prefix = trail ? "" : splitDirLast(abs).last;
+    let folders;
+    try {
+      folders = (await invoke("list_dir", { path: dir, includeHidden: S.includeHidden || prefix.startsWith(".") })).filter((e) => e.is_dir);
+    } catch (e) { return shakeEl(input); }
+    const matches = folders.map((e) => e.name).filter((n) => n.toLowerCase().startsWith(prefix.toLowerCase())).sort((a, b) => a.localeCompare(b));
+    if (seq !== T.seq || input.value !== text) return;
+    if (!matches.length) return shakeEl(input);
+    if (matches.length === 1) {
+      input.value = tildePath(joinPath(dir, matches[0]), S.home) + sepOf(dir);
+    } else {
+      const cp = commonPrefix(matches);
+      if (cp.length === prefix.length) return shakeEl(input);
+      input.value = tildePath(joinPath(dir, cp), S.home);
+    }
+    input.setSelectionRange(input.value.length, input.value.length);
+    resetChoice(); schedule();
+  }
+  function dispose() { clearTimeout(T.timer); T.seq++; T.items = []; }
+  return { refresh, schedule, resetChoice, move, commit, complete, closeList, dispose, get panel() { return panel; } };
+}
+function goFromTyped(dir, selectFile) {
+  endPathEditing(false);
+  return navigate(dir).then(() => {
+    if (selectFile) {
+      selectOnly(selectFile);
+      renderAll(); renderInspector();
+      const i = (S.rows || []).findIndex((r) => r.entry && r.entry.path === selectFile);
+      if (i >= 0) { S.focusIndex = i; ensureVisible(i); renderAll(); }
+    }
+  });
+}
+function beginPathEditing() {
+  if (S.pathEditing || !S.path) return;
+  S.pathEditing = true;
+  const bc = $("breadcrumb");
+  bc.innerHTML = "";
+  const input = document.createElement("input");
+  input.id = "path-field";
+  input.value = tildePath(S.path, S.home) + sepOf(S.path);
+  input.setAttribute("aria-label", "Go to folder");
+  input.spellcheck = false; input.autocomplete = "off";
+  bc.appendChild(input);
+  let panel = $("path-suggest");
+  if (!panel) { panel = document.createElement("div"); panel.id = "path-suggest"; panel.hidden = true; document.body.appendChild(panel); }
+  const typer = makePathTyper({ input, panel, modal: false, current: () => S.path, onGo: (dir, sel) => goFromTyped(dir, sel) });
+  pathEditTyper.typer = typer;
+  input.addEventListener("input", () => { typer.resetChoice(); typer.schedule(); });
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") { ev.preventDefault(); typer.commit(); }
+    else if (ev.key === "Escape") { ev.preventDefault(); if (!typer.panel.hidden) typer.closeList(); else endPathEditing(true); }
+    else if (ev.key === "Tab") { ev.preventDefault(); typer.complete(); }
+    else if (ev.key === "ArrowDown" && !typer.panel.hidden) { ev.preventDefault(); typer.move(1); }
+    else if (ev.key === "ArrowUp" && !typer.panel.hidden) { ev.preventDefault(); typer.move(-1); }
+  });
+  input.addEventListener("blur", () => endPathEditing(false));
+  window.addEventListener("resize", closePathSuggest);
+  input.focus(); input.select();
+}
+function endPathEditing(restoreFocus) {
+  if (!S.pathEditing) return;
+  S.pathEditing = false;
+  if (pathEditTyper.typer) pathEditTyper.typer.dispose();
+  pathEditTyper.typer = null;
+  const panel = $("path-suggest");
+  if (panel) panel.hidden = true;
+  window.removeEventListener("resize", closePathSuggest);
+  updateChrome();
+  if (restoreFocus) { const c = $("content"); if (c && c.focus) c.focus(); }
+}
+function cancelPathEditing() { endPathEditing(false); }
+function closePathSuggest() { if (pathEditTyper.typer) pathEditTyper.typer.closeList(); }
+function goToFolderModal() {
+  if (S.pathEditing) endPathEditing(false);
+  destPickerModal({
+    title: "Go to Folder",
+    label: "Type a path, a project-relative folder (github/acme), or just a folder name.",
+    onPick: async (dir, sel) => { await navigate(dir); if (sel) { selectOnly(sel); renderAll(); renderInspector(); } },
+  });
+}
+// Shared destination picker (Go to Folder, Copy To, Move To): path typer in a
+// modal. onPick returning false keeps the modal open (validation failed).
+function destPickerModal({ title, label, onPick }) {
+  if (modalOpen) return;
+  const card = modalShell(title);
+  const lab = document.createElement("label"); lab.className = "modal-label"; lab.textContent = label;
+  const input = document.createElement("input"); input.className = "modal-input"; input.spellcheck = false; input.autocomplete = "off";
+  input.placeholder = "Type a path, then Enter";
+  const list = document.createElement("div"); list.className = "goto-list"; list.hidden = true;
+  const foot = document.createElement("div"); foot.className = "modal-hint"; foot.textContent = "↑↓ Choose · Enter Go · Tab Complete · Esc Close";
+  card.append(lab, input, list, foot);
+  const typer = makePathTyper({
+    input, panel: list, modal: true, current: () => S.path,
+    onGo: async (dir, sel) => { const ok = await onPick(dir, sel); if (ok !== false) closeModal(true); },
+  });
+  input.addEventListener("input", () => { typer.resetChoice(); typer.schedule(); });
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); typer.commit(); }
+    else if (ev.key === "Tab") { ev.preventDefault(); ev.stopPropagation(); typer.complete(); }
+    else if (ev.key === "ArrowDown" && !list.hidden) { ev.preventDefault(); ev.stopPropagation(); typer.move(1); }
+    else if (ev.key === "ArrowUp" && !list.hidden) { ev.preventDefault(); ev.stopPropagation(); typer.move(-1); }
+    else if (ev.key === "Escape" && !list.hidden) { ev.preventDefault(); ev.stopPropagation(); typer.closeList(); }
+  });
+  const dispose = () => typer.dispose();
+  const origResolve = closeModal._resolve;
+  closeModal._resolve = (v) => { dispose(); if (origResolve) origResolve(v); };
+  setTimeout(() => input.focus(), 30);
+}
+
+/* ---------------- customizable toolbar (IMP-034; upstream docs/toolbar.md) ----------------
+   The action cluster after the search pill is customizable: nav, breadcrumb,
+   views and search stay fixed. Unknown saved items and duplicates are
+   discarded; repeated spacers and an empty cluster are valid. Removing a
+   button never disables its command (all commands live on shortcuts/palette).
+   Sync/Connect/Terminal stay out of the catalog until their engines land. */
+// Pure model (headless-tested): ids arrays in, ids arrays out.
+const TOOLBAR_DEFAULT = ["hidden", "theme", "transfers", "dual", "inspector"];
+function sanitizeToolbar(ids, knownIds, repeatIds) {
+  const known = new Set(knownIds), repeat = new Set(repeatIds || []);
+  const seen = new Set(), out = [];
+  for (const id of ids || []) {
+    if (!known.has(id)) continue;
+    if (!repeat.has(id) && seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+function toolbarAdd(ids, id, knownIds, repeatIds) {
+  if (!knownIds.includes(id)) return ids;
+  if (!repeatIds.includes(id) && ids.includes(id)) return ids;
+  return [...ids, id];
+}
+function toolbarRemoveAt(ids, index) {
+  if (index < 0 || index >= ids.length) return ids;
+  return [...ids.slice(0, index), ...ids.slice(index + 1)];
+}
+function toolbarMove(ids, from, to) {
+  if (from < 0 || from >= ids.length) return ids;
+  const next = ids.slice();
+  const [it] = next.splice(from, 1);
+  next.splice(Math.max(0, Math.min(next.length, to)), 0, it);
+  return next;
+}
+const TB_SVG = {
+  "new-folder": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a1.5 1.5 0 0 1 1.5-1.3h4l1.5 2h7.5A1.5 1.5 0 0 1 19 9.2V17a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 3 17Z"/><path d="M12 11v5M9.5 13.5h5"/></svg>`,
+  "new-file": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h6l4 4.2v11.8H7Z"/><path d="M13 3.5v4.2h4"/><path d="M10 14v4M8 16h4"/></svg>`,
+  "trash": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6h15M9.5 6V4h5v2M6.5 6l1 13.2A1.8 1.8 0 0 0 9.3 21h5.4a1.8 1.8 0 0 0 1.8-1.8L17.5 6"/><path d="M10 10.5v6M14 10.5v6"/></svg>`,
+  "copy-to": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`,
+  "move-to": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2.5v6M11 6.5l2 2 2-2"/><path d="M4 11.5A1.5 1.5 0 0 1 5.5 10h4l1.5 2h6.5a1.5 1.5 0 0 1 1.5 1.7v4.8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5Z"/></svg>`,
+  "quicklook": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"/></svg>`,
+  "reload": `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/></svg>`,
+  "palette": `<svg viewBox="0 0 24 24" width="17" height="17"><text x="12" y="17" text-anchor="middle" font-size="14" fill="currentColor">⌘</text></svg>`,
+};
+function tbMakeButton(id, label, title) {
+  const b = document.createElement("button");
+  b.className = "icon-btn";
+  b.id = "btn-tb-" + id;
+  b.title = title || label;
+  b.setAttribute("aria-label", label);
+  b.innerHTML = TB_SVG[id] || "";
+  return b;
+}
+// Catalog: adopted buttons keep their own listeners (make returns the live
+// element); created buttons get run wired once and are re-appended on render.
+const TOOLBAR_CATALOG = [
+  { id: "hidden", label: "Hidden Files", el: "btn-hidden" },
+  { id: "theme", label: "Appearance", el: "btn-theme" },
+  { id: "transfers", label: "Transfers", el: "btn-transfers" },
+  { id: "dual", label: "Dual Pane", el: "btn-dual" },
+  { id: "inspector", label: "Inspector", el: "btn-inspector" },
+  { id: "new-folder", label: "New Folder", run: () => newItem("dir") },
+  { id: "new-file", label: "New File", run: () => newItem("file") },
+  { id: "trash", label: "Move to Trash", run: () => trashEntries(), needsSelection: true },
+  { id: "copy-to", label: "Copy To…", run: () => copyMoveTo("copy"), needsSelection: true },
+  { id: "move-to", label: "Move To…", run: () => copyMoveTo("move"), needsSelection: true },
+  { id: "quicklook", label: "Quick Look", run: () => qlSelection(), needsSelection: true },
+  { id: "reload", label: "Reload", run: () => loadCurrent(), resultsGated: true },
+  { id: "palette", label: "Command Palette", run: () => openPalette() },
+  { id: "space", label: "Space", repeatable: true, make: () => { const d = document.createElement("div"); d.className = "tb-space"; return d; } },
+  { id: "flexspace", label: "Flexible Space", repeatable: true, make: () => { const d = document.createElement("div"); d.className = "tb-flex"; return d; } },
+];
+const TOOLBAR_IDS = TOOLBAR_CATALOG.map((c) => c.id);
+const TOOLBAR_REPEAT = TOOLBAR_CATALOG.filter((c) => c.repeatable).map((c) => c.id);
+const tbElements = new Map();
+let toolbarIds = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS_TOOLBAR) || "null");
+    if (Array.isArray(raw)) return sanitizeToolbar(raw, TOOLBAR_IDS, TOOLBAR_REPEAT);
+  } catch (e) { /* fall through to defaults */ }
+  return [...TOOLBAR_DEFAULT];
+})();
+function saveToolbarIds() {
+  try { localStorage.setItem(LS_TOOLBAR, JSON.stringify(toolbarIds)); } catch (e) { /* settings just don't persist */ }
+}
+function toolbarElement(id) {
+  const def = TOOLBAR_CATALOG.find((c) => c.id === id);
+  if (!def) return null;
+  if (def.repeatable) return def.make();
+  if (!tbElements.has(id)) {
+    const el = def.el ? document.getElementById(def.el) : tbMakeButton(id, def.label);
+    if (!el) return null;
+    if (def.run) el.addEventListener("click", def.run);
+    tbElements.set(id, el);
+  }
+  return tbElements.get(id);
+}
+function renderToolbarActions() {
+  const host = $("toolbar-actions");
+  if (!host) return;
+  host.innerHTML = "";
+  for (const id of toolbarIds) {
+    const el = toolbarElement(id);
+    if (el) host.appendChild(el);
+  }
+  refreshToolbarState();
+}
+function refreshToolbarState() {
+  if (!tbElements.size) return;
+  const inResults = S.searchMode === "all" || !!S.searchResults;
+  const hasSel = !!(S.selection && S.selection.size);
+  for (const [id, el] of tbElements) {
+    if (!("disabled" in el)) continue;
+    const def = TOOLBAR_CATALOG.find((c) => c.id === id);
+    if (!def) continue;
+    if (def.resultsGated) el.disabled = inResults;
+    else if (def.needsSelection) el.disabled = !hasSel;
+  }
+}
+function qlSelection() {
+  const sel = selectedEntries();
+  if (!sel.length) { toast("Select an item first."); return; }
+  openQuickLook(sel[0]);
+}
+async function copyMoveTo(mode) {
+  const sel = selectedEntries();
+  if (!sel.length) { toast("Select items first."); return; }
+  if (sel.some((e) => isRemotePath(e.path))) { toast("Server items move by drag and drop instead.", true); return; }
+  destPickerModal({
+    title: mode === "copy" ? "Copy To…" : "Move To…",
+    label: `Choose a destination for ${sel.length === 1 ? "“" + sel[0].name + "”" : sel.length + " items"}.`,
+    onPick: (dir) => {
+      const paths = sel.map((e) => e.path);
+      const op = decideDrop(paths, dir, { altKey: mode === "copy", ctrlKey: mode === "move", sameVolume: true });
+      if (op === "none") { toast(dropNoneReason(paths, dir), true); return false; }
+      dropTransfer(paths, dir, mode);
+      return true;
+    },
+  });
+}
+const TBDRAG = { id: null, from: -1 };
+function tbRowIcon(def) {
+  if (TB_SVG[def.id]) return TB_SVG[def.id];
+  const live = def.el ? document.getElementById(def.el) : null;
+  return live ? live.innerHTML : "";
+}
+function customizeToolbarModal() {
+  if (modalOpen) return;
+  const card = modalShell("Customize Toolbar");
+  const hint = document.createElement("div");
+  hint.className = "modal-hint";
+  hint.textContent = "Drag items between lists or reorder the toolbar. Changes apply immediately.";
+  const wrap = document.createElement("div"); wrap.className = "tb-custom";
+  const curBox = document.createElement("div"); curBox.className = "tb-listbox";
+  const avBox = document.createElement("div"); avBox.className = "tb-listbox";
+  const curHead = document.createElement("div"); curHead.className = "modal-label"; curHead.textContent = "Current Toolbar";
+  const avHead = document.createElement("div"); avHead.className = "modal-label"; avHead.textContent = "Available Items";
+  const curList = document.createElement("div"); curList.className = "tb-list"; curList.dataset.list = "current";
+  const avList = document.createElement("div"); avList.className = "tb-list"; avList.dataset.list = "available";
+  curBox.append(curHead, curList);
+  avBox.append(avHead, avList);
+  wrap.append(curBox, avBox);
+  const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
+  const restoreB = document.createElement("button"); restoreB.className = "modal-btn"; restoreB.textContent = "Restore Defaults";
+  restoreB.addEventListener("click", () => { toolbarIds = [...TOOLBAR_DEFAULT]; saveToolbarIds(); renderToolbarActions(); paint(); });
+  const doneB = document.createElement("button"); doneB.className = "modal-btn primary"; doneB.textContent = "Done";
+  doneB.addEventListener("click", () => closeModal(true));
+  btns.append(restoreB, doneB);
+  card.append(hint, wrap, btns);
+  function paint() {
+    curList.innerHTML = ""; avList.innerHTML = "";
+    toolbarIds.forEach((id, i) => {
+      const def = TOOLBAR_CATALOG.find((c) => c.id === id);
+      if (!def) return;
+      curList.appendChild(tbSheetRow(def, i, true));
+    });
+    if (!toolbarIds.length) {
+      const d = document.createElement("div"); d.className = "tb-empty"; d.textContent = "Empty toolbar — drag items here.";
+      curList.appendChild(d);
+    }
+    for (const def of TOOLBAR_CATALOG) {
+      if (!def.repeatable && toolbarIds.includes(def.id)) continue;
+      avList.appendChild(tbSheetRow(def, -1, false));
+    }
+  }
+  function tbSheetRow(def, index, inCurrent) {
+    const row = document.createElement("div");
+    row.className = "tb-row";
+    row.draggable = true;
+    row.dataset.id = def.id;
+    row.dataset.index = String(index);
+    const grip = document.createElement("span"); grip.className = "tb-grip"; grip.textContent = "⠿";
+    const ic = document.createElement("span"); ic.className = "tb-ic"; ic.innerHTML = tbRowIcon(def);
+    const lb = document.createElement("span"); lb.className = "tb-label"; lb.textContent = def.label;
+    row.append(grip, ic, lb);
+    const act = document.createElement("button");
+    act.className = "tb-mini";
+    act.textContent = inCurrent ? "✕" : "＋";
+    act.title = inCurrent ? "Remove from toolbar" : "Add to toolbar";
+    act.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (inCurrent) toolbarIds = toolbarRemoveAt(toolbarIds, index);
+      else toolbarIds = toolbarAdd(toolbarIds, def.id, TOOLBAR_IDS, TOOLBAR_REPEAT);
+      saveToolbarIds(); renderToolbarActions(); paint();
+    });
+    row.appendChild(act);
+    row.addEventListener("dragstart", (ev) => {
+      ev.stopPropagation();
+      TBDRAG.id = def.id; TBDRAG.from = inCurrent ? index : -1;
+      try { ev.dataTransfer.effectAllowed = "move"; ev.dataTransfer.setData("text/plain", def.id); } catch (e) {}
+    });
+    row.addEventListener("dragover", (ev) => {
+      if (!TBDRAG.id) return;
+      ev.preventDefault(); ev.stopPropagation();
+      curList.querySelectorAll(".tb-row").forEach((r) => r.classList.remove("drop-before"));
+      if (inCurrent) row.classList.add("drop-before");
+    });
+    row.addEventListener("drop", (ev) => {
+      if (!TBDRAG.id) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const { id, from } = TBDRAG;
+      TBDRAG.id = null; TBDRAG.from = -1;
+      if (inCurrent) {
+        let next = from >= 0 ? toolbarRemoveAt(toolbarIds, from) : toolbarIds.slice();
+        let at = index;
+        if (from >= 0 && from < index) at--;
+        if (!TOOLBAR_REPEAT.includes(id) && next.includes(id)) { paint(); return; }
+        next.splice(Math.max(0, Math.min(next.length, at)), 0, id);
+        toolbarIds = next;
+      } else if (from >= 0) {
+        toolbarIds = toolbarRemoveAt(toolbarIds, from);
+      } else { return; }
+      saveToolbarIds(); renderToolbarActions(); paint();
+    });
+    row.addEventListener("dragend", () => { TBDRAG.id = null; TBDRAG.from = -1; curList.querySelectorAll(".tb-row").forEach((r) => r.classList.remove("drop-before")); });
+    return row;
+  }
+  for (const list of [curList, avList]) {
+    list.addEventListener("dragover", (ev) => { if (TBDRAG.id) { ev.preventDefault(); ev.stopPropagation(); } });
+    list.addEventListener("drop", (ev) => {
+      if (!TBDRAG.id) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const { id, from } = TBDRAG;
+      TBDRAG.id = null; TBDRAG.from = -1;
+      if (list === curList) {
+        let next = from >= 0 ? toolbarRemoveAt(toolbarIds, from) : toolbarIds.slice();
+        if (!TOOLBAR_REPEAT.includes(id) && next.includes(id)) { paint(); return; }
+        next.push(id);
+        toolbarIds = next;
+      } else if (from >= 0) {
+        toolbarIds = toolbarRemoveAt(toolbarIds, from);
+      } else { return; }
+      saveToolbarIds(); renderToolbarActions(); paint();
+    });
+  }
+  paint();
+  setTimeout(() => doneB.focus(), 30);
+}
+$("toolbar").addEventListener("contextmenu", (ev) => {
+  ev.preventDefault(); ev.stopPropagation();
+  showContextMenu(ev.clientX, ev.clientY, [{ label: "Customize Toolbar…", action: () => customizeToolbarModal() }]);
+});
+renderToolbarActions();
+
+/* ---------------- batch rename (IMP-047; upstream RenameRules/BatchRenameController) ----------------
+   One rule applied to every selected name. Pure (preview on every keystroke);
+   validation mirrors the Rust preflight; execution is all-or-nothing with
+   swaps/chains via temp names and a single journal entry for one-step undo. */
+const NAME_TRANSFORMS = {
+  lowercase: { title: "Lowercase", apply: (s) => s.toLowerCase() },
+  uppercase: { title: "Uppercase", apply: (s) => s.toUpperCase() },
+  titlecase: {
+    title: "Title case",
+    apply: (s) => s.toLowerCase().replace(/(^|[\s\-_–—/\\([（])([^\s\-_–—/\\([（])/g, (m, sep, ch) => sep + ch.toUpperCase()),
+  },
+  spacesToDashes: { title: "Spaces → dashes", apply: (s) => s.split(" ").filter((w) => w !== "").join("-") },
+  spacesToUnderscores: { title: "Spaces → underscores", apply: (s) => s.split(" ").filter((w) => w !== "").join("_") },
+  removeSpaces: { title: "Remove spaces", apply: (s) => s.split(" ").join("") },
+};
+function renameSplit(name) {
+  const i = name.lastIndexOf(".");
+  if (i <= 0) return { base: name, ext: "" };
+  return { base: name.slice(0, i), ext: name.slice(i + 1) };
+}
+function renderNameTemplate(template, item, index, width) {
+  const d = new Date(item.modifiedMs || item.createdMs || Date.now());
+  const pad = (n, w) => String(n).padStart(w, "0");
+  const vals = {
+    name: item.base,
+    n: String(index).padStart(width, "0"),
+    date: `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`,
+    time: `${pad(d.getHours(), 2)}.${pad(d.getMinutes(), 2)}.${pad(d.getSeconds(), 2)}`,
+    datetime: `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)} ${pad(d.getHours(), 2)}.${pad(d.getMinutes(), 2)}.${pad(d.getSeconds(), 2)}`,
+    year: String(d.getFullYear()),
+    month: pad(d.getMonth() + 1, 2),
+    monthname: d.toLocaleString("en-US", { month: "long" }),
+    day: pad(d.getDate(), 2),
+    camera: "Unknown camera",
+    kind: item.kind || "",
+    parent: item.parent || "",
+  };
+  let out = String(template).replace(/\{([^{}]*)\}/g, (m, tok) => vals[String(tok).trim().toLowerCase()] ?? "");
+  if (item.ext) {
+    const suffix = "." + item.ext.toLowerCase();
+    if (out.toLowerCase().endsWith(suffix)) out = out.slice(0, out.length - suffix.length);
+  }
+  return out;
+}
+function renameApplyRule(rule, items) {
+  const incExt = !!rule.includeExtension && rule.mode !== "format";
+  const rawStart = String(rule.startNumber ?? "").trim();
+  let start = /^-?\d+$/.test(rawStart) ? parseInt(rawStart, 10) : 1;
+  start = Math.max(0, Math.min(999999, start));
+  let regex = null;
+  if (rule.mode === "replace" && rule.useRegex && rule.find) {
+    try {
+      regex = new RegExp(rule.find, rule.matchCase ? "g" : "gi");
+    } catch (e) {
+      return { ok: false, message: "That regular expression isn’t valid." };
+    }
+  }
+  const last = start + Math.max(items.length - 1, 0);
+  const width = String(last).length;
+  const names = items.map((item, i) => {
+    const target = (incExt || item.isDir || !item.ext) ? item.name : item.base;
+    let changed;
+    if (rule.mode === "replace") {
+      if (!rule.find) changed = target;
+      else if (regex) changed = target.replace(regex, rule.replacement);
+      else {
+        const esc = rule.find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        changed = target.replace(new RegExp(esc, rule.matchCase ? "g" : "gi"), String(rule.replacement).replace(/\$/g, "$$$$"));
+      }
+    } else if (rule.mode === "add") {
+      changed = rule.addAtEnd ? target + rule.addition : rule.addition + target;
+    } else if (rule.mode === "format") {
+      changed = renderNameTemplate(rule.template, item, start + i, width);
+    } else {
+      changed = (NAME_TRANSFORMS[rule.transform] || NAME_TRANSFORMS.titlecase).apply(target);
+    }
+    const keepsExt = !(incExt || item.isDir || !item.ext);
+    return keepsExt ? changed + "." + item.ext : changed;
+  });
+  return { ok: true, names };
+}
+const WIN_RESERVED = new Set(["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]);
+// Mirrors Rust validate_new_name exactly (same checks, same messages).
+function renameNameProblem(name) {
+  if (!name) return "New name cannot be empty.";
+  if (name === "." || name === "..") return "New name cannot be '.' or '..'.";
+  if (name.endsWith(".") || name.endsWith(" ")) return "New name cannot end with a period or a space.";
+  if (/[\/\\\0<>:"|?*]/.test(name)) return "New name contains a character that is not allowed in a file name.";
+  if (WIN_RESERVED.has(name.split(".")[0].toUpperCase())) return `'${name}' is a reserved name and cannot be used.`;
+  return null;
+}
+// Steps + exclusions for preview. items: [{path, name, parent}]; siblings:
+// Map(ddNorm(parent) -> Set(lower names)) already minus batch members.
+function renamePlanSteps(items, newNames, siblings) {
+  const olds = new Map();
+  items.forEach((it, i) => olds.set(ddNorm(it.path), i));
+  const newCount = new Map();
+  items.forEach((it, i) => {
+    const k = ddNorm(it.parent + "/" + newNames[i]);
+    newCount.set(k, (newCount.get(k) || 0) + 1);
+  });
+  return items.map((it, i) => {
+    const nu = newNames[i];
+    if (nu === it.name) return { index: i, status: "excluded", reason: "unchanged" };
+    const bad = renameNameProblem(nu);
+    if (bad) return { index: i, status: "excluded", reason: bad };
+    const key = ddNorm(it.parent + "/" + nu);
+    if (newCount.get(key) > 1) return { index: i, status: "excluded", reason: `Two items would be named “${nu}”.` };
+    const sibs = siblings.get(ddNorm(it.parent));
+    if (sibs && sibs.has(nu.toLowerCase()) && !olds.has(key)) return { index: i, status: "excluded", reason: `“${nu}” already exists.` };
+    if (olds.has(key) && newNames[olds.get(key)] === items[olds.get(key)].name) {
+      return { index: i, status: "excluded", reason: `“${nu}” already exists.` };
+    }
+    return { index: i, status: "rename", reason: "" };
+  });
+}
+async function batchRenameModal(preset) {
+  const sel = (preset && preset.length ? preset : selectedEntries()).slice();
+  if (!sel.length) { toast("Select items to rename first."); return; }
+  if (sel.some((e) => isRemotePath(e.path))) { toast("Batch rename works on local files for now — rename server items one by one.", true); return; }
+  if (modalOpen) return;
+  const order = new Map((S.rows || []).filter((r) => r.entry).map((r, i) => [r.entry.path, i]));
+  sel.sort((a, b) => (order.get(a.path) ?? 1e9) - (order.get(b.path) ?? 1e9));
+  const items = sel.map((e) => {
+    const { base, ext } = renameSplit(e.name);
+    return { path: e.path, name: e.name, parent: parentPath(e.path), base, ext, isDir: !!e.is_dir, modifiedMs: e.modified_ms || 0, createdMs: e.created_ms || 0, kind: kindLabel(e) };
+  });
+  const card = modalShell(`Rename ${items.length} Item${items.length === 1 ? "" : "s"}`);
+  card.classList.add("wide");
+  const mkLabel = (t) => { const l = document.createElement("label"); l.className = "modal-label"; l.textContent = t; return l; };
+  const mkInput = (val, ph) => {
+    const s = document.createElement("input");
+    s.className = "modal-input"; s.value = val || ""; s.placeholder = ph || ""; s.spellcheck = false; s.autocomplete = "off";
+    return s;
+  };
+  const mkSelect = (opts, val) => {
+    const s = document.createElement("select"); s.className = "modal-input";
+    for (const [v, t] of opts) { const o = document.createElement("option"); o.value = v; o.textContent = t; if (v === val) o.selected = true; s.appendChild(o); }
+    return s;
+  };
+  const mkCheck = (label, checked) => {
+    const w = document.createElement("label"); w.className = "modal-check";
+    const c = document.createElement("input"); c.type = "checkbox"; c.checked = !!checked;
+    w.append(c, document.createTextNode(label));
+    return [w, c];
+  };
+  const modeSel = mkSelect([["replace", "Replace Text"], ["add", "Add Text"], ["format", "Format"], ["case", "Change Case"]], "replace");
+  const findI = mkInput("", "Find"), replI = mkInput("", "Replace with");
+  const [regexW, regexC] = mkCheck("Regular expression", false);
+  const [caseW, caseC] = mkCheck("Match case", false);
+  const addI = mkInput("", "Text to add");
+  const posSel = mkSelect([["after", "after name"], ["before", "before name"]], "after");
+  const tmplI = mkInput("{name} {n}", "{name} {n}");
+  const startI = mkInput("1", "1");
+  const tmplHelp = document.createElement("div"); tmplHelp.className = "modal-hint";
+  tmplHelp.textContent = "{name} the current name · {n} a number · {date} {time} {year} {month} {day} when it was made · {camera} · {kind} · {parent} its folder";
+  const caseSel = mkSelect(Object.entries(NAME_TRANSFORMS).map(([v, t]) => [v, t.title]), "titlecase");
+  const [extW, extC] = mkCheck("Change extensions too", false);
+  const rulesBox = document.createElement("div"); rulesBox.className = "rn-rules";
+  const list = document.createElement("div"); list.className = "rn-list";
+  const summary = document.createElement("div"); summary.className = "rn-summary";
+  summary.textContent = `Reading ${items.length} items…`;
+  const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
+  const cancelB = document.createElement("button"); cancelB.className = "modal-btn"; cancelB.textContent = "Cancel";
+  cancelB.addEventListener("click", () => closeModal(null));
+  const renameB = document.createElement("button"); renameB.className = "modal-btn primary"; renameB.textContent = "Rename";
+  renameB.disabled = true;
+  btns.append(cancelB, renameB);
+  card.append(mkLabel("Rename rule"), modeSel, rulesBox, extW, list, summary, btns);
+  const ctrls = [modeSel, findI, replI, regexC, caseC, addI, posSel, tmplI, startI, caseSel, extC, renameB, cancelB];
+  function showRuleControls() {
+    rulesBox.innerHTML = "";
+    const row = (...els) => { const d = document.createElement("div"); d.className = "rn-row"; d.append(...els); return d; };
+    if (modeSel.value === "replace") rulesBox.append(row(findI), row(replI), row(regexW, caseW));
+    else if (modeSel.value === "add") rulesBox.append(row(addI, posSel));
+    else if (modeSel.value === "format") rulesBox.append(row(tmplI), row(startI), tmplHelp);
+    else rulesBox.append(row(caseSel));
+    extW.style.display = modeSel.value === "format" ? "none" : "";
+  }
+  function readRule() {
+    return {
+      mode: modeSel.value,
+      find: findI.value, replacement: replI.value, useRegex: regexC.checked, matchCase: caseC.checked,
+      addition: addI.value, addAtEnd: posSel.value === "after",
+      template: tmplI.value, startNumber: startI.value, transform: caseSel.value,
+      includeExtension: extC.checked,
+    };
+  }
+  let siblings = new Map(), timer = null, lastSteps = [], lastNames = [];
+  function schedule() { clearTimeout(timer); timer = setTimeout(update, 120); }
+  function update() {
+    const applied = renameApplyRule(readRule(), items);
+    if (!applied.ok) {
+      list.innerHTML = "";
+      summary.textContent = applied.message;
+      summary.style.color = "var(--danger, #e0322a)";
+      renameB.disabled = true;
+      return;
+    }
+    const steps = renamePlanSteps(items, applied.names, siblings);
+    lastSteps = steps;
+    lastNames = applied.names;
+    const renames = steps.filter((s) => s.status === "rename");
+    const excluded = steps.filter((s) => s.status !== "rename" && s.reason !== "unchanged");
+    list.innerHTML = "";
+    const cap = 300;
+    steps.slice(0, cap).forEach((s) => {
+      const row = document.createElement("div");
+      row.className = "rn-item" + (s.status === "rename" ? "" : " excluded");
+      const old = document.createElement("span"); old.className = "rn-old"; old.textContent = items[s.index].name; old.title = items[s.index].name;
+      const arrow = document.createElement("span"); arrow.className = "rn-arrow"; arrow.textContent = "→";
+      const nw = document.createElement("span"); nw.className = "rn-new"; nw.textContent = applied.names[s.index]; nw.title = applied.names[s.index];
+      row.append(old, arrow, nw);
+      if (s.status !== "rename" && s.reason !== "unchanged") {
+        const why = document.createElement("span"); why.className = "rn-why"; why.textContent = s.reason;
+        row.appendChild(why);
+      }
+      list.appendChild(row);
+    });
+    if (steps.length > cap) {
+      const more = document.createElement("div"); more.className = "rn-more";
+      more.textContent = `+${steps.length - cap} more`;
+      list.appendChild(more);
+    }
+    const parts = [renames.length === 0 ? "No names change" : `${renames.length} item${renames.length === 1 ? "" : "s"} will be renamed`];
+    if (excluded.length) parts.push(`${excluded.length} can’t be renamed`);
+    summary.textContent = parts.join(" · ");
+    summary.style.color = excluded.length ? "var(--warning, #b7791f)" : "";
+    renameB.disabled = renames.length === 0;
+  }
+  renameB.addEventListener("click", async () => {
+    const pairs = lastSteps.filter((s) => s.status === "rename").map((s) => [items[s.index].path, lastNames[s.index]]);
+    if (!pairs.length) return;
+    ctrls.forEach((c) => { c.disabled = true; });
+    summary.textContent = "Renaming…";
+    try {
+      const landed = await invoke("batch_rename", { items: pairs });
+      closeModal(true);
+      await loadCurrent();
+      S.selection = new Set(landed);
+      renderAll(); renderInspector();
+      toast(`Renamed ${landed.length} item${landed.length === 1 ? "" : "s"} — undo in Transfers → Undo Last.`);
+    } catch (e) {
+      toast(String(e), true);
+      ctrls.forEach((c) => { c.disabled = false; });
+      update();
+    }
+  });
+  for (const el of [findI, replI, addI, tmplI, startI]) {
+    el.addEventListener("input", () => {
+      if (el === startI) {
+        const digits = startI.value.replace(/[^0-9]/g, "").slice(0, 6);
+        if (digits !== startI.value) startI.value = digits;
+      }
+      schedule();
+    });
+    el.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !renameB.disabled) { ev.preventDefault(); renameB.click(); } });
+  }
+  for (const el of [modeSel, posSel, caseSel]) el.addEventListener("change", () => { showRuleControls(); schedule(); });
+  for (const el of [regexC, caseC, extC]) el.addEventListener("change", schedule);
+  showRuleControls();
+  setTimeout(() => findI.focus(), 30);
+  // Sibling snapshot (hidden names occupy names too), minus batch members.
+  for (const p of [...new Set(items.map((e) => e.parent))]) {
+    try {
+      const kids = await invoke("list_dir", { path: p, includeHidden: true });
+      siblings.set(ddNorm(p), new Set(kids.map((k) => k.name.toLowerCase())));
+    } catch (e) { siblings.set(ddNorm(p), new Set()); }
+  }
+  for (const e of items) {
+    const s = siblings.get(ddNorm(e.parent));
+    if (s) s.delete(e.name.toLowerCase());
+  }
+  if (!modalOpen) return;
+  update();
+}
+
+/* ---------------- grid previews (IMP-050; upstream GridData/GridSearch/Delimited/SQLite/Workbook) ----------------
+   One grid for CSV/SQLite/XLSX/ODS: numeric-aware stable sort, find with
+   match navigation, rectangular copy as TSV, paging. Values from Rust:
+   {t:"text",v} | {t:"null"} | {t:"blob",n}. */
+// GridNumber port: currency, percent, grouping, exponent, comma/dot locale.
+function gridParseNumber(value) {
+  if (new TextEncoder().encode(value).length > 128) return null;
+  let text = String(value).trim();
+  const negative = text.startsWith("-");
+  if (text.startsWith("-") || text.startsWith("+")) text = text.slice(1);
+  const first = [...text][0];
+  if (first && "$€£¥".includes(first)) text = text.slice(first.length);
+  let percent = false;
+  if (text.endsWith("%")) { percent = true; text = text.slice(0, -1); }
+  text = text.replace(/ /g, "").replace(/'/g, "").replace(/_/g, "");
+  const parts = text.split(/e|E/);
+  if (parts.length > 2 || !parts.length) return null;
+  let exponent = 0;
+  if (parts.length === 2) {
+    let suffix = parts[1];
+    if (suffix.startsWith("+") || suffix.startsWith("-")) suffix = suffix.slice(1);
+    if (!suffix || !/^[0-9]+$/.test(suffix)) return null;
+    exponent = parseInt(parts[1], 10);
+    if (!Number.isSafeInteger(exponent)) return null;
+  }
+  const mantissa = gridNormalizeMantissa(parts[0]);
+  const mparts = mantissa.split(".");
+  if (mparts.length > 2 || !mparts.some((p) => p !== "") || !mparts.every((p) => /^[0-9]*$/.test(p))) return null;
+  const raw = mparts.join("").replace(/^0+/, "");
+  if (!raw) return { negative: false, digits: [], magnitude: 0 };
+  const fraction = mparts.length === 2 ? mparts[1].length : 0;
+  const magnitude = exponent - fraction - (percent ? 2 : 0) + raw.length;
+  if (!Number.isSafeInteger(magnitude)) return null;
+  return { negative, digits: [...raw].map(Number), magnitude };
+}
+function gridNormalizeMantissa(m) {
+  if (!m.includes(",")) return m;
+  const dot = m.lastIndexOf("."), comma = m.lastIndexOf(",");
+  if (dot >= 0 && comma >= 0) {
+    return dot > comma ? m.replace(/,/g, "") : m.replace(/\./g, "").replace(/,/g, ".");
+  }
+  const groups = m.split(",");
+  const grouped = groups.length > 1 && groups[0] !== "" && groups.slice(1).every((g) => g.length === 3);
+  return m.replace(/,/g, grouped ? "" : ".");
+}
+function gridCompareParsed(a, b) {
+  if (a.negative !== b.negative) return a.negative ? -1 : 1;
+  const aEmpty = !a.digits.length, bEmpty = !b.digits.length;
+  if (aEmpty || bEmpty) {
+    if (aEmpty && bEmpty) return 0;
+    return a.negative ? (aEmpty ? 1 : -1) : (aEmpty ? -1 : 1);
+  }
+  if (a.magnitude !== b.magnitude) {
+    const c = a.magnitude < b.magnitude ? -1 : 1;
+    return a.negative ? -c : c;
+  }
+  const n = Math.max(a.digits.length, b.digits.length);
+  for (let i = 0; i < n; i++) {
+    const d = (a.digits[i] ?? 0) - (b.digits[i] ?? 0);
+    if (d) return a.negative ? (d > 0 ? -1 : 1) : (d > 0 ? 1 : -1);
+  }
+  return 0;
+}
+// Rank order null < number < text < blob; ties broken by original position.
+function gridCompareValues(a, b, numeric) {
+  const key = (v) => {
+    if (!v || v.t === "null") return { rank: 0 };
+    if (v.t === "blob") return { rank: 3, n: v.n || 0 };
+    const s = v.v ?? "";
+    if (numeric) {
+      const p = gridParseNumber(s);
+      if (p) return { rank: 1, p };
+    }
+    return { rank: 2, s };
+  };
+  const ka = key(a), kb = key(b);
+  if (ka.rank !== kb.rank) return ka.rank < kb.rank ? -1 : 1;
+  if (ka.rank === 1) return gridCompareParsed(ka.p, kb.p);
+  if (ka.rank === 2) return ka.s.localeCompare(kb.s, undefined, { numeric: true });
+  if (ka.rank === 3) return ka.n === kb.n ? 0 : (ka.n < kb.n ? -1 : 1);
+  return 0;
+}
+function gridSortRows(rows, col, asc, numeric) {
+  return rows.map((_, i) => i).sort((a, b) => {
+    const r = gridCompareValues(rows[a][col], rows[b][col], numeric);
+    if (r !== 0) return asc ? r : -r;
+    return a - b;
+  });
+}
+function gridDisplay(v) {
+  if (!v || v.t === "null") return "NULL";
+  if (v.t === "blob") return `BLOB ${formatSize(v.n || 0)}`;
+  return v.v ?? "";
+}
+function gridFold(s) {
+  return String(s).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+// Case+diacritic-insensitive substring over display text, in display order.
+function gridFindMatches(rows, order, ncols, query, disp) {
+  if (!query || new TextEncoder().encode(query).length > 4096) return { cells: [], truncated: false };
+  const q = gridFold(query);
+  const cells = [];
+  for (let shown = 0; shown < order.length; shown++) {
+    const row = rows[order[shown]];
+    if (!row) continue;
+    for (let c = 0; c < ncols; c++) {
+      if (!gridFold(disp(row[c])).includes(q)) continue;
+      if (cells.length >= 10000) return { cells, truncated: true };
+      cells.push([shown, c]);
+    }
+  }
+  return { cells, truncated: false };
+}
+// Selected rectangle as TSV (quotes when holding tab/newline/quote), 8MB cap.
+function gridCopyText(rows, order, rowIdx, colIdx, disp) {
+  const enc = new TextEncoder();
+  let out = "", used = 0;
+  const tooBig = "Selection is too large to copy (8 MB cap).";
+  for (let i = 0; i < rowIdx.length; i++) {
+    const row = rows[order[rowIdx[i]]];
+    if (!row) continue;
+    const parts = [];
+    for (const c of colIdx) {
+      const v = disp(row[c]);
+      const needs = /[\t\n\r"]/.test(v);
+      parts.push(needs ? '"' + v.replace(/"/g, '""') + '"' : v);
+    }
+    const line = (i > 0 ? "\n" : "") + parts.join("\t");
+    used += enc.encode(line).length;
+    if (used > 8 * 1024 * 1024) return { ok: false, message: tooBig };
+    out += line;
+  }
+  return { ok: true, text: out };
+}
+const GRID_MAX_ROWS = 500, GRID_MAX_COLS = 64;
+// Shared grid shell: toolbar (extra slot + find + copy), table, pager footer.
+// G: {columns, rows, order, sortCol, sortAsc, find, matches, matchIdx,
+//     selRows:Set, selCols:Set, anchor, note, pager:{label,canPrev,canNext,onPrev,onNext},
+//     onSort(col), toolbarExtra(el), onData (repaint hooks set by paint)}.
+function paintGrid(host, G) {
+  host.innerHTML = "";
+  host.className = "grid-wrap";
+  const bar = document.createElement("div"); bar.className = "grid-toolbar";
+  const extra = document.createElement("span"); extra.className = "grid-extra";
+  if (G.toolbarExtra) G.toolbarExtra(extra);
+  bar.appendChild(extra);
+  const findBox = document.createElement("input");
+  findBox.className = "grid-find"; findBox.placeholder = "Find"; findBox.value = G.find || "";
+  findBox.setAttribute("aria-label", "Find in grid");
+  const findCount = document.createElement("span"); findCount.className = "grid-count";
+  const copyBtn = document.createElement("button"); copyBtn.className = "modal-btn grid-copy"; copyBtn.textContent = "Copy";
+  copyBtn.title = "Copy selected cells (click + Shift-click a rectangle)";
+  bar.append(findBox, findCount, copyBtn);
+  host.appendChild(bar);
+  const scroll = document.createElement("div"); scroll.className = "grid-scroll";
+  const table = document.createElement("table"); table.className = "grid-table";
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  const corner = document.createElement("th"); corner.className = "grid-gutter"; corner.textContent = "#";
+  hr.appendChild(corner);
+  const ncols = Math.min(G.columns.length, GRID_MAX_COLS);
+  G.columns.slice(0, ncols).forEach((col, c) => {
+    const th = document.createElement("th");
+    th.className = "sortable" + (col.is_numeric ? " num" : "");
+    th.title = col.title;
+    const t = document.createElement("span"); t.textContent = col.title;
+    th.appendChild(t);
+    if (G.sortCol === c) {
+      const a = document.createElement("span"); a.className = "sort-arrow"; a.textContent = G.sortAsc ? " ▲" : " ▼";
+      th.appendChild(a);
+    }
+    th.addEventListener("click", () => G.onSort(c));
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  const shown = G.order.slice(0, GRID_MAX_ROWS);
+  shown.forEach((src, i) => {
+    const tr = document.createElement("tr");
+    const gut = document.createElement("td"); gut.className = "grid-gutter"; gut.textContent = String(i + 1);
+    tr.appendChild(gut);
+    for (let c = 0; c < ncols; c++) {
+      const v = (G.rows[src] || [])[c];
+      const td = document.createElement("td");
+      const disp = gridDisplay(v);
+      if (G.columns[c] && G.columns[c].is_numeric) td.classList.add("num");
+      if (!v || v.t === "null") td.classList.add("nullv");
+      if (v && v.t === "blob") td.classList.add("blobv");
+      if (G.selRows.has(i) && G.selCols.has(c)) td.classList.add("sel");
+      td.textContent = disp;
+      td.title = disp;
+      td.dataset.r = String(i); td.dataset.c = String(c);
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  scroll.appendChild(table);
+  host.appendChild(scroll);
+  const foot = document.createElement("div"); foot.className = "grid-foot";
+  const label = document.createElement("span"); label.textContent = G.note || "";
+  if (G.columns.length > ncols) label.textContent += (label.textContent ? " · " : "") + `First ${ncols} of ${G.columns.length} columns`;
+  if (G.order.length > shown.length) label.textContent += (label.textContent ? " · " : "") + `First ${shown.length} of ${G.order.length} rows`;
+  foot.appendChild(label);
+  if (G.pager) {
+    const pg = document.createElement("span"); pg.className = "grid-pager";
+    const prev = document.createElement("button"); prev.className = "modal-btn"; prev.textContent = "‹ Prev"; prev.disabled = !G.pager.canPrev;
+    const next = document.createElement("button"); next.className = "modal-btn"; next.textContent = "Next ›"; next.disabled = !G.pager.canNext;
+    prev.addEventListener("click", () => G.pager.onPrev());
+    next.addEventListener("click", () => G.pager.onNext());
+    pg.append(prev, next);
+    foot.appendChild(pg);
+  }
+  host.appendChild(foot);
+  paintGridFind();
+  function paintGridFind() {
+    const set = new Set(G.matches.map(([r, c]) => r + ":" + c));
+    tbody.querySelectorAll("td[data-r]").forEach((td) => {
+      td.classList.toggle("hit", set.has(td.dataset.r + ":" + td.dataset.c));
+      td.classList.remove("hit-current");
+    });
+    if (!G.find) { findCount.textContent = ""; return; }
+    findCount.textContent = G.matches.length ? `${G.matches.length} match${G.matches.length === 1 ? "" : "es"}${G.truncated ? "+" : ""}` : "No matches";
+    if (G.matchIdx >= 0 && G.matches[G.matchIdx]) {
+      const [r, c] = G.matches[G.matchIdx];
+      const td = tbody.querySelector(`td[data-r="${r}"][data-c="${c}"]`);
+      if (td) { td.classList.add("hit-current"); td.scrollIntoView({ block: "nearest" }); }
+    }
+  }
+  G._repaintFind = paintGridFind;
+  G._findInput = findBox;
+  G._tbody = tbody;
+  let findTimer = null;
+  findBox.addEventListener("input", () => {
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => {
+      G.find = findBox.value;
+      G.matches = [];
+      G.matchIdx = -1;
+      if (G.find) {
+        const m = gridFindMatches(G.rows, G.order, ncols, G.find, gridDisplay);
+        G.matches = m.cells;
+        G.truncated = m.truncated;
+        if (G.matches.length) G.matchIdx = 0;
+      }
+      paintGridFind();
+    }, 120);
+  });
+  findBox.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter" && G.matches.length) {
+      ev.preventDefault();
+      G.matchIdx = (G.matchIdx + 1) % G.matches.length;
+      paintGridFind();
+    } else if (ev.key === "Escape") { findBox.value = ""; G.find = ""; G.matches = []; G.matchIdx = -1; paintGridFind(); }
+  });
+  tbody.addEventListener("click", (ev) => {
+    const td = ev.target.closest("td[data-r]");
+    if (!td) return;
+    const r = +td.dataset.r, c = +td.dataset.c;
+    if (ev.shiftKey && G.anchor) {
+      const [ar, ac] = G.anchor;
+      G.selRows = new Set(range(Math.min(ar, r), Math.max(ar, r)));
+      G.selCols = new Set(range(Math.min(ac, c), Math.max(ac, c)));
+    } else {
+      G.anchor = [r, c];
+      G.selRows = new Set([r]);
+      G.selCols = new Set([c]);
+    }
+    tbody.querySelectorAll("td[data-r]").forEach((d) => d.classList.toggle("sel", G.selRows.has(+d.dataset.r) && G.selCols.has(+d.dataset.c)));
+  });
+  function range(a, b) { const o = []; for (let i = a; i <= b; i++) o.push(i); return o; }
+  function doCopy() {
+    let rows = [...G.selRows].sort((a, b) => a - b), cols = [...G.selCols].sort((a, b) => a - b);
+    if (!rows.length || !cols.length) {
+      rows = shown.map((_, i) => i);
+      cols = G.columns.slice(0, ncols).map((_, i) => i);
+      if (!rows.length) { toast("Nothing to copy."); return; }
+    }
+    const res = gridCopyText(G.rows, G.order, rows, cols, gridDisplay);
+    if (!res.ok) { toast(res.message, true); return; }
+    navigator.clipboard.writeText(res.text).then(() => toast(`Copied ${rows.length} row${rows.length === 1 ? "" : "s"}.`)).catch(() => toast("Could not copy.", true));
+  }
+  copyBtn.addEventListener("click", doCopy);
+  host.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "c" && document.activeElement !== findBox) { ev.preventDefault(); doCopy(); }
+  });
+}
+function gridPreviewCsv(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.textContent = "Loading table…";
+  box.style.cssText = "width:100%;text-align:left;font-size:13px";
+  wrap.appendChild(box);
+  const G = {
+    columns: [], rows: [], order: [], sortCol: -1, sortAsc: true,
+    find: "", matches: [], matchIdx: -1, selRows: new Set(), selCols: new Set(), anchor: null,
+    offset: 0, total: 0, hasMore: false, window: [],
+  };
+  async function load() {
+    box.textContent = "Loading table…";
+    try {
+      const page = await invoke("preview_delimited", { path: entry.path, offset: G.offset });
+      G.columns = page.columns;
+      G.window = page.rows;
+      G.total = page.total_rows;
+      G.hasMore = page.has_more;
+      applyOrder();
+    } catch (e) { box.textContent = String(e); }
+  }
+  function applyOrder() {
+    const slice = G.window.slice(0, GRID_MAX_ROWS);
+    G.rows = slice;
+    G.order = G.sortCol >= 0
+      ? gridSortRows(slice, G.sortCol, G.sortAsc, !!(G.columns[G.sortCol] && G.columns[G.sortCol].is_numeric))
+      : slice.map((_, i) => i);
+    G.selRows = new Set(); G.selCols = new Set(); G.anchor = null;
+    G.note = G.total ? `Rows ${G.offset + 1}–${G.offset + slice.length} of ${G.total}` : "";
+    G.pager = {
+      canPrev: G.offset > 0, canNext: G.offset + slice.length < G.total,
+      onPrev: () => { G.offset = Math.max(0, G.offset - GRID_MAX_ROWS); load(); },
+      onNext: () => { G.offset += slice.length; load(); },
+    };
+    paintGrid(box, G);
+  }
+  G.onSort = (c) => {
+    if (G.sortCol !== c) { G.sortCol = c; G.sortAsc = true; }
+    else if (G.sortAsc) G.sortAsc = false;
+    else { G.sortCol = -1; G.sortAsc = true; }
+    applyOrder();
+  };
+  load();
+  return wrap;
+}
+function gridPreviewSqlite(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.textContent = "Loading database…";
+  box.style.cssText = "width:100%;text-align:left;font-size:13px";
+  wrap.appendChild(box);
+  const G = {
+    columns: [], rows: [], order: [], sortCol: -1, sortAsc: true,
+    find: "", matches: [], matchIdx: -1, selRows: new Set(), selCols: new Set(), anchor: null,
+    tables: [], table: "", offset: 0, hasMore: false,
+  };
+  async function loadTables() {
+    try {
+      G.tables = await invoke("preview_sqlite_tables", { path: entry.path });
+      G.table = G.tables[0].name;
+      load();
+    } catch (e) { box.textContent = String(e); }
+  }
+  async function load() {
+    box.textContent = "Loading table…";
+    try {
+      const page = await invoke("preview_sqlite_rows", {
+        path: entry.path, table: G.table, offset: G.offset,
+        sortCol: G.sortCol >= 0 && G.columns[G.sortCol] ? G.columns[G.sortCol].title : null,
+        ascending: G.sortAsc,
+      });
+      G.columns = page.columns;
+      G.rows = page.rows;
+      G.order = page.rows.map((_, i) => i);
+      G.hasMore = page.has_more;
+      G.selRows = new Set(); G.selCols = new Set(); G.anchor = null;
+      G.note = `Rows ${G.offset + 1}–${G.offset + page.rows.length}${page.has_more ? " · more…" : ""}${page.warning ? " · " + page.warning : ""}`;
+      G.pager = {
+        canPrev: G.offset > 0, canNext: page.has_more,
+        onPrev: () => { G.offset = Math.max(0, G.offset - 200); load(); },
+        onNext: () => { G.offset += page.rows.length; load(); },
+      };
+      G.toolbarExtra = (el) => {
+        const sel = document.createElement("select");
+        sel.className = "grid-select";
+        sel.setAttribute("aria-label", "Table or view");
+        for (const t of G.tables) {
+          const o = document.createElement("option");
+          o.value = t.name; o.textContent = `${t.name} (${t.kind})`;
+          if (t.name === G.table) o.selected = true;
+          sel.appendChild(o);
+        }
+        sel.addEventListener("change", () => { G.table = sel.value; G.offset = 0; G.sortCol = -1; load(); });
+        el.appendChild(sel);
+      };
+      paintGrid(box, G);
+    } catch (e) { box.textContent = String(e); }
+  }
+  G.onSort = (c) => {
+    if (G.sortCol !== c) { G.sortCol = c; G.sortAsc = true; }
+    else if (G.sortAsc) G.sortAsc = false;
+    else { G.sortCol = -1; G.sortAsc = true; }
+    G.offset = 0;
+    load();
+  };
+  loadTables();
+  return wrap;
+}
+function gridPreviewWorkbook(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.textContent = "Loading workbook…";
+  box.style.cssText = "width:100%;text-align:left;font-size:13px";
+  wrap.appendChild(box);
+  const G = {
+    columns: [], rows: [], order: [], sortCol: -1, sortAsc: true,
+    find: "", matches: [], matchIdx: -1, selRows: new Set(), selCols: new Set(), anchor: null,
+    sheets: [], sheet: 0, page: 0, hasMore: false,
+  };
+  async function loadSheets() {
+    try {
+      const info = await invoke("preview_workbook_sheets", { path: entry.path });
+      G.sheets = info.sheets;
+      G.sheet = 0;
+      load();
+    } catch (e) { box.textContent = String(e); }
+  }
+  async function load() {
+    box.textContent = "Loading worksheet…";
+    try {
+      const data = await invoke("preview_workbook_page", { path: entry.path, sheet: G.sheet, page: G.page });
+      G.columns = data.columns;
+      G.rows = data.rows;
+      G.order = G.sortCol >= 0
+        ? gridSortRows(data.rows, G.sortCol, G.sortAsc, !!(data.columns[G.sortCol] && data.columns[G.sortCol].is_numeric))
+        : data.rows.map((_, i) => i);
+      G.hasMore = data.has_more;
+      G.selRows = new Set(); G.selCols = new Set(); G.anchor = null;
+      const base = G.page * 200;
+      G.note = `Rows ${base + 1}–${base + data.rows.length}${data.has_more ? " · more…" : ""}`;
+      G.pager = {
+        canPrev: G.page > 0, canNext: data.has_more,
+        onPrev: () => { G.page--; load(); },
+        onNext: () => { G.page++; load(); },
+      };
+      G.toolbarExtra = (el) => {
+        const sel = document.createElement("select");
+        sel.className = "grid-select";
+        sel.setAttribute("aria-label", "Worksheet");
+        G.sheets.forEach((name, i) => {
+          const o = document.createElement("option");
+          o.value = String(i); o.textContent = name;
+          if (i === G.sheet) o.selected = true;
+          sel.appendChild(o);
+        });
+        sel.addEventListener("change", () => { G.sheet = +sel.value; G.page = 0; G.sortCol = -1; load(); });
+        el.appendChild(sel);
+      };
+      paintGrid(box, G);
+    } catch (e) { box.textContent = String(e); }
+  }
+  G.onSort = (c) => {
+    if (G.sortCol !== c) { G.sortCol = c; G.sortAsc = true; }
+    else if (G.sortAsc) G.sortAsc = false;
+    else { G.sortCol = -1; G.sortAsc = true; }
+    G.order = G.sortCol >= 0
+      ? gridSortRows(G.rows, G.sortCol, G.sortAsc, !!(G.columns[G.sortCol] && G.columns[G.sortCol].is_numeric))
+      : G.rows.map((_, i) => i);
+    paintGrid(box, G);
+  };
+  loadSheets();
+  return wrap;
+}
+
+/* ---------------- exotic previews (IMP-052 slice; upstream Font/Book/GeoTrack/Table previews) ----------------
+   Fonts (specimen + glyphs), EPUB/CBZ readers, subtitles + JSON-family grids,
+   and GPS track plots. Pure parsers (headless-tested); chapter HTML is
+   sanitized by an allowlist tokenizer (no DOM dependency, tested too). */
+function parseSubtitles(text) {
+  const src = String(text).replace(/^\uFEFF/, "");
+  const lines = src.split(/\r?\n/);
+  const cues = [];
+  if (/^\s*WEBVTT/i.test(lines[0] || "")) {
+    let i = 1;
+    const stamp = "(?:\\d{2}:)?\\d{2}:\\d{2}\\.\\d{3}";
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      if (!line || /^(NOTE|STYLE|REGION)\b/i.test(line)) {
+        if (/^(NOTE|STYLE|REGION)\b/i.test(line)) { while (i < lines.length && lines[i].trim()) i++; }
+        i++;
+        continue;
+      }
+      let m = line.match(new RegExp(`^(${stamp})\\s+-->\\s+(${stamp})(.*)$`));
+      if (!m) {
+        // Optional cue identifier line: the timing is on the next line.
+        i++;
+        const t2 = (lines[i] || "").trim();
+        m = t2.match(new RegExp(`^(${stamp})\\s+-->\\s+(${stamp})(.*)$`));
+        if (!m) continue;
+      }
+      i++;
+      const body = [];
+      while (i < lines.length && lines[i].trim()) { body.push(lines[i]); i++; }
+      cues.push({ start: m[1], end: m[2], text: body.join("\n").replace(/<[^>]*>/g, "") });
+    }
+    return { format: "WebVTT", cues };
+  }
+  // SubRip: index, timerange with comma millis, text, blank line.
+  const blocks = src.split(/\r?\n\r?\n/);
+  for (const b of blocks) {
+    const nonEmpty = b.split(/\r?\n/);
+    if (nonEmpty.length < 2) continue;
+    let tline = nonEmpty[0].trim(), ti = 0;
+    if (!tline.includes("-->")) { tline = (nonEmpty[1] || "").trim(); ti = 1; }
+    const m = tline.match(/(\d{2}:\d{2}:\d{2}[,.]\d{3})\s+-->\s+(\d{2}:\d{2}:\d{2}[,.]\d{3})/);
+    if (!m) continue;
+    const body = nonEmpty.slice(ti + 1).join("\n").replace(/<[^>]*>/g, "").trim();
+    cues.push({ start: m[1].replace(",", "."), end: m[2].replace(",", "."), text: body });
+  }
+  return { format: "SubRip", cues };
+}
+function subsToGrid(cues) {
+  return {
+    columns: [{ title: "#", is_numeric: true }, { title: "Start", is_numeric: false }, { title: "End", is_numeric: false }, { title: "Text", is_numeric: false }],
+    rows: cues.map((c, i) => [{ t: "text", v: String(i + 1) }, { t: "text", v: c.start }, { t: "text", v: c.end }, { t: "text", v: c.text }]),
+  };
+}
+function jsonValueCell(v) {
+  if (v === null || v === undefined) return { t: "null" };
+  if (typeof v === "object") return { t: "text", v: JSON.stringify(v) };
+  return { t: "text", v: String(v) };
+}
+function objectsToGrid(objs, colCap) {
+  const cols = [];
+  const seen = new Set();
+  for (const o of objs) {
+    for (const k of Object.keys(o)) {
+      if (!seen.has(k) && cols.length < (colCap || 256)) { seen.add(k); cols.push(k); }
+    }
+  }
+  return {
+    columns: cols.map((title) => ({ title, is_numeric: false })),
+    rows: objs.map((o) => cols.map((k) => jsonValueCell(o[k]))),
+  };
+}
+function parseJsonLines(text, cap) {
+  const rows = [];
+  let skipped = 0;
+  for (const line of String(text).split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const v = JSON.parse(t);
+      if (v && typeof v === "object" && !Array.isArray(v)) rows.push(v);
+      else rows.push({ value: v });
+    } catch (e) { skipped++; }
+    if (rows.length >= (cap || 5000)) break;
+  }
+  return { grid: objectsToGrid(rows), parsed: rows.length, skipped };
+}
+function parseHarEntries(text) {
+  const v = JSON.parse(String(text));
+  const entries = (v && v.log && v.log.entries) || [];
+  return entries.map((e) => ({
+    method: (e.request && e.request.method) || "",
+    url: (e.request && e.request.url) || "",
+    status: e.response && e.response.status != null ? String(e.response.status) : "",
+    time: e.time != null ? String(Math.round(e.time)) + " ms" : "",
+    size: e.response && e.response.content && e.response.content.size != null && e.response.content.size >= 0 ? String(e.response.content.size) : "",
+  }));
+}
+function parseXcstrings(text) {
+  const v = JSON.parse(String(text));
+  const strings = (v && v.strings) || {};
+  return Object.keys(strings).map((k) => {
+    const e = strings[k] || {};
+    const locs = e.localizations || {};
+    return { key: k, comment: e.comment || "", locales: String(Object.keys(locs).length) };
+  });
+}
+// Haversine meters between lon/lat pairs.
+function trackStats(points) {
+  const R = 6371000;
+  const rad = (d) => (d * Math.PI) / 180;
+  let meters = 0, gain = 0, loss = 0;
+  let minLon = Infinity, maxLon = -Infinity, minLat = Infinity, maxLat = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.lon < minLon) minLon = p.lon;
+    if (p.lon > maxLon) maxLon = p.lon;
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (i > 0) {
+      const q = points[i - 1];
+      const a = Math.sin(rad(p.lat - q.lat) / 2) ** 2 + Math.cos(rad(q.lat)) * Math.cos(rad(p.lat)) * Math.sin(rad(p.lon - q.lon) / 2) ** 2;
+      meters += 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+      if (p.ele != null && q.ele != null) {
+        const d = p.ele - q.ele;
+        if (d > 0) gain += d; else loss -= d;
+      }
+    }
+  }
+  return { count: points.length, meters, gain, loss, bounds: points.length ? { minLon, maxLon, minLat, maxLat } : null };
+}
+function trackProject(points, w, h, pad) {
+  if (!points.length) return [];
+  let minLon = Infinity, maxLon = -Infinity, minLat = Infinity, maxLat = -Infinity;
+  for (const p of points) {
+    if (p.lon < minLon) minLon = p.lon;
+    if (p.lon > maxLon) maxLon = p.lon;
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+  }
+  const spanLon = Math.max(1e-9, maxLon - minLon), spanLat = Math.max(1e-9, maxLat - minLat);
+  const iw = w - pad * 2, ih = h - pad * 2;
+  const s = Math.min(iw / spanLon, ih / spanLat);
+  const ox = (w - spanLon * s) / 2, oy = (h - spanLat * s) / 2;
+  return points.map((p) => [ox + (p.lon - minLon) * s, oy + (maxLat - p.lat) * s]);
+}
+function formatTrackDist(meters) {
+  if (meters >= 1000) {
+    const v = meters / 1000;
+    return (Math.round(v * 100) / 100) + " km";
+  }
+  return Math.round(meters) + " m";
+}
+// Allowlist HTML sanitizer for book chapters (pure tokenizer): keeps text
+// structure, drops scripts/styles/forms/media, keeps only #fragment links,
+// replaces images with their alt text. Never throws.
+const BOOK_KEEP_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre", "code", "em", "strong", "b", "i", "u", "s", "sub", "sup", "br", "hr", "table", "thead", "tbody", "tr", "th", "td", "div", "span", "section", "article", "header", "footer", "a"]);
+const BOOK_VOID = new Set(["br", "hr", "img"]);
+function bookDecodeEntities(s) {
+  return String(s)
+    .replace(/&(amp|lt|gt|quot|apos);/g, (m, n) => ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }[n]))
+    .replace(/&#(\d+);/g, (m, n) => { const c = parseInt(n, 10); return Number.isSafeInteger(c) && c > 0 && c < 0x110000 ? String.fromCodePoint(c) : m; })
+    .replace(/&#x([0-9a-fA-F]+);/g, (m, n) => { const c = parseInt(n, 16); return Number.isSafeInteger(c) && c > 0 && c < 0x110000 ? String.fromCodePoint(c) : m; });
+}
+function sanitizeBookHtml(html) {
+  const src = String(html || "");
+  let out = "";
+  const stack = [];
+  let i = 0;
+  const skipContent = () => stack.some((t) => t === "script" || t === "style");
+  while (i < src.length) {
+    if (src[i] === "<") {
+      if (src.startsWith("<!--", i)) {
+        const end = src.indexOf("-->", i + 4);
+        i = end < 0 ? src.length : end + 3;
+        continue;
+      }
+      const end = src.indexOf(">", i + 1);
+      if (end < 0) { out += esc("<"); i++; continue; }
+      const raw = src.slice(i + 1, end).trim();
+      const closing = raw.startsWith("/");
+      const selfClose = raw.endsWith("/");
+      const first = (closing ? raw.slice(1) : raw).trim().split(/\s+/)[0].toLowerCase();
+      if (closing) {
+        if (BOOK_KEEP_TAGS.has(first) && !BOOK_VOID.has(first)) {
+          while (stack.length && stack[stack.length - 1] !== first) stack.pop();
+          if (stack.length) { stack.pop(); out += `</${first}>`; }
+        }
+      } else if (first === "script" || first === "style") {
+        stack.push(first);
+      } else if (first === "img") {
+        const alt = (raw.match(/alt\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i) || [])[1] || "";
+        const clean = alt.replace(/^["']|["']$/g, "").slice(0, 120);
+        out += `<span class="book-img">[image${clean ? ": " + esc(bookDecodeEntities(clean)) : ""}]</span>`;
+      } else if (BOOK_KEEP_TAGS.has(first)) {
+        if (first === "a") {
+          const href = (raw.match(/href\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i) || [])[1] || "";
+          const clean = href.replace(/^["']|["']$/g, "");
+          out += clean.startsWith("#") ? `<a href="${esc(clean)}">` : "<a>";
+        } else {
+          out += `<${first}>`;
+        }
+        if (!BOOK_VOID.has(first) && !selfClose) stack.push(first);
+      }
+      i = end + 1;
+      continue;
+    }
+    const next = src.indexOf("<", i);
+    const chunk = next < 0 ? src.slice(i) : src.slice(i, next);
+    if (!skipContent()) out += esc(bookDecodeEntities(chunk));
+    i = next < 0 ? src.length : next;
+  }
+  while (stack.length) {
+    const t = stack.pop();
+    if (BOOK_KEEP_TAGS.has(t) && !BOOK_VOID.has(t)) out += `</${t}>`;
+  }
+  return out;
+}
+let pvFontFace = null, pvFontSeq = 0;
+function previewFont(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.className = "font-prev";
+  box.textContent = "Loading font…";
+  wrap.appendChild(box);
+  invoke("preview_font", { path: entry.path }).then((info) => {
+    box.innerHTML = "";
+    let facePick = null;
+    if (info.faces.length > 1) {
+      facePick = document.createElement("select");
+      facePick.className = "grid-select font-face-pick";
+      facePick.setAttribute("aria-label", "Font face");
+      info.faces.forEach((f, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `${idx + 1}. ${f.family || baseName(entry.path)}${f.style ? " — " + f.style : ""}`;
+        facePick.appendChild(opt);
+      });
+      box.appendChild(facePick);
+    }
+    const meta = document.createElement("div"); meta.className = "font-meta";
+    box.appendChild(meta);
+    const sample = document.createElement("input");
+    sample.className = "font-sample-input";
+    sample.value = "Ag Quick brown fox 0123";
+    sample.setAttribute("aria-label", "Sample text");
+    const size = document.createElement("input");
+    size.type = "range"; size.min = "12"; size.max = "96"; size.value = "36";
+    size.className = "font-size";
+    size.setAttribute("aria-label", "Sample size");
+    const line = document.createElement("div");
+    line.className = "font-line";
+    const paint = () => { line.style.fontSize = size.value + "px"; line.textContent = sample.value || "Ag"; };
+    sample.addEventListener("input", paint);
+    size.addEventListener("input", paint);
+    paint();
+    box.append(sample, size, line);
+    const grid = document.createElement("div"); grid.className = "font-grid";
+    const cells = [];
+    for (let cp = 0x20; cp <= 0x7e; cp++) cells.push(cp);
+    for (let cp = 0xa0; cp <= 0xff; cp++) cells.push(cp);
+    for (const cp of cells) {
+      const ch = String.fromCodePoint(cp);
+      const d = document.createElement("div");
+      d.className = "font-cell";
+      d.textContent = cp === 0xa0 ? " " : ch;
+      d.title = "U+" + cp.toString(16).toUpperCase().padStart(4, "0");
+      grid.appendChild(d);
+    }
+    box.appendChild(grid);
+    const errNote = document.createElement("div"); errNote.className = "pv-note"; errNote.hidden = true;
+    errNote.textContent = "This font file couldn’t be loaded for display.";
+    box.appendChild(errNote);
+    let loadSeq = 0;
+    async function loadFace(idx) {
+      const seq = ++loadSeq;
+      const face = info.faces[idx] || info.faces[0];
+      const bits = [info.format, face.family || baseName(entry.path)];
+      if (face.style) bits.push(face.style);
+      if (face.glyphs) bits.push(`${face.glyphs} glyphs`);
+      if (face.version) bits.push(face.version);
+      if (info.faces.length > 1) bits.push(`face ${idx + 1} of ${info.faces.length}`);
+      meta.textContent = bits.join(" · ");
+      meta.title = [face.full, face.postscript].filter(Boolean).join("\n");
+      errNote.hidden = true;
+      const fam = "pvfont" + (++pvFontSeq);
+      line.style.fontFamily = `"${fam}", sans-serif`;
+      grid.querySelectorAll(".font-cell").forEach((d) => { d.style.fontFamily = `"${fam}", sans-serif`; d.classList.remove("missing"); });
+      try {
+        let source = `url("${convertFileSrc(entry.path)}")`;
+        if (info.faces.length > 1) {
+          const b64 = await invoke("preview_font_face", { path: entry.path, index: idx });
+          if (seq !== loadSeq) return;
+          source = decodeBase64Bytes(b64).buffer;
+        }
+        const ff = new FontFace(fam, source);
+        const loaded = await ff.load();
+        if (seq !== loadSeq) return;
+        if (pvFontFace) { try { document.fonts.delete(pvFontFace); } catch (e) {} }
+        pvFontFace = loaded;
+        document.fonts.add(loaded);
+        grid.querySelectorAll(".font-cell").forEach((d) => {
+          try {
+            if (!document.fonts.check(`20px "${fam}"`, d.textContent)) d.classList.add("missing");
+          } catch (e) {}
+        });
+      } catch (e) {
+        if (seq === loadSeq) errNote.hidden = false;
+      }
+    }
+    if (facePick) facePick.addEventListener("change", () => loadFace(parseInt(facePick.value, 10) || 0));
+    loadFace(0);
+  }).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+function stripAnsi(s) { return String(s || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); }
+function nbText(v) { return Array.isArray(v) ? v.join("") : (typeof v === "string" ? v : ""); }
+function parseNotebook(text) {
+  const doc = JSON.parse(text);
+  if (!doc || typeof doc !== "object" || !Array.isArray(doc.cells)) throw new Error("Not a Jupyter notebook.");
+  const meta = doc.metadata || {};
+  const kernel = (meta.kernelspec && (meta.kernelspec.display_name || meta.kernelspec.name))
+    || (meta.language_info && meta.language_info.name) || "";
+  const cap = 200;
+  const cells = [];
+  for (const c of doc.cells.slice(0, cap)) {
+    if (!c || typeof c !== "object") continue;
+    const type = c.cell_type === "markdown" || c.cell_type === "code" ? c.cell_type : "raw";
+    const source = nbText(c.source);
+    const exec = Number.isInteger(c.execution_count) ? c.execution_count : null;
+    const outputs = [];
+    if (type === "code" && Array.isArray(c.outputs)) {
+      for (const o of c.outputs.slice(0, 24)) {
+        if (!o || typeof o !== "object") continue;
+        if (o.output_type === "stream") {
+          const t = stripAnsi(nbText(o.text));
+          if (t) outputs.push({ kind: "text", text: t });
+        } else if (o.output_type === "error") {
+          const head = [o.ename, o.evalue].filter(Boolean).join(": ");
+          const tb = Array.isArray(o.traceback) ? stripAnsi(o.traceback.join("\n")) : "";
+          outputs.push({ kind: "error", text: [head, tb].filter(Boolean).join("\n") || "Error" });
+        } else if (o.data && typeof o.data === "object") {
+          let imgMime = null;
+          for (const m of ["image/png", "image/jpeg", "image/webp", "image/gif"]) {
+            if (o.data[m]) { imgMime = m; break; }
+          }
+          if (imgMime) {
+            const b64 = nbText(o.data[imgMime]).replace(/\s+/g, "");
+            if (b64 && b64.length < 4 * 1024 * 1024) outputs.push({ kind: "image", mime: imgMime, b64 });
+          } else if (o.data["text/plain"]) {
+            const t = stripAnsi(nbText(o.data["text/plain"]));
+            if (t) outputs.push({ kind: "text", text: t });
+          }
+        }
+      }
+    }
+    cells.push({ type, source, exec, outputs });
+  }
+  return { kernel, totalCells: doc.cells.length, truncated: doc.cells.length > cap, cells };
+}
+function previewNotebook(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.className = "nb-prev";
+  box.textContent = "Loading notebook…";
+  wrap.appendChild(box);
+  const LIMIT = 4 * 1024 * 1024;
+  invoke("read_text", { path: entry.path, maxBytes: LIMIT }).then((raw) => {
+    if (raw.length >= LIMIT) throw new Error("This notebook is larger than the 4 MB preview limit.");
+    const nb = parseNotebook(raw);
+    box.innerHTML = "";
+    const head = document.createElement("div"); head.className = "nb-head";
+    const bits = ["Jupyter Notebook", `${nb.totalCells} cell${nb.totalCells === 1 ? "" : "s"}`];
+    if (nb.kernel) bits.push(nb.kernel);
+    if (nb.truncated) bits.push(`showing first ${nb.cells.length}`);
+    head.textContent = bits.join(" · ");
+    box.appendChild(head);
+    const list = document.createElement("div"); list.className = "nb-cells";
+    for (const c of nb.cells) {
+      const card = document.createElement("div"); card.className = "nb-cell";
+      if (c.type === "markdown") {
+        const md = document.createElement("div"); md.className = "pv-md";
+        md.innerHTML = renderMarkdown(c.source || "");
+        card.appendChild(md);
+      } else {
+        const tag = document.createElement("div"); tag.className = "nb-tag";
+        tag.textContent = c.type === "code" ? `In [${c.exec == null ? " " : c.exec}]:` : "Raw";
+        const pre = document.createElement("pre"); pre.className = "nb-code";
+        pre.textContent = c.source || "(empty)";
+        card.append(tag, pre);
+        if (c.outputs.length) {
+          const outWrap = document.createElement("div"); outWrap.className = "nb-out";
+          for (const o of c.outputs) {
+            if (o.kind === "image") {
+              const img = document.createElement("img");
+              img.alt = "Notebook output";
+              img.src = `data:${o.mime};base64,${o.b64}`;
+              outWrap.appendChild(img);
+            } else {
+              const op = document.createElement("pre");
+              if (o.kind === "error") op.className = "nb-err";
+              op.textContent = o.text.length > 8192 ? o.text.slice(0, 8192) + "\n… (output truncated)" : o.text;
+              outWrap.appendChild(op);
+            }
+          }
+          card.appendChild(outWrap);
+        }
+      }
+      list.appendChild(card);
+    }
+    box.appendChild(list);
+  }).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+function previewEpub(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.className = "book-prev";
+  box.textContent = "Loading book…";
+  wrap.appendChild(box);
+  invoke("preview_epub", { path: entry.path }).then((book) => {
+    box.innerHTML = "";
+    const head = document.createElement("div"); head.className = "book-head";
+    if (book.cover) {
+      const img = document.createElement("img");
+      img.className = "book-cover";
+      img.alt = "Cover";
+      img.src = `data:${book.cover.mime};base64,${book.cover.b64}`;
+      head.appendChild(img);
+    }
+    const tt = document.createElement("div"); tt.className = "book-title"; tt.textContent = book.title;
+    head.appendChild(tt);
+    if (book.creator) { const cr = document.createElement("div"); cr.className = "book-creator"; cr.textContent = book.creator; head.appendChild(cr); }
+    box.appendChild(head);
+    const sel = document.createElement("select");
+    sel.className = "grid-select book-chapters";
+    sel.setAttribute("aria-label", "Chapter");
+    book.chapters.forEach((ch, i) => {
+      const o = document.createElement("option");
+      o.value = String(i); o.textContent = ch.label;
+      sel.appendChild(o);
+    });
+    const body = document.createElement("div"); body.className = "book-chapter";
+    const show = (i) => { body.innerHTML = sanitizeBookHtml(book.chapters[i].html) || "<p>(empty chapter)</p>"; };
+    sel.addEventListener("change", () => show(+sel.value));
+    box.append(sel, body);
+    show(0);
+    if (book.truncated) { const n = document.createElement("div"); n.className = "pv-note"; n.textContent = "Long book — preview truncated."; box.appendChild(n); }
+  }).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+function previewComic(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.className = "comic-prev";
+  box.textContent = "Loading comic…";
+  wrap.appendChild(box);
+  const cache = new Map();
+  const st = { pages: [], idx: 0 };
+  invoke("preview_comic_info", { path: entry.path }).then((info) => {
+    st.pages = info.pages;
+    box.innerHTML = "";
+    const img = document.createElement("img");
+    img.className = "comic-page";
+    img.alt = "Comic page";
+    const bar = document.createElement("div"); bar.className = "grid-foot";
+    const label = document.createElement("span");
+    const pg = document.createElement("span"); pg.className = "grid-pager";
+    const prev = document.createElement("button"); prev.className = "modal-btn"; prev.textContent = "‹ Prev";
+    const next = document.createElement("button"); next.className = "modal-btn"; next.textContent = "Next ›";
+    pg.append(prev, next);
+    bar.append(label, pg);
+    box.append(img, bar);
+    async function show(i) {
+      st.idx = Math.max(0, Math.min(st.pages.length - 1, i));
+      label.textContent = `Page ${st.idx + 1} of ${st.pages.length}`;
+      prev.disabled = st.idx === 0;
+      next.disabled = st.idx === st.pages.length - 1;
+      img.alt = st.pages[st.idx];
+      const showPage = (uri) => { img.src = uri; };
+      if (cache.has(st.idx)) { showPage(cache.get(st.idx)); }
+      else {
+        img.removeAttribute("src");
+        try {
+          const page = await invoke("preview_comic_page", { path: entry.path, index: st.idx });
+          const uri = `data:${page.mime};base64,${page.b64}`;
+          cache.set(st.idx, uri);
+          if (st.idx === page.index) showPage(uri);
+        } catch (e) { label.textContent = String(e); return; }
+      }
+      const nx = st.idx + 1;
+      if (nx < st.pages.length && !cache.has(nx)) {
+        invoke("preview_comic_page", { path: entry.path, index: nx })
+          .then((page) => cache.set(nx, `data:${page.mime};base64,${page.b64}`))
+          .catch(() => {});
+      }
+    }
+    prev.addEventListener("click", () => show(st.idx - 1));
+    next.addEventListener("click", () => show(st.idx + 1));
+    img.addEventListener("click", () => show(st.idx + 1));
+    show(0);
+  }).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+function gridPreviewStatic(entry, wrap, note, build) {
+  const box = document.createElement("div");
+  box.textContent = "Loading…";
+  box.style.cssText = "width:100%;text-align:left;font-size:13px";
+  wrap.appendChild(box);
+  const G = {
+    columns: [], rows: [], order: [], sortCol: -1, sortAsc: true,
+    find: "", matches: [], matchIdx: -1, selRows: new Set(), selCols: new Set(), anchor: null,
+    note: "", pager: null,
+  };
+  G.onSort = (c) => {
+    if (G.sortCol !== c) { G.sortCol = c; G.sortAsc = true; }
+    else if (G.sortAsc) G.sortAsc = false;
+    else { G.sortCol = -1; G.sortAsc = true; }
+    G.order = G.sortCol >= 0
+      ? gridSortRows(G.rows, G.sortCol, G.sortAsc, !!(G.columns[G.sortCol] && G.columns[G.sortCol].is_numeric))
+      : G.rows.map((_, i) => i);
+    paintGrid(box, G);
+  };
+  build(box, G).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+function previewSubs(entry, wrap, note) {
+  return gridPreviewStatic(entry, wrap, note, async (box, G) => {
+    const text = await invoke("read_text", { path: entry.path, maxBytes: 262144 });
+    const sub = parseSubtitles(text || "");
+    if (!sub.cues.length) { box.textContent = "No subtitle cues found."; return; }
+    const grid = subsToGrid(sub.cues);
+    G.columns = grid.columns;
+    G.rows = grid.rows;
+    G.order = grid.rows.map((_, i) => i);
+    G.note = `${sub.cues.length} cues · ${sub.format}`;
+    paintGrid(box, G);
+  });
+}
+function previewJsonLines(entry, wrap, note, ext) {
+  return gridPreviewStatic(entry, wrap, note, async (box, G) => {
+    const text = await invoke("read_text", { path: entry.path, maxBytes: 262144 });
+    const cut = (text || "").length >= 262144;
+    let grid, noteBits = [];
+    if (ext === "har") {
+      let rows;
+      try { rows = parseHarEntries(text || ""); } catch (e) { box.textContent = "This HAR file can’t be read."; return; }
+      if (!rows.length) { box.textContent = "No HTTP entries found."; return; }
+      grid = objectsToGrid(rows);
+      noteBits.push(`${rows.length} requests`);
+    } else if (ext === "xcstrings") {
+      let rows;
+      try { rows = parseXcstrings(text || ""); } catch (e) { box.textContent = "This strings catalog can’t be read."; return; }
+      if (!rows.length) { box.textContent = "No strings found."; return; }
+      grid = objectsToGrid(rows);
+      noteBits.push(`${rows.length} strings`);
+    } else {
+      const parsed = parseJsonLines(text || "");
+      if (!parsed.grid.rows.length) { box.textContent = parsed.skipped ? "No valid JSON rows found." : "No rows found."; return; }
+      grid = parsed.grid;
+      noteBits.push(`${parsed.parsed} rows`);
+      if (parsed.skipped) noteBits.push(`${parsed.skipped} skipped`);
+    }
+    if (cut) noteBits.push("truncated");
+    G.columns = grid.columns;
+    G.rows = grid.rows;
+    G.order = grid.rows.map((_, i) => i);
+    G.note = noteBits.join(" · ");
+    paintGrid(box, G);
+  });
+}
+function previewTrack(entry, wrap, note) {
+  const box = document.createElement("div");
+  box.className = "track-prev";
+  box.textContent = "Loading track…";
+  wrap.appendChild(box);
+  invoke("preview_track", { path: entry.path }).then((track) => {
+    box.innerHTML = "";
+    const st = trackStats(track.points);
+    const head = document.createElement("div"); head.className = "track-head";
+    const bits = [track.format];
+    if (track.name) bits.push(track.name);
+    if (st.meters > 0) bits.push(formatTrackDist(st.meters));
+    if (st.gain > 0) bits.push("+" + Math.round(st.gain) + " m");
+    bits.push(`${st.count} points`);
+    if (track.truncated) bits.push("thinned");
+    head.textContent = bits.join(" · ");
+    box.appendChild(head);
+    const NS = "http://www.w3.org/2000/svg";
+    const W = 100, H = 46;
+    const pts = trackProject(track.points, W, H, 4);
+    const map = document.createElementNS(NS, "svg");
+    map.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    map.setAttribute("class", "track-map");
+    map.setAttribute("role", "img");
+    map.setAttribute("aria-label", "Route plot");
+    const line = document.createElementNS(NS, "polyline");
+    line.setAttribute("points", pts.map((p) => p.map((n) => n.toFixed(2)).join(",")).join(" "));
+    line.setAttribute("class", "track-route");
+    map.appendChild(line);
+    if (pts.length) {
+      const dot = (p, cls) => {
+        const c = document.createElementNS(NS, "circle");
+        c.setAttribute("cx", p[0].toFixed(2)); c.setAttribute("cy", p[1].toFixed(2));
+        c.setAttribute("r", "1.6"); c.setAttribute("class", cls);
+        map.appendChild(c);
+      };
+      dot(pts[0], "track-start");
+      dot(pts[pts.length - 1], "track-end");
+    }
+    box.appendChild(map);
+    const eles = track.points.map((p) => p.ele).filter((e) => e != null);
+    if (eles.length >= 2) {
+      const EW = 100, EH = 22;
+      const lo = Math.min(...eles), hi = Math.max(...eles), span = Math.max(1e-9, hi - lo);
+      const chart = document.createElementNS(NS, "svg");
+      chart.setAttribute("viewBox", `0 0 ${EW} ${EH}`);
+      chart.setAttribute("class", "track-ele");
+      chart.setAttribute("role", "img");
+      chart.setAttribute("aria-label", "Elevation profile");
+      const epts = eles.map((e, i) => [
+        4 + (eles.length === 1 ? 0 : (i / (eles.length - 1)) * (EW - 8)),
+        3 + (1 - (e - lo) / span) * (EH - 6),
+      ]);
+      const area = document.createElementNS(NS, "polygon");
+      area.setAttribute("points", `4,${EH - 2} ` + epts.map((p) => p.map((n) => n.toFixed(2)).join(",")).join(" ") + ` ${EW - 4},${EH - 2}`);
+      area.setAttribute("class", "track-area");
+      const eline = document.createElementNS(NS, "polyline");
+      eline.setAttribute("points", epts.map((p) => p.map((n) => n.toFixed(2)).join(",")).join(" "));
+      eline.setAttribute("class", "track-eline");
+      chart.append(area, eline);
+      const lab = document.createElement("div"); lab.className = "track-elab";
+      lab.textContent = `${Math.round(lo)}–${Math.round(hi)} m`;
+      box.append(chart, lab);
+    }
+  }).catch((e) => { box.textContent = String(e); });
+  return wrap;
+}
+
+/* ---------------- remote servers (IMP-054: FTP/FTPS + SFTP browsing) ----------------
+   Remote folders live at ftp:// or sftp:// URLs (<scheme>://<server-id>/<abs path>)
+   so tabs, history, panes and selection flow through the existing string plumbing.
+   Profiles (no secrets) persist in Rust; passwords stay in the OS vault. */
+function isRemotePath(p) {
+  return typeof p === "string" && (p.startsWith("ftp://") || p.startsWith("sftp://"));
+}
+function parseRemoteUrl(url) {
+  if (typeof url !== "string") return null;
+  let scheme = null, rest = "";
+  if (url.startsWith("ftp://")) { scheme = "ftp"; rest = url.slice(6); }
+  else if (url.startsWith("sftp://")) { scheme = "sftp"; rest = url.slice(7); }
+  else return null;
+  if (!rest) return null;
+  const i = rest.indexOf("/");
+  if (i < 0) return { scheme, id: rest, path: "/" };
+  if (!rest.slice(0, i)) return null;
+  return { scheme, id: rest.slice(0, i), path: rest.slice(i) || "/" };
+}
+function serverKind(id) { const s = serverById(id); return s && s.kind === "sftp" ? "sftp" : "ftp"; }
+function jumpFieldText(ed) {
+  const jumps = (ed && ed.jumps) || [];
+  return jumps.map((j) => {
+    if (!j || !j.host) return "";
+    const host = j.host.includes(":") ? `[${j.host}]` : j.host;
+    return `${j.user ? j.user + "@" : ""}${host}${j.port ? ":" + j.port : ""}`;
+  }).filter(Boolean).join(", ");
+}
+function remoteUrl(id, path, scheme) {
+  const p = path.startsWith("/") ? path : "/" + path;
+  return `${scheme || serverKind(id)}://${id}${p}`;
+}
+function remoteParent(url) {
+  const r = parseRemoteUrl(url);
+  if (!r || r.path === "/") return null;
+  const i = r.path.lastIndexOf("/");
+  return remoteUrl(r.id, i <= 0 ? "/" : r.path.slice(0, i), r.scheme);
+}
+function remoteJoin(url, name) {
+  const r = parseRemoteUrl(url);
+  if (!r) return url;
+  return remoteUrl(r.id, (r.path === "/" ? "" : r.path) + "/" + name, r.scheme);
+}
+function buildRemoteCrumbs(url, serverName) {
+  const r = parseRemoteUrl(url);
+  if (!r) return [];
+  const crumbs = [{ label: serverName || "Server", path: remoteUrl(r.id, "/", r.scheme) }];
+  let cur = "";
+  for (const seg of r.path.split("/").filter(Boolean)) {
+    cur += "/" + seg;
+    crumbs.push({ label: seg, path: remoteUrl(r.id, cur, r.scheme) });
+  }
+  return crumbs;
+}
+function serverById(id) { return (S.servers || []).find((s) => s.id === id) || null; }
+function serverName(id) { const s = serverById(id); return s ? s.name : "Server"; }
+function remoteEntryToEntry(re) {
+  return {
+    name: re.name, path: re.path, is_dir: !!re.is_dir, is_symlink: !!re.is_symlink,
+    size: re.size == null ? null : re.size, modified_ms: re.modified_ms == null ? null : re.modified_ms,
+    created_ms: null, extension: re.extension || null, child_count: null,
+  };
+}
+async function listDirAny(path, includeHidden) {
+  if (!isRemotePath(path)) return invoke("list_dir", { path, includeHidden });
+  const r = parseRemoteUrl(path);
+  if (!r) throw new Error("That server address isn’t valid.");
+  const items = await invoke("list_remote", { serverId: r.id, path: r.path });
+  const entries = items.map(remoteEntryToEntry);
+  return includeHidden ? entries : entries.filter((e) => !e.name.startsWith("."));
+}
+async function refreshServers() {
+  try {
+    S.servers = await invoke("list_servers");
+  } catch (e) { S.servers = []; }
+  renderSidebar();
+}
+async function connectServerModal(existing) {
+  if (modalOpen) return;
+  const ed = existing || {};
+  const card = modalShell(ed.id ? "Edit Server" : "Connect to Server");
+  const mkLabel = (t) => { const l = document.createElement("label"); l.className = "modal-label"; l.textContent = t; return l; };
+  const mkInput = (val, ph, type) => {
+    const s = document.createElement("input");
+    s.className = "modal-input"; s.value = val || ""; s.placeholder = ph || "";
+    if (type) s.type = type;
+    s.spellcheck = false; s.autocomplete = "off";
+    return s;
+  };
+  const nameI = mkInput(ed.name || "", "Office server");
+  const protoSel = document.createElement("select"); protoSel.className = "modal-input";
+  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"]]) {
+    const o = document.createElement("option"); o.value = v; o.textContent = t;
+    if ((ed.kind || "ftp") === v) o.selected = true;
+    protoSel.appendChild(o);
+  }
+  const addrI = mkInput(ed.host || "", "ftp.example.com or ftp://user@host:21/path");
+  addrI.setAttribute("list", "ssh-alias-list");
+  const aliasList = document.createElement("datalist"); aliasList.id = "ssh-alias-list";
+  try {
+    const aliases = await invoke("list_ssh_config_hosts");
+    for (const a of (aliases || []).slice(0, 50)) {
+      const o = document.createElement("option"); o.value = a; aliasList.appendChild(o);
+    }
+  } catch (e) { /* suggestions are best-effort */ }
+  const fillB = document.createElement("button");
+  fillB.className = "modal-btn"; fillB.textContent = "Fill from ~/.ssh/config"; fillB.style.marginTop = "8px";
+  fillB.addEventListener("click", async () => {
+    const alias = addrI.value.trim();
+    if (!alias) { toast("Type an SSH alias first.", true); return; }
+    fillB.disabled = true;
+    try {
+      const hit = await invoke("lookup_ssh_config_host", { alias });
+      addrI.value = hit.port ? `${hit.host}:${hit.port}` : hit.host;
+      if (hit.user) userI.value = hit.user;
+      if (hit.key_path) keyI.value = hit.key_path;
+      toast(`Filled “${alias}” from ~/.ssh/config.`);
+    } catch (e) { toast(String(e), true); }
+    fillB.disabled = false;
+  });
+  const protLabel = mkLabel("Protection");
+  const protSel = document.createElement("select"); protSel.className = "modal-input";
+  for (const [v, t] of [["explicit", "FTPES — explicit TLS (port 21)"], ["implicit", "FTPS — implicit TLS (port 990)"], ["plain", "FTP — unencrypted (port 21)"]]) {
+    const o = document.createElement("option"); o.value = v; o.textContent = t;
+    if ((ed.protection || "explicit") === v) o.selected = true;
+    protSel.appendChild(o);
+  }
+  const plainWarn = document.createElement("div"); plainWarn.className = "modal-hint modal-warn";
+  plainWarn.textContent = "Plain FTP sends your password unencrypted and is read-only here (browse/download only). Use it only on networks you trust.";
+  const keyLabel = mkLabel("Key file (optional — blank = password login)");
+  const keyI = mkInput((ed.key_path == null ? "" : ed.key_path), "~/.ssh/id_ed25519");
+  const keyPassLabel = mkLabel("Key passphrase (only if the key needs one)");
+  const keyPassI = mkInput("", ed.id ? "(unchanged — type to replace)" : "Key passphrase");
+  keyPassI.type = "password";
+  const agentWrap = document.createElement("label"); agentWrap.className = "modal-check";
+  const agentI = document.createElement("input"); agentI.type = "checkbox"; agentI.checked = ed.agent !== false;
+  agentWrap.append(agentI, document.createTextNode(" Use SSH agent keys when available")); agentWrap.style.marginTop = "10px";
+  const jumpLabel = mkLabel("Jump hosts (optional — comma-separated)");
+  const jumpI = mkInput(jumpFieldText(ed), "user@bastion:22, user@inner:2222");
+  const jumpPwWrap = document.createElement("div");
+  let jumpHopVals = [];
+  let jumpPwSeq = 0, jumpPwTimer = null, jumpHopInit = false;
+  async function renderJumpHopRows() {
+    const seq = ++jumpPwSeq;
+    const parts = jumpI.value.split(",").map((s) => s.trim()).filter(Boolean);
+    const vals = jumpHopVals;
+    const stored = (ed.jumps || []);
+    const blank = (i) => ({
+      pw: "",
+      key: (!jumpHopInit && stored[i] && stored[i].key_path) ? stored[i].key_path : "",
+      keyPw: "",
+    });
+    jumpHopVals = parts.map((_, i) => vals[i] || blank(i));
+    jumpHopInit = true;
+    const labels = [];
+    for (const text of parts) {
+      let target = `hop ${labels.length + 1}`;
+      try {
+        const j = await invoke("parse_server_address", { text, protection: "sftp" });
+        target = `${j.user ? j.user + "@" : ""}${j.host}`;
+      } catch (e) { /* generic label; errors surface on Test/Save */ }
+      if (seq !== jumpPwSeq) return;
+      labels.push(target);
+    }
+    if (seq !== jumpPwSeq) return;
+    jumpPwWrap.innerHTML = "";
+    labels.forEach((target, i) => {
+      const v = jumpHopVals[i];
+      jumpPwWrap.appendChild(mkLabel(`Password for ${target} (blank = main)`));
+      const pwI = mkInput(v.pw, ed.id ? "(unchanged — type to replace)" : "Hop password");
+      pwI.type = "password";
+      pwI.addEventListener("input", () => { v.pw = pwI.value; });
+      jumpPwWrap.appendChild(pwI);
+      jumpPwWrap.appendChild(mkLabel(`Key file for ${target} (blank = main)`));
+      const hopKeyI = mkInput(v.key, "~/.ssh/id_ed25519");
+      hopKeyI.addEventListener("input", () => { v.key = hopKeyI.value; });
+      jumpPwWrap.appendChild(hopKeyI);
+      jumpPwWrap.appendChild(mkLabel(`Key passphrase for ${target} (blank = main)`));
+      const keyPwI = mkInput(v.keyPw, ed.id ? "(unchanged — type to replace)" : "Hop key passphrase");
+      keyPwI.type = "password";
+      keyPwI.addEventListener("input", () => { v.keyPw = keyPwI.value; });
+      jumpPwWrap.appendChild(keyPwI);
+    });
+  }
+  jumpI.addEventListener("input", () => { clearTimeout(jumpPwTimer); jumpPwTimer = setTimeout(() => renderJumpHopRows(), 400); });
+  const userLabel = mkLabel("Username (blank = anonymous)");
+  const userI = mkInput((ed.user == null ? "" : ed.user), "anonymous");
+  const passI = mkInput("", ed.id ? "(unchanged — type to replace)" : "Password");
+  passI.type = "password";
+  const pathI = mkInput((ed.path == null ? "" : ed.path), "/ (start folder)");
+  const syncProto = () => {
+    const isSftp = protoSel.value === "sftp";
+    protLabel.style.display = isSftp ? "none" : "";
+    protSel.style.display = isSftp ? "none" : "";
+    plainWarn.style.display = (!isSftp && protSel.value === "plain") ? "" : "none";
+    keyLabel.style.display = isSftp ? "" : "none";
+    keyI.style.display = isSftp ? "" : "none";
+    keyPassLabel.style.display = isSftp ? "" : "none";
+    keyPassI.style.display = isSftp ? "" : "none";
+    agentWrap.style.display = isSftp ? "" : "none";
+    jumpLabel.style.display = isSftp ? "" : "none";
+    jumpI.style.display = isSftp ? "" : "none";
+    jumpPwWrap.style.display = isSftp ? "" : "none";
+    fillB.style.display = isSftp ? "" : "none";
+    if (isSftp) addrI.setAttribute("list", "ssh-alias-list");
+    else addrI.removeAttribute("list");
+    userLabel.textContent = isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
+    addrI.placeholder = isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
+  };
+  protoSel.addEventListener("change", syncProto);
+  protSel.addEventListener("change", syncProto);
+  syncProto();
+  const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
+  const cancelB = document.createElement("button"); cancelB.className = "modal-btn"; cancelB.textContent = "Cancel";
+  cancelB.addEventListener("click", () => closeModal(null));
+  const testB = document.createElement("button"); testB.className = "modal-btn"; testB.textContent = "Test";
+  const goB = document.createElement("button"); goB.className = "modal-btn primary"; goB.textContent = ed.id ? "Save" : "Connect";
+  btns.append(cancelB, testB, goB);
+  card.append(mkLabel("Name"), nameI, mkLabel("Protocol"), protoSel, mkLabel("Server address"), addrI, aliasList, fillB,
+    protLabel, protSel, plainWarn, keyLabel, keyI, keyPassLabel, keyPassI, agentWrap, jumpLabel, jumpI, jumpPwWrap,
+    userLabel, userI, mkLabel("Password"), passI, mkLabel("Start folder"), pathI, btns);
+  function readProfile() {
+    const addrText = addrI.value.trim();
+    if (!addrText) { toast("Enter a host name or URL first.", true); return null; }
+    const kind = protoSel.value === "sftp" ? "sftp" : "ftp";
+    return {
+      id: ed.id || "",
+      name: nameI.value.trim(),
+      host: addrText,
+      user: userI.value.trim() || null,
+      port: null,
+      kind,
+      protection: kind === "sftp" ? "sftp" : protSel.value,
+      path: pathI.value.trim() || null,
+      key_path: kind === "sftp" ? (keyI.value.trim() || null) : null,
+      agent: kind === "sftp" ? agentI.checked : true,
+      jump_raw: kind === "sftp" ? jumpI.value.trim() : "",
+    };
+  }
+  // The host field may hold a full URL: resolve it through Rust (one parser).
+  async function resolvedProfile() {
+    const draft = readProfile();
+    if (!draft) return null;
+    await renderJumpHopRows();
+    try {
+      const parsed = await invoke("parse_server_address", { text: draft.host, protection: draft.protection });
+      const jumps = [];
+      if (draft.jump_raw) {
+        for (const hop of draft.jump_raw.split(",")) {
+          const text = hop.trim();
+          if (!text) continue;
+          try {
+            const j = await invoke("parse_server_address", { text, protection: "sftp" });
+            jumps.push({ host: j.host, user: j.user, port: j.port });
+          } catch (e) { toast(`Jump host “${text}”: ${String(e)}`, true); return null; }
+        }
+      }
+      jumps.forEach((j, i) => {
+        const v = jumpHopVals[i] || {};
+        if ((v.key || "").trim()) j.key_path = v.key.trim();
+      });
+      const jump_passwords = jumps.map((_, i) => ((jumpHopVals[i] || {}).pw || "") || null);
+      const jump_key_passphrases = jumps.map((_, i) => ((jumpHopVals[i] || {}).keyPw || "") || null);
+      return {
+        id: draft.id, kind: draft.kind, protection: draft.protection,
+        name: draft.name || parsed.host,
+        host: parsed.host,
+        user: draft.user || parsed.user || null,
+        port: parsed.port,
+        path: draft.path && draft.path.trim() ? draft.path.trim() : (parsed.path || null),
+        key_path: draft.key_path,
+        agent: draft.agent !== false,
+        jumps,
+        jump_passwords,
+        jump_key_passphrases,
+      };
+    } catch (e) { toast(String(e), true); return null; }
+  }
+  testB.addEventListener("click", async () => {
+    const profile = await resolvedProfile();
+    if (!profile) return;
+    testB.disabled = true;
+    try {
+      const msg = await invoke("test_server_connection", { profile, password: passI.value || null, keyPassphrase: keyPassI.value || null, jumpPasswords: profile.jump_passwords, jumpKeyPassphrases: profile.jump_key_passphrases });
+      toast(msg);
+    } catch (e) { toast(String(e), true); }
+    testB.disabled = false;
+  });
+  goB.addEventListener("click", async () => {
+    const profile = await resolvedProfile();
+    if (!profile) return;
+    if (!profile.name) { toast("Give this server a name.", true); return; }
+    goB.disabled = true;
+    try {
+      const saved = await invoke("save_server", { profile, password: passI.value || null, keyPassphrase: keyPassI.value || null, jumpPasswords: profile.jump_passwords, jumpKeyPassphrases: profile.jump_key_passphrases });
+      await refreshServers();
+      closeModal(true);
+      const start = saved.path && saved.path.trim() ? saved.path.trim() : "/";
+      if (!ed.id) await navigate(remoteUrl(saved.id, start), true);
+      else toast("Server saved.");
+    } catch (e) { toast(String(e), true); goB.disabled = false; }
+  });
+  renderJumpHopRows();
+  setTimeout(() => (ed.id ? nameI : addrI).focus(), 30);
+}
+async function removeServerModal(server) {
+  const ok = await confirmModal({
+    title: `Remove “${server.name}”?`,
+    message: "The saved connection and its stored password are removed from this computer. Nothing on the server changes.",
+    names: [server.host],
+    confirmLabel: "Remove",
+  });
+  if (!ok) return;
+  try {
+    await invoke("delete_server", { id: server.id });
+    if (TERM.serverId === server.id) closeTerminal();
+    await closeEditsForServer(server.id);
+    await refreshServers();
+    if (isRemotePath(S.path) && parseRemoteUrl(S.path).id === server.id) await navigate(S.home || "/", false);
+    toast("Server removed.");
+  } catch (e) { toast(String(e), true); }
+}
+function editSessions() { if (!S.editSessions) S.editSessions = {}; return S.editSessions; }
+async function openForEditing(entry) {
+  const r = parseRemoteUrl(entry.path);
+  if (!r) return;
+  try {
+    const session = await invoke("stage_remote_edit", { serverId: r.id, remotePath: r.path });
+    editSessions()[entry.path] = session;
+    await invoke("open_path", { path: session.local_path });
+    toast(`Opened “${entry.name}” for editing — saving sends it back.`);
+  } catch (e) { toast(String(e), true); }
+}
+async function finishEditing(entry, silent) {
+  const map = editSessions();
+  const session = map[entry.path];
+  if (!session) return;
+  try {
+    await invoke("close_remote_edit", { stagingId: session.staging_id });
+  } catch (e) { if (!silent) toast(String(e), true); }
+  delete map[entry.path];
+  if (!silent) toast(`Finished editing “${entry.name}”.`);
+}
+async function closeEditsForServer(serverId) {
+  const map = editSessions();
+  for (const [path, session] of Object.entries(map)) {
+    if (session && session.server_id === serverId) {
+      try { await invoke("close_remote_edit", { stagingId: session.staging_id }); } catch (e) { /* gone already */ }
+      delete map[path];
+    }
+  }
+}
+async function downloadRemoteEntries(entries, destDir) {
+  const byServer = new Map();
+  for (const e of entries) {
+    const r = parseRemoteUrl(e.path);
+    if (!r) continue;
+    if (!byServer.has(r.id)) byServer.set(r.id, []);
+    byServer.get(r.id).push(r.path);
+  }
+  if (!byServer.size) { toast("Nothing to download."); return; }
+  for (const [id, paths] of byServer) {
+    try {
+      const landed = await invoke("download_into", { serverId: id, remotePaths: paths, destDir });
+      toast(`Downloaded ${landed.length} item${landed.length === 1 ? "" : "s"} to ${baseName(destDir)}.`);
+    } catch (e) { toast(String(e), true); }
+  }
+  await loadCurrent();
+}
+async function uploadLocalEntries(entries, destUrl) {
+  const r = parseRemoteUrl(destUrl);
+  if (!r) return;
+  const paths = entries.map((e) => e.path);
+  try {
+    const landed = await invoke("upload_into", { serverId: r.id, localPaths: paths, destDir: r.path });
+    toast(`Uploaded ${landed.length} item${landed.length === 1 ? "" : "s"}.`);
+  } catch (e) { toast(String(e), true); }
+  await loadCurrent();
+  renderSecondPane();
+}
+
+/* ---------------- remote terminal drawer (IMP-054 slice 10) ---------------- */
+function decodeBase64Bytes(b64) {
+  if (!b64) return new Uint8Array(0);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+const TERM = {
+  seq: 0,
+  sessionId: null,
+  serverId: null,
+  term: null,
+  fit: null,
+  pollTimer: null,
+  polling: false,
+  resizeTimer: null,
+  resizeObs: null,
+  closed: false,
+};
+function markTerminalClosed(seq, msg) {
+  if (seq !== TERM.seq || TERM.closed) return;
+  TERM.closed = true;
+  clearInterval(TERM.pollTimer);
+  TERM.pollTimer = null;
+  const sid = TERM.sessionId;
+  TERM.sessionId = null;
+  if (sid) invoke("close_remote_shell", { sessionId: sid }).catch(() => {});
+  const statusEl = $("term-status");
+  if (statusEl) statusEl.textContent = "Closed";
+  if (TERM.term) TERM.term.write(`\r\n[${msg || "Shell closed."}]\r\n`);
+}
+function closeTerminal() {
+  TERM.seq++;
+  clearInterval(TERM.pollTimer); TERM.pollTimer = null;
+  clearTimeout(TERM.resizeTimer); TERM.resizeTimer = null;
+  if (TERM.resizeObs) { TERM.resizeObs.disconnect(); TERM.resizeObs = null; }
+  const sid = TERM.sessionId;
+  TERM.sessionId = null;
+  TERM.serverId = null;
+  TERM.closed = false;
+  TERM.polling = false;
+  if (sid) invoke("close_remote_shell", { sessionId: sid }).catch(() => {});
+  if (TERM.term) { try { TERM.term.dispose(); } catch (e) { /* already disposed */ } TERM.term = null; }
+  TERM.fit = null;
+  const body = $("term-body");
+  if (body) body.innerHTML = "";
+  const statusEl = $("term-status");
+  if (statusEl) statusEl.textContent = "";
+  const panel = $("term-panel");
+  if (panel) panel.hidden = true;
+}
+function fitTerminal() {
+  if (!TERM.term || !TERM.fit) return;
+  const panel = $("term-panel");
+  if (!panel || panel.hidden) return;
+  let dims = null;
+  try { dims = TERM.fit.proposeDimensions(); } catch (e) { return; }
+  if (!dims || !dims.cols || !dims.rows) return;
+  const cols = Math.min(500, Math.max(20, dims.cols));
+  const rows = Math.min(200, Math.max(5, dims.rows));
+  if (cols !== TERM.term.cols || rows !== TERM.term.rows) {
+    TERM.term.resize(cols, rows);
+    if (TERM.sessionId && !TERM.closed) {
+      invoke("resize_remote_shell", { sessionId: TERM.sessionId, cols, rows }).catch(() => {});
+    }
+  }
+}
+function scheduleTerminalFit() {
+  if (!TERM.term || !$("term-panel") || $("term-panel").hidden) return;
+  clearTimeout(TERM.resizeTimer);
+  TERM.resizeTimer = setTimeout(fitTerminal, 80);
+}
+async function pollTerminalOnce(seq) {
+  if (TERM.polling || !TERM.sessionId || TERM.seq !== seq || TERM.closed) return;
+  TERM.polling = true;
+  try {
+    const res = await invoke("poll_remote_shell", { sessionId: TERM.sessionId });
+    if (TERM.seq !== seq) return;
+    if (res && res.data_b64 && TERM.term) {
+      const bytes = decodeBase64Bytes(res.data_b64);
+      if (bytes.length) TERM.term.write(bytes);
+    }
+    if (res && !res.alive) markTerminalClosed(seq, "Shell closed.");
+  } catch (e) {
+    if (TERM.seq === seq) markTerminalClosed(seq, String(e));
+  } finally {
+    TERM.polling = false;
+  }
+}
+async function openTerminal(serverId) {
+  if (typeof Terminal === "undefined" || typeof FitAddon === "undefined" || typeof FitAddon.FitAddon !== "function") {
+    toast("Terminal scripts failed to load.", true);
+    return;
+  }
+  const srv = serverById(serverId);
+  if (!srv) { toast("Server not found.", true); return; }
+  if (srv.kind !== "sftp") { toast("Remote terminals need an SFTP server.", true); return; }
+  const panel = $("term-panel"), body = $("term-body");
+  if (!panel || !body) return;
+  closeTerminal();
+  const seq = TERM.seq;
+  TERM.serverId = serverId;
+  $("term-title").textContent = `Terminal — ${srv.name}`;
+  $("term-status").textContent = "Connecting…";
+  panel.hidden = false;
+  const term = new Terminal({
+    cols: 80, rows: 24, cursorBlink: true, fontSize: 13,
+    fontFamily: 'ui-monospace, "SF Mono", Consolas, monospace',
+    theme: { background: "#14161a", foreground: "#e6edf3", cursor: "#e6edf3", selectionBackground: "rgba(56, 139, 253, 0.35)" },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(body);
+  try { fit.fit(); } catch (e) { /* panel may still be sizing */ }
+  let dims = null;
+  try { dims = fit.proposeDimensions(); } catch (e) { dims = null; }
+  const cols = Math.min(500, Math.max(20, (dims && dims.cols) || term.cols || 80));
+  const rows = Math.min(200, Math.max(5, (dims && dims.rows) || term.rows || 24));
+  TERM.term = term;
+  TERM.fit = fit;
+  if (typeof ResizeObserver !== "undefined") {
+    TERM.resizeObs = new ResizeObserver(() => scheduleTerminalFit());
+    TERM.resizeObs.observe(body);
+  }
+  try {
+    const session = await invoke("open_remote_shell", { serverId, cols, rows });
+    if (seq !== TERM.seq) {
+      invoke("close_remote_shell", { sessionId: session.session_id }).catch(() => {});
+      return;
+    }
+    TERM.sessionId = session.session_id;
+    $("term-status").textContent = "Connected";
+    term.focus();
+    term.onData((data) => {
+      if (TERM.seq !== seq || !TERM.sessionId || TERM.closed) return;
+      invoke("write_remote_shell", { sessionId: TERM.sessionId, data }).catch((e) => markTerminalClosed(seq, String(e)));
+    });
+    pollTerminalOnce(seq);
+    TERM.pollTimer = setInterval(() => pollTerminalOnce(seq), 120);
+  } catch (e) {
+    if (seq === TERM.seq) {
+      markTerminalClosed(seq, String(e));
+      $("term-status").textContent = "Failed";
+      toast(String(e), true);
+    }
+  }
+}
+$("term-close")?.addEventListener("click", () => closeTerminal());
+window.addEventListener("resize", scheduleTerminalFit);
+window.addEventListener("beforeunload", () => {
+  if (TERM.sessionId) invoke("close_remote_shell", { sessionId: TERM.sessionId }).catch(() => {});
+});
+
+/* ---------------- 3D model preview (IMP-052 STL; ported from upstream Previews/Models, MIT Cristian Pufu) ----------------
+   STL parses and renders entirely client-side: strict ASCII/binary parsing,
+   normalized centered mesh, WebGL shaded view with drag-rotate, zoom and
+   keyboard control. 3MF stays pending (needs zip + XML in the renderer). */
+const MODEL_MAX_BYTES = 16 * 1024 * 1024, MODEL_MAX_TRIANGLES = 250000, MODEL_MAX_COORD = 1e100;
+function modelFail(code) {
+  const e = new Error(code || "invalid");
+  e.modelCode = code || "invalid";
+  throw e;
+}
+function modelNumber(token) {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(token)) modelFail();
+  const value = Number(token);
+  if (!Number.isFinite(value) || Math.abs(value) > MODEL_MAX_COORD) modelFail();
+  return value;
+}
+function modelParseAscii(text, visit) {
+  let offset = 0, count = 0;
+  function token() {
+    while (offset < text.length && /\s/.test(text[offset])) offset++;
+    const start = offset;
+    while (offset < text.length && !/\s/.test(text[offset])) {
+      if (offset - start >= 64) modelFail();
+      offset++;
+    }
+    return text.slice(start, offset);
+  }
+  function expect(value) { if (token() !== value) modelFail(); }
+  function line() {
+    let size = 0;
+    while (offset < text.length && text[offset] !== "\n" && text[offset] !== "\r") {
+      if (++size > 4096) modelFail();
+      offset++;
+    }
+  }
+  expect("solid"); line();
+  for (;;) {
+    const kind = token();
+    if (kind === "endsolid") {
+      line();
+      const next = token();
+      if (!next) break;
+      if (next !== "solid") modelFail();
+      line(); continue;
+    }
+    if (kind !== "facet") modelFail();
+    if (++count > MODEL_MAX_TRIANGLES) modelFail("limit");
+    expect("normal"); for (let i = 0; i < 3; i++) modelNumber(token());
+    expect("outer"); expect("loop");
+    const vertices = [];
+    for (let vertex = 0; vertex < 3; vertex++) {
+      expect("vertex"); for (let axis = 0; axis < 3; axis++) vertices.push(modelNumber(token()));
+    }
+    expect("endloop"); expect("endfacet");
+    visit(vertices);
+  }
+  if (count === 0) modelFail();
+  return count;
+}
+function modelNormalize(visitTriangles) {
+  const minimum = [Infinity, Infinity, Infinity], maximum = [-Infinity, -Infinity, -Infinity];
+  let triangles = 0;
+  visitTriangles((points) => {
+    if (++triangles > MODEL_MAX_TRIANGLES) modelFail("limit");
+    if (points.length !== 9 || !points.every(Number.isFinite)) modelFail();
+    for (let i = 0; i < 9; i++) {
+      const axis = i % 3;
+      minimum[axis] = Math.min(minimum[axis], points[i]);
+      maximum[axis] = Math.max(maximum[axis], points[i]);
+    }
+  });
+  const dimensions = maximum.map((value, axis) => value - minimum[axis]);
+  const span = Math.max(...dimensions);
+  if (!(span > 0) || !Number.isFinite(span)) modelFail();
+  const center = maximum.map((value, axis) => minimum[axis] + dimensions[axis] / 2);
+  const vertices = new Float32Array(triangles * 18);
+  let offset = 0;
+  visitTriangles((points) => {
+    if (offset + 18 > vertices.length) modelFail();
+    const p = points.map((value, i) => (value - center[i % 3]) / span * 2);
+    const a = [p[3] - p[0], p[4] - p[1], p[5] - p[2]], b = [p[6] - p[0], p[7] - p[1], p[8] - p[2]];
+    const n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const length = Math.hypot(...n);
+    const normal = length > 1e-12 ? n.map((value) => value / length) : [0, 0, 1];
+    for (let vertex = 0; vertex < 3; vertex++) {
+      for (let axis = 0; axis < 3; axis++) vertices[offset++] = p[vertex * 3 + axis];
+      for (const value of normal) vertices[offset++] = value;
+    }
+  });
+  if (offset !== vertices.length) modelFail();
+  return { triangles, dimensions, vertices };
+}
+function modelParseSTL(buffer) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0) modelFail();
+  if (buffer.byteLength > MODEL_MAX_BYTES) modelFail("limit");
+  const view = new DataView(buffer);
+  const count = buffer.byteLength >= 84 ? view.getUint32(80, true) : 0;
+  const binary = buffer.byteLength >= 84 && 84 + count * 50 === buffer.byteLength;
+  if (binary && (count === 0 || count > MODEL_MAX_TRIANGLES)) modelFail(count ? "limit" : "invalid");
+  let text = null;
+  if (!binary) {
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    } catch (_) { modelFail(); }
+  }
+  function visitTriangles(visit) {
+    if (!binary) return modelParseAscii(text, visit);
+    for (let triangle = 0; triangle < count; triangle++) {
+      const points = [];
+      for (let index = 0; index < 9; index++) {
+        const value = view.getFloat32(84 + triangle * 50 + 12 + index * 4, true);
+        if (!Number.isFinite(value)) modelFail();
+        points.push(value);
+      }
+      visit(points);
+    }
+    return count;
+  }
+  return modelNormalize(visitTriangles);
+}
+const MODEL_3MF_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+const MODEL_3MF_PRODUCTION = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+const MODEL_3MF_RELS = "http://schemas.openxmlformats.org/package/2006/relationships";
+const MODEL_3MF_MODEL_REL = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
+const MODEL_3MF_MAX_NODES = 600000, MODEL_3MF_MAX_DEPTH = 64, MODEL_3MF_MAX_OBJECTS = 4096, MODEL_3MF_MAX_INSTANCES = 100000;
+const MODEL_3MF_UNITS = { micron: [0.001, "µm"], millimeter: [1, "mm"], centimeter: [10, "cm"], inch: [25.4, "in"], foot: [304.8, "ft"], meter: [1000, "m"] };
+const MODEL_3MF_IDENTITY = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+function model3MFNumber(text) {
+  if (typeof text !== "string" || text.length > 64 || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) modelFail();
+  const result = Number(text);
+  if (!Number.isFinite(result) || Math.abs(result) > 1e100) modelFail();
+  return result;
+}
+function model3MFInteger(text, minimum) {
+  if (typeof text !== "string" || !/^\d{1,10}$/.test(text)) modelFail();
+  const result = Number(text);
+  if (result < (minimum || 0) || result > 2147483647) modelFail();
+  return result;
+}
+function model3MFResolvePath(reference, base) {
+  base = base || "";
+  if (typeof reference !== "string" || !reference || reference.length > 4096 || /[\\?#:\x00-\x1f]/.test(reference) || reference.startsWith("//")) modelFail();
+  const parts = reference.startsWith("/") ? [] : base.split("/").slice(0, -1);
+  const input = reference.startsWith("/") ? reference.slice(1) : reference;
+  for (const encoded of input.split("/")) {
+    let part;
+    try { part = decodeURIComponent(encoded); } catch (_) { modelFail(); }
+    if (!part || part.length > 255 || /[/\\\x00-\x1f]/.test(part)) modelFail();
+    if (part === ".") continue;
+    if (part === "..") { if (!parts.length) modelFail(); parts.pop(); }
+    else parts.push(part);
+  }
+  if (!parts.length || parts.length > 16) modelFail();
+  return parts.join("/");
+}
+function model3MFMultiply(a, b) {
+  const result = new Array(12);
+  for (let row = 0; row < 4; row++) for (let column = 0; column < 3; column++) {
+    let value = row === 3 ? b[9 + column] : 0;
+    for (let k = 0; k < 3; k++) value += a[row * 3 + k] * b[k * 3 + column];
+    if (!Number.isFinite(value) || Math.abs(value) > 1e100) modelFail();
+    result[row * 3 + column] = value;
+  }
+  return result;
+}
+function modelParse3MF(payload) {
+  if (!payload || typeof payload.parts !== "object" || !payload.parts || Array.isArray(payload.parts)) modelFail();
+  const parts = new Map(Object.entries(payload.parts));
+  if (!parts.size || parts.size > 32) modelFail("limit");
+  let nodes = 0, objects = 0, vertices = 0, triangles = 0;
+  function xml(encoded) {
+    if (typeof encoded !== "string" || !encoded) modelFail();
+    if (encoded.length > Math.ceil(16 * 1024 * 1024 / 3) * 4) modelFail("limit");
+    let text;
+    try {
+      const binary = atob(encoded), bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch (_) { modelFail(); }
+    if (/<!\s*(?:DOCTYPE|ENTITY)/i.test(text)) modelFail();
+    for (let index = text.indexOf("<"); index !== -1; index = text.indexOf("<", index + 1)) {
+      if (++nodes > MODEL_3MF_MAX_NODES) modelFail("limit");
+    }
+    const document = new DOMParser().parseFromString(text, "application/xml");
+    if (document.getElementsByTagName("parsererror").length) modelFail();
+    const root = document.documentElement;
+    let node = root, depth = 1;
+    while (node) {
+      if (depth > MODEL_3MF_MAX_DEPTH || node.attributes.length > 64) modelFail("limit");
+      if (node.firstElementChild) { node = node.firstElementChild; depth++; continue; }
+      while (node !== root && !node.nextElementSibling) { node = node.parentElement; depth--; }
+      if (node === root) break;
+      node = node.nextElementSibling;
+    }
+    return document.documentElement;
+  }
+  function children(node, name, namespace) {
+    namespace = namespace || MODEL_3MF_CORE;
+    return Array.from(node.children).filter((child) => child.namespaceURI === namespace && child.localName === name);
+  }
+  function only(node, name) {
+    const found = children(node, name);
+    if (found.length !== 1) modelFail();
+    return found[0];
+  }
+  function transform(node) {
+    if (!node.hasAttribute("transform")) return MODEL_3MF_IDENTITY.slice();
+    const values = node.getAttribute("transform").trim().split(/\s+/);
+    if (values.length !== 12) modelFail();
+    return values.map(model3MFNumber);
+  }
+  const relationships = xml(payload.relationships);
+  if (relationships.namespaceURI !== MODEL_3MF_RELS || relationships.localName !== "Relationships") modelFail();
+  const ids = new Set(), targets = [];
+  for (const relation of children(relationships, "Relationship", MODEL_3MF_RELS)) {
+    const id = relation.getAttribute("Id");
+    if (!id || ids.has(id)) modelFail();
+    ids.add(id);
+    if (relation.getAttribute("Type") !== MODEL_3MF_MODEL_REL) continue;
+    if (relation.hasAttribute("TargetMode") && relation.getAttribute("TargetMode") !== "Internal") modelFail();
+    targets.push(model3MFResolvePath(relation.getAttribute("Target")));
+  }
+  if (targets.length !== 1) modelFail();
+  const rootPath = targets[0], models = new Map();
+  function reference(node, owner) {
+    const target = node.getAttributeNS(MODEL_3MF_PRODUCTION, "path");
+    if (target && owner !== rootPath) modelFail();
+    return { path: target ? model3MFResolvePath(target, owner) : owner, id: model3MFInteger(node.getAttribute("objectid"), 1), transform: transform(node) };
+  }
+  function mesh(node) {
+    const positions = children(only(node, "vertices"), "vertex");
+    const faces = children(only(node, "triangles"), "triangle");
+    vertices += positions.length; triangles += faces.length;
+    if (positions.length < 3 || !faces.length) modelFail();
+    if (vertices > MODEL_MAX_TRIANGLES * 3 || triangles > MODEL_MAX_TRIANGLES) modelFail("limit");
+    const points = new Float64Array(positions.length * 3), indexes = new Uint32Array(faces.length * 3);
+    positions.forEach((position, index) => ["x", "y", "z"].forEach((axis, offset) => {
+      points[index * 3 + offset] = model3MFNumber(position.getAttribute(axis));
+    }));
+    faces.forEach((face, index) => ["v1", "v2", "v3"].forEach((attribute, offset) => {
+      const value = model3MFInteger(face.getAttribute(attribute));
+      if (value >= positions.length) modelFail();
+      indexes[index * 3 + offset] = value;
+    }));
+    return { points, indexes };
+  }
+  function model(location) {
+    if (models.has(location)) return models.get(location);
+    if (!parts.has(location)) modelFail();
+    const root = xml(parts.get(location));
+    if (root.localName !== "model" || root.namespaceURI !== MODEL_3MF_CORE) modelFail();
+    for (const prefix of (root.getAttribute("requiredextensions") || "").split(/\s+/).filter(Boolean)) {
+      if (root.lookupNamespaceURI(prefix) !== MODEL_3MF_PRODUCTION) modelFail("unsupported");
+    }
+    const unit = MODEL_3MF_UNITS[root.getAttribute("unit") || "millimeter"];
+    if (!Array.isArray(unit)) modelFail();
+    const resources = new Map(), resourceIds = new Set();
+    for (const resource of only(root, "resources").children) {
+      if (resource.hasAttribute("id")) {
+        const id = model3MFInteger(resource.getAttribute("id"), 1);
+        if (resourceIds.has(id)) modelFail();
+        resourceIds.add(id);
+      }
+      if (resource.namespaceURI !== MODEL_3MF_CORE || resource.localName !== "object") continue;
+      if (++objects > MODEL_3MF_MAX_OBJECTS) modelFail("limit");
+      const id = model3MFInteger(resource.getAttribute("id"), 1), meshes = children(resource, "mesh"), components = children(resource, "components");
+      if (meshes.length + components.length !== 1) modelFail();
+      const links = components.length ? children(components[0], "component") : [];
+      if (components.length && !links.length) modelFail();
+      if (links.length > MODEL_3MF_MAX_OBJECTS) modelFail("limit");
+      resources.set(id, meshes.length ? { mesh: mesh(meshes[0]) } : { components: links.map((node) => reference(node, location)) });
+    }
+    const items = children(only(root, "build"), "item");
+    if (items.length > MODEL_3MF_MAX_OBJECTS) modelFail("limit");
+    const result = { unit, resources, build: location === rootPath ? items.map((node) => reference(node, location)) : [] };
+    models.set(location, result);
+    return result;
+  }
+  const root = model(rootPath);
+  if (!root.build.length) modelFail();
+  function visitTriangles(visit) {
+    let instances = 0;
+    const active = new Set();
+    function walk(ref, parent, matrix, depth) {
+      if (depth > MODEL_3MF_MAX_DEPTH || ++instances > MODEL_3MF_MAX_INSTANCES) modelFail("limit");
+      const owner = model(ref.path), object = owner.resources.get(ref.id), key = ref.path + "#" + ref.id;
+      if (!object || active.has(key)) modelFail();
+      active.add(key);
+      const local = ref.transform.slice(), ratio = owner.unit[0] / parent.unit[0];
+      for (let i = 0; i < 9; i++) local[i] *= ratio;
+      const combined = model3MFMultiply(local, matrix);
+      if (object.mesh) {
+        const { points, indexes } = object.mesh;
+        for (let face = 0; face < indexes.length; face += 3) {
+          const triangle = [];
+          for (let vertex = 0; vertex < 3; vertex++) {
+            const index = indexes[face + vertex] * 3;
+            for (let axis = 0; axis < 3; axis++) {
+              const value = points[index] * combined[axis] + points[index + 1] * combined[3 + axis]
+                + points[index + 2] * combined[6 + axis] + combined[9 + axis];
+              if (!Number.isFinite(value) || Math.abs(value) > 1e100) modelFail();
+              triangle.push(value);
+            }
+          }
+          visit(triangle);
+        }
+      } else for (const child of object.components) walk(child, owner, combined, depth + 1);
+      active.delete(key);
+    }
+    for (const item of root.build) walk(item, root, MODEL_3MF_IDENTITY, 1);
+  }
+  const result = modelNormalize(visitTriangles);
+  result.unit = root.unit[1];
+  return result;
+}
+function cssVarRGB(name, fallback) {
+  const raw = getComputedStyle(document.body).getPropertyValue(name).trim();
+  const m = raw.match(/(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+  if (!m) return fallback;
+  return [m[1] / 255, m[2] / 255, m[3] / 255];
+}
+function startModelViewer(canvas, mesh, ui) {
+  let closed = false, scheduled = false, rotationX = -0.55, rotationY = 0.65, zoom = 0.5;
+  let gl = null, buffer = null, program = null, resize = null;
+  const color = cssVarRGB("--accent", [0.04, 0.52, 1]);
+  const background = cssVarRGB("--window", [1, 1, 1]);
+  function close() {
+    closed = true;
+    if (resize) resize.disconnect();
+    if (gl && buffer) gl.deleteBuffer(buffer);
+    if (gl && program) gl.deleteProgram(program);
+    buffer = null; program = null; gl = null;
+  }
+  function shader(type, source) {
+    const s = gl.createShader(type);
+    if (!s) throw new Error("gpu");
+    gl.shaderSource(s, source); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { gl.deleteShader(s); throw new Error("gpu"); }
+    return s;
+  }
+  function draw() {
+    scheduled = false;
+    if (closed || !gl) return;
+    const scale = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.min(2048, Math.round(canvas.clientWidth * scale)));
+    canvas.height = Math.max(1, Math.min(2048, Math.round(canvas.clientHeight * scale)));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(background[0], background[1], background[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniform4f(gl.getUniformLocation(program, "rotation"), Math.cos(rotationX), Math.sin(rotationX), Math.cos(rotationY), Math.sin(rotationY));
+    const aspect = canvas.width / canvas.height;
+    gl.uniform2f(gl.getUniformLocation(program, "scale"), zoom / Math.max(1, aspect), zoom * Math.min(1, aspect));
+    gl.uniform3fv(gl.getUniformLocation(program, "color"), color);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.triangles * 3);
+  }
+  function redraw() { if (!closed && !scheduled) { scheduled = true; requestAnimationFrame(draw); } }
+  function reset() { rotationX = -0.55; rotationY = 0.65; zoom = 0.5; redraw(); }
+  gl = canvas.getContext("webgl", { alpha: false, antialias: true, powerPreference: "low-power" });
+  if (!gl) throw new Error("gpu");
+  const vertex = shader(gl.VERTEX_SHADER, `
+    attribute vec3 position; attribute vec3 normal;
+    uniform vec4 rotation; uniform vec2 scale; varying mediump float light;
+    vec3 turn(vec3 p) {
+      vec3 a = vec3(p.x, rotation.x*p.y-rotation.y*p.z, rotation.y*p.y+rotation.x*p.z);
+      return vec3(rotation.z*a.x+rotation.w*a.z, a.y, -rotation.w*a.x+rotation.z*a.z);
+    }
+    void main() {
+      vec3 p = turn(position);
+      gl_Position = vec4(p.xy*scale, p.z*0.25, 1.0);
+      light = 0.3 + 0.7*abs(dot(turn(normal), normalize(vec3(0.4, 0.7, 1.0))));
+    }`);
+  const fragment = shader(gl.FRAGMENT_SHADER, "precision mediump float; uniform vec3 color; varying mediump float light; void main() { gl_FragColor = vec4(color*light, 1.0); }");
+  program = gl.createProgram();
+  if (!program) throw new Error("gpu");
+  gl.attachShader(program, vertex); gl.attachShader(program, fragment); gl.linkProgram(program);
+  gl.deleteShader(vertex); gl.deleteShader(fragment);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("gpu");
+  gl.useProgram(program);
+  buffer = gl.createBuffer();
+  if (!buffer) throw new Error("gpu");
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer); gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
+  for (const [name, off] of [["position", 0], ["normal", 12]]) {
+    const location = gl.getAttribLocation(program, name);
+    if (location < 0) throw new Error("gpu");
+    gl.enableVertexAttribArray(location); gl.vertexAttribPointer(location, 3, gl.FLOAT, false, 24, off);
+  }
+  gl.enable(gl.DEPTH_TEST);
+  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+  ui.summary.textContent = `Triangles: ${format.format(mesh.triangles)} · Bounds${mesh.unit ? " (" + mesh.unit + ")" : " (file units)"}: ${mesh.dimensions.map((v) => format.format(v)).join(" × ")}`;
+  ui.reset.textContent = "Reset";
+  ui.reset.onclick = reset;
+  ui.help.textContent = "Drag to rotate; scroll to zoom.";
+  let dragging = null;
+  canvas.onpointerdown = (event) => {
+    if (closed || event.button !== 0) return;
+    dragging = [event.clientX, event.clientY];
+    try { canvas.setPointerCapture(event.pointerId); } catch (_) { dragging = null; return; }
+    canvas.focus();
+  };
+  canvas.onpointermove = (event) => {
+    if (!dragging || closed) return;
+    rotationY = (rotationY + (event.clientX - dragging[0]) * 0.01) % (2 * Math.PI);
+    rotationX = (rotationX + (event.clientY - dragging[1]) * 0.01) % (2 * Math.PI);
+    dragging = [event.clientX, event.clientY]; redraw();
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => { dragging = null; };
+  canvas.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 300 : 1);
+    zoom = Math.max(0.05, Math.min(10, zoom * Math.exp(-Math.max(-200, Math.min(200, delta)) * 0.002)));
+    redraw();
+  }, { passive: false });
+  canvas.onkeydown = (event) => {
+    event.stopPropagation();
+    if (event.key === "ArrowLeft") rotationY -= 0.1;
+    else if (event.key === "ArrowRight") rotationY += 0.1;
+    else if (event.key === "ArrowUp") rotationX -= 0.1;
+    else if (event.key === "ArrowDown") rotationX += 0.1;
+    else if (event.key === "+" || event.key === "=") zoom = Math.min(10, zoom * 1.1);
+    else if (event.key === "-") zoom = Math.max(0.05, zoom / 1.1);
+    else if (event.key === "0") { reset(); return; }
+    else return;
+    event.preventDefault(); redraw();
+  };
+  canvas.addEventListener("webglcontextlost", (event) => { event.preventDefault(); ui.fail(new Error("gpu")); });
+  resize = new ResizeObserver(redraw); resize.observe(canvas);
+  redraw();
+  return { close, reset };
+}
+let pvModelCleanup = null;
+function previewModel(entry, wrap, note, format) {
+  const is3MF = format === "3mf";
+  const box = document.createElement("div");
+  box.className = "model-prev";
+  box.textContent = "Loading model…";
+  wrap.appendChild(box);
+  const token = { alive: true };
+  box._modelToken = token;
+  const loaded = is3MF
+    ? invoke("preview_3mf_parts", { path: entry.path }).then((payload) => ({ payload }))
+    : fetch(convertFileSrc(entry.path)).then((res) => {
+      if (!res.ok) throw new Error("unavailable");
+      return res.arrayBuffer();
+    }).then((buffer) => ({ buffer }));
+  loaded.then((got) => {
+    if (!token.alive || !box.isConnected) return;
+    box.innerHTML = "";
+    let mesh;
+    try {
+      mesh = got.buffer ? modelParseSTL(got.buffer) : modelParse3MF(got.payload);
+    } catch (e) {
+      box.textContent = e && e.modelCode === "limit" ? "This model is too large to preview." : "No Preview Available";
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.className = "model-canvas";
+    canvas.tabIndex = 0;
+    canvas.setAttribute("aria-label", is3MF ? "3MF 3D model" : "STL 3D model");
+    const summary = document.createElement("div"); summary.className = "model-summary";
+    const row = document.createElement("div"); row.className = "model-row";
+    const reset = document.createElement("button"); reset.className = "modal-btn";
+    const help = document.createElement("span"); help.className = "model-help";
+    row.append(reset, help);
+    box.append(canvas, summary, row);
+    try {
+      const viewer = startModelViewer(canvas, mesh, {
+        summary,
+        reset,
+        help,
+        fail: () => { box.textContent = "No Preview Available"; },
+      });
+      pvModelCleanup = () => { token.alive = false; viewer.close(); };
+    } catch (e) {
+      box.textContent = "No Preview Available";
+    }
+  }).catch(() => {
+    if (!token.alive || !box.isConnected) return;
+    box.textContent = "No Preview Available";
+  });
+  return wrap;
+}
+
+/* ---------------- drag and drop (IMP-032; upstream FileDrop/FileCollection rules) ----------------
+   Finder semantics, local subset: move within a volume, copy across volumes,
+   Alt/Option forces copy, Ctrl/Cmd forces move; never into itself or a
+   descendant; moving into the folder items already live in is a no-op.
+   Drops run through the transfer queue (progress, conflicts, undo). */
+const ddNorm = (p) => (String(p).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() || "/");
+function ddParent(p) {
+  const n = ddNorm(p);
+  const i = n.lastIndexOf("/");
+  return i < 0 ? "" : n.slice(0, i) || "/";
+}
+function decideDrop(sources, destDir, opts) {
+  if (!sources || !sources.length || !destDir) return "none";
+  const dest = ddNorm(destDir);
+  for (const s of sources) {
+    const src = ddNorm(s);
+    if (dest === src || dest.startsWith(src + "/")) return "none";
+  }
+  if (opts && opts.altKey) return "copy";
+  if (opts && opts.ctrlKey) return "move";
+  if (opts && opts.sameVolume === false) return "copy";
+  const parents = new Set(sources.map(ddParent));
+  if (parents.size === 1 && [...parents][0] === dest) return "none";
+  return "move";
+}
+function dropNoneReason(sources, destDir) {
+  const dest = ddNorm(destDir);
+  for (const s of sources) {
+    const src = ddNorm(s);
+    if (dest === src || dest.startsWith(src + "/")) return "Can't drop a folder into itself.";
+  }
+  return "Already in this folder.";
+}
+// Hover preview only (dragover can't await): the drop itself asks Rust.
+function guessSameVolume(a, b) {
+  const ra = /^[a-zA-Z]:/.test(a), rb = /^[a-zA-Z]:/.test(b);
+  if (ra || rb) return ra && rb && a[0].toLowerCase() === b[0].toLowerCase();
+  return true;
+}
+const DD = { paths: [], seq: 0 };
+let dropHl = null;
+function clearDropHighlight() {
+  if (dropHl) { dropHl.classList.remove("droptarget"); dropHl = null; }
+}
+function setDropHighlight(el) {
+  if (dropHl === el) return;
+  clearDropHighlight();
+  dropHl = el;
+  if (el) el.classList.add("droptarget");
+}
+// Finder's spring-loaded folders: rest on a folder for 500ms and it opens,
+// after a blink; the pointer must move 4px before anything springs again.
+const spring = {
+  timer: null, path: null, action: null, openedAt: null,
+  hover(path, x, y, action) {
+    if (this.openedAt && Math.hypot(x - this.openedAt.x, y - this.openedAt.y) <= 4) return;
+    this.openedAt = null;
+    if (path === this.path) return;
+    this.cancel();
+    if (!path) return;
+    this.path = path;
+    this.action = action;
+    this.timer = setTimeout(() => this.fire(), 500);
+  },
+  fire() {
+    const p = this.path, action = this.action;
+    this.cancel();
+    if (!p || !DD.paths.length) return;
+    document.querySelectorAll(".droptarget").forEach((el) => {
+      el.classList.add("spring-blink");
+      setTimeout(() => el.classList.remove("spring-blink"), 360);
+    });
+    if (action === "expand") {
+      const e = findEntry(p);
+      if (e && e.is_dir && !S.expanded.has(p)) toggleExpand(e);
+    } else if (action === "navigate") {
+      if (p !== S.path) navigate(p);
+    } else if (action === "pane2") {
+      activateSide(1).then(() => { if (p !== S.path) navigate(p); }).catch(() => {});
+    }
+  },
+  cancel() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null; this.path = null; this.action = null;
+  },
+};
+function endDrag() {
+  DD.paths = [];
+  clearDropHighlight();
+  spring.cancel();
+}
+function ddDestFromEvent(ev) {
+  const sideEl = ev.target.closest ? ev.target.closest(".side-item") : null;
+  if (sideEl && sideEl.dataset.path && !sideEl.closest("#saved-section")) {
+    if (isInTrashPath(sideEl.dataset.path)) return { kind: "trash", path: sideEl.dataset.path, el: sideEl };
+    return { kind: "folder", path: sideEl.dataset.path, el: sideEl, spring: "navigate" };
+  }
+  const tabEl = ev.target.closest ? ev.target.closest(".tab-item") : null;
+  if (tabEl && tabEl.dataset.path) return { kind: "folder", path: tabEl.dataset.path, el: tabEl, spring: null };
+  const rowEl = ev.target.closest ? ev.target.closest(".frow, .grow, .pane2-row") : null;
+  if (rowEl && rowEl.dataset.path) {
+    if (rowEl.dataset.isdir !== "1") return null;
+    const action = rowEl.classList.contains("grow") ? "navigate" : (rowEl.classList.contains("pane2-row") ? "pane2" : "expand");
+    return { kind: "folder", path: rowEl.dataset.path, el: rowEl, spring: action };
+  }
+  if (ev.target.closest && ev.target.closest("#content-2") && W.dual) {
+    return { kind: "folder", path: (sidesTab(1).path || S.path), el: $("content-2"), spring: null, background: true };
+  }
+  if (ev.target.closest && ev.target.closest("#content")) {
+    return { kind: "folder", path: S.path, el: $("content"), spring: null, background: true };
+  }
+  return null;
+}
+function onDragStart(ev) {
+  const rowEl = ev.target.closest ? ev.target.closest(".frow, .grow, .pane2-row") : null;
+  if (!rowEl || !rowEl.dataset.path || !ev.dataTransfer) return;
+  const path = rowEl.dataset.path;
+  const side = rowEl.closest("#content-2") ? 1 : 0;
+  if (side === W.activeSide) {
+    if (!S.selection.has(path)) selectOnly(path);
+    DD.paths = [...S.selection];
+  } else {
+    DD.paths = [path];
+  }
+  DD.seq++;
+  try {
+    ev.dataTransfer.effectAllowed = "copyMove";
+    ev.dataTransfer.setData("text/plain", DD.paths.join("\n"));
+  } catch (e) { /* drag still works via DD.paths */ }
+}
+function onDragOver(ev) {
+  if (!DD.paths.length || !ev.dataTransfer) return;
+  const dest = ddDestFromEvent(ev);
+  if (!dest) {
+    setDropHighlight(null);
+    spring.hover(null);
+    ev.dataTransfer.dropEffect = "none";
+    return;
+  }
+  ev.preventDefault();
+  if (dest.kind === "trash") {
+    ev.dataTransfer.dropEffect = "move";
+    setDropHighlight(dest.el);
+    spring.hover(null);
+    return;
+  }
+  const srcRemote = DD.paths.some(isRemotePath);
+  if (srcRemote || isRemotePath(dest.path)) {
+    // Across the local/server boundary everything copies; within one server
+    // a drop moves (same guards as local).
+    let effect = "copy";
+    if (srcRemote && isRemotePath(dest.path)) {
+      const ids = new Set(DD.paths.map((p) => (parseRemoteUrl(p) || {}).id));
+      const ok = ids.size === 1 && ids.has((parseRemoteUrl(dest.path) || {}).id)
+        && decideDrop(DD.paths, dest.path, { altKey: false, ctrlKey: true, sameVolume: true }) !== "none";
+      effect = ok ? "move" : "none";
+    }
+    ev.dataTransfer.dropEffect = effect;
+    setDropHighlight(effect === "none" ? null : dest.el);
+    spring.hover(effect === "none" || dest.background ? null : dest.path, ev.clientX, ev.clientY, dest.spring);
+    return;
+  }
+  const op = decideDrop(DD.paths, dest.path, {
+    altKey: ev.altKey,
+    ctrlKey: ev.metaKey || ev.ctrlKey,
+    sameVolume: guessSameVolume(DD.paths[0], dest.path),
+  });
+  ev.dataTransfer.dropEffect = op === "none" ? "none" : op;
+  setDropHighlight(op === "none" ? null : dest.el);
+  spring.hover(op === "none" || dest.background ? null : dest.path, ev.clientX, ev.clientY, dest.spring);
+}
+async function onDrop(ev) {
+  const dest = ddDestFromEvent(ev);
+  const paths = DD.paths.slice();
+  endDrag();
+  if (!dest || !paths.length) return;
+  ev.preventDefault();
+  if (dest.kind === "trash") {
+    trashEntries(paths.map((p) => ({ path: p, name: baseName(p) })));
+    return;
+  }
+  const anyRemote = paths.some(isRemotePath), anyLocal = paths.some((p) => !isRemotePath(p));
+  const destRemote = isRemotePath(dest.path);
+  if (anyRemote && anyLocal) { toast("Drop either server items or local items, not both.", true); return; }
+  if (anyRemote && !destRemote) {
+    downloadRemoteEntries(paths.map((p) => ({ path: p, name: baseName(p) })), dest.path);
+    return;
+  }
+  if (!anyRemote && destRemote) {
+    uploadLocalEntries(paths.map((p) => ({ path: p, name: baseName(p) })), dest.path);
+    return;
+  }
+  if (anyRemote && destRemote) {
+    const srcIds = new Set(paths.map((p) => parseRemoteUrl(p).id));
+    const destId = parseRemoteUrl(dest.path).id;
+    if (srcIds.size !== 1 || !srcIds.has(destId)) { toast("Items can’t move directly between servers — download first.", true); return; }
+    const op = decideDrop(paths, dest.path, { altKey: false, ctrlKey: true, sameVolume: true });
+    if (op === "none") { toast(dropNoneReason(paths, dest.path), true); return; }
+    const r = parseRemoteUrl(dest.path);
+    let n = 0;
+    for (const p of paths) {
+      const rp = parseRemoteUrl(p);
+      try {
+        await invoke("move_remote", { serverId: destId, from: rp.path, destDir: r.path });
+        n++;
+      } catch (e) { toast(`${baseName(p)}: ${String(e)}`, true); }
+    }
+    if (n) toast(`Moved ${n} item${n === 1 ? "" : "s"}.`);
+    await loadCurrent();
+    renderSecondPane();
+    return;
+  }
+  let same = false;
+  try {
+    same = await invoke("same_volume", { a: paths[0], b: dest.path });
+  } catch (e) { same = false; }
+  const op = decideDrop(paths, dest.path, { altKey: ev.altKey, ctrlKey: ev.metaKey || ev.ctrlKey, sameVolume: same });
+  if (op === "none") { toast(dropNoneReason(paths, dest.path), true); return; }
+  dropTransfer(paths, dest.path, op);
+}
+async function dropTransfer(paths, destDir, mode) {
+  const label = mode === "copy" ? "Copy" : "Move";
+  try {
+    const job = await invoke("enqueue_transfer", { sources: paths, destDir, mode, verify: false });
+    if (job.state === "AwaitingDecision") {
+      toast(`${label} needs decisions — resolve conflicts in Transfers.`);
+      if ($("transfers-panel").hidden) toggleTransfersPanel();
+      else pollTransfers();
+    } else {
+      toast(`${mode === "copy" ? "Copying" : "Moving"} ${paths.length} item${paths.length === 1 ? "" : "s"} → ${baseName(destDir)}…`);
+    }
+    const finishWatch = setInterval(async () => {
+      try {
+        const jobs = await invoke("list_transfer_jobs");
+        const me = jobs.find((j) => j.id === job.id);
+        if (!me || ["Finished", "Failed", "Cancelled"].includes(me.state)) {
+          clearInterval(finishWatch);
+          await loadCurrent();
+          renderSecondPane();
+          if (me && me.state === "Failed") toast(String(me.error || "Transfer failed."), true);
+          else if (me && me.state === "Finished") toast(`${label} finished.`);
+        }
+      } catch (e) { /* keep watching */ }
+    }, 600);
+    setTimeout(() => clearInterval(finishWatch), 10 * 60 * 1000);
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+for (const ddId of ["content", "content-2", "sidebar", "tabstrip-0", "tabstrip-1"]) {
+  const ddEl = document.getElementById(ddId);
+  if (!ddEl) continue;
+  ddEl.addEventListener("dragstart", onDragStart);
+  ddEl.addEventListener("dragover", onDragOver);
+  ddEl.addEventListener("drop", onDrop);
+  ddEl.addEventListener("dragend", endDrag);
+}
+document.addEventListener("dragleave", (ev) => {
+  if (!ev.relatedTarget) { setDropHighlight(null); spring.cancel(); }
+});
 async function transferToOtherPane(mode, presetSel, presetDest) {
   const sel = presetSel || selectedEntries();
   if (!sel.length) { toast("Select items first."); return; }
+  if (sel.some((e) => isRemotePath(e.path))) { toast("Server transfers move by drag and drop instead.", true); return; }
   snapshotSide(W.activeSide);
   const other = W.sides[1 - W.activeSide].tabs[W.sides[1 - W.activeSide].shown] || {};
   const destDir = presetDest || other.path || S.path;
   if (destDir === S.path) { toast("Both panes show the same folder."); return; }
+  if (isRemotePath(destDir)) { toast("Drop onto the other pane to upload there instead.", true); return; }
   const label = mode === "copy" ? "Copy" : "Move";
   const ok = await confirmModal({
     title: `${label} ${sel.length === 1 ? "“" + sel[0].name + "”" : sel.length + " items"}?`,
@@ -1954,17 +5765,26 @@ async function transferToOtherPane(mode, presetSel, presetDest) {
   });
   if (!ok) return;
   try {
-    const plan = await invoke("copy_paths", { sources: sel.map((e) => e.path), destDir, mode, verify: true });
-    toast(`${label === "Copy" ? "Copied" : "Moved"} ${plan.items.length} item${plan.items.length === 1 ? "" : "s"} to ${baseName(destDir)}`);
-    await loadCurrent();
-    renderSecondPane();
+    // Queue it (fire-and-panel): conflicts pause the job for the sheet; no batch refusal.
+    const job = await invoke("enqueue_transfer", { sources: sel.map((e) => e.path), destDir, mode, verify: false });
+    toast(`${label} queued → ${baseName(destDir)}${job.state === "AwaitingDecision" ? " — resolve conflicts in Transfers" : ""}`);
+    if (!$("transfers-panel").hidden) pollTransfers();
+    else toggleTransfersPanel();
+    const finishWatch = setInterval(async () => {
+      try {
+        const jobs = await invoke("list_transfer_jobs");
+        const me = jobs.find((j) => j.id === job.id);
+        if (!me || ["Finished", "Failed", "Cancelled"].includes(me.state)) {
+          clearInterval(finishWatch);
+          await loadCurrent();
+          renderSecondPane();
+          if (me && me.state === "Failed") toast(String(me.error || "Transfer failed."), true);
+        }
+      } catch (e) { /* keep watching */ }
+    }, 600);
+    setTimeout(() => clearInterval(finishWatch), 10 * 60 * 1000);
   } catch (e) {
-    const msg = String(e);
-    if (msg.startsWith("PARTIAL::")) {
-      toast("Partially done — see details. Reloading both panes.", true);
-      await loadCurrent();
-      renderSecondPane();
-    } else toast(msg, true);
+    toast(String(e), true);
   }
 }
 function viewOptionsModal() {
@@ -1986,6 +5806,7 @@ function viewOptionsModal() {
     const iconSel = mkSelect([[32, "32"], [48, "48"], [64, "64"], [72, "72"], [96, "96"], [128, "128"], [192, "192"], [256, "256"]].map((p) => [String(p[0]), p[0] + " px"]), String(S.iconSize));
     const densSel = mkSelect([["0", "Compact (22)"], ["1", "Regular (26)"], ["2", "Roomy (32)"]], String(S.density));
     const altSel = mkSelect([["0", "Off"], ["1", "On"]], S.alternateRows ? "1" : "0");
+    const groupSel = mkSelect([["none", "None"], ["kind", "Kind"]], S.groupBy === "kind" ? "kind" : "none");
     const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
     const resetB = document.createElement("button"); resetB.className = "modal-btn"; resetB.textContent = "Reset for This Folder";
     resetB.addEventListener("click", () => {
@@ -2002,6 +5823,7 @@ function viewOptionsModal() {
       S.iconSize = parseInt(iconSel.value, 10) || 72;
       S.density = parseInt(densSel.value, 10);
       S.alternateRows = altSel.value === "1";
+      S.groupBy = groupSel.value === "kind" ? "kind" : "none";
       localStorage.setItem(LS_ICON, String(S.iconSize));
       localStorage.setItem(LS_DENSITY, String(S.density));
       localStorage.setItem(LS_ALTERNATE, S.alternateRows ? "1" : "0");
@@ -2011,7 +5833,7 @@ function viewOptionsModal() {
       toast("View options saved for this folder.");
     });
     btns.append(resetB, ok);
-    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Icon size (Icons view)"), iconSel, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, btns);
+    card.append(folder, mkLabel("View"), viewSel, mkLabel("Sort By"), sortSel, mkLabel("Order"), ascSel, mkLabel("Group By (List/Icons)"), groupSel, mkLabel("Icon size (Icons view)"), iconSel, mkLabel("Row density (List view)"), densSel, mkLabel("Alternating rows"), altSel, btns);
     setTimeout(() => ok.focus(), 30);
   });
 }
@@ -2021,14 +5843,16 @@ function moveSelection(delta, extend) {
   let idx = S.focusIndex;
   if (idx < 0 || idx >= rows.length) idx = delta > 0 ? 0 : rows.length - 1;
   else idx = Math.max(0, Math.min(rows.length - 1, idx + delta));
+  idx = nearestFileIndex(rows, idx, delta);
+  if (idx < 0) return;
   if (extend) {
-    if (!S.anchor || !rows.some((r) => r.entry.path === S.anchor)) {
+    if (!S.anchor || !rows.some((r) => r.entry && r.entry.path === S.anchor)) {
       const cur = rows[Math.max(0, Math.min(rows.length - 1, S.focusIndex))];
-      S.anchor = cur ? cur.entry.path : rows[idx].entry.path;
+      S.anchor = cur && cur.entry ? cur.entry.path : rows[idx].entry.path;
     }
-    const a = rows.findIndex((r) => r.entry.path === S.anchor);
+    const a = rows.findIndex((r) => r.entry && r.entry.path === S.anchor);
     const lo = Math.min(a, idx), hi = Math.max(a, idx);
-    S.selection = new Set(rows.slice(lo, hi + 1).map((r) => r.entry.path));
+    S.selection = new Set(rows.slice(lo, hi + 1).filter((r) => r.entry).map((r) => r.entry.path));
     S.focusIndex = idx;
     ensureVisible(idx);
     renderAll(); renderInspector();
@@ -2047,6 +5871,7 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") { ev.preventDefault(); closeModal(null); }
     return;
   }
+  if (ev.target && ev.target.closest && ev.target.closest("#term-panel")) return;
   const inSearch = ev.target === $("search");
   const inPal = ev.target === $("pal-input");
   const inInput = ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA";
@@ -2065,6 +5890,8 @@ document.addEventListener("keydown", (ev) => {
     return;
   }
   if (mod && ev.key.toLowerCase() === "f") { ev.preventDefault(); $("search").focus(); $("search").select(); return; }
+  if (mod && !ev.shiftKey && ev.key.toLowerCase() === "l") { ev.preventDefault(); beginPathEditing(); return; }
+  if (mod && ev.shiftKey && ev.key.toLowerCase() === "g") { ev.preventDefault(); goToFolderModal(); return; }
   if (mod && (ev.key === "i" || ev.key === "I")) { ev.preventDefault(); $("btn-inspector").click(); return; }
   if (mod && (ev.key === "+" || ev.key === "=")) { ev.preventDefault(); bumpSize(1); return; }
   if (mod && ev.key === "-") { ev.preventDefault(); bumpSize(-1); return; }
@@ -2091,6 +5918,7 @@ document.addEventListener("keydown", (ev) => {
   }
   if (mod && ev.key === "j") { ev.preventDefault(); viewOptionsModal(); return; }
   if (mod && ev.key === "\\") { ev.preventDefault(); toggleDualPane(); return; }
+  if (mod && ev.altKey && ev.key.toLowerCase() === "k") { ev.preventDefault(); connectServerModal(); return; }
   if (mod && ev.altKey && ev.key === "\\") { ev.preventDefault(); if (W.dual) activateSide(1 - W.activeSide); return; }
   if (mod && ev.key.toLowerCase() === "t") { ev.preventDefault(); newTab(W.activeSide); return; }
   if (mod && ev.key.toLowerCase() === "w") {
@@ -2120,7 +5948,7 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" || ev.code === "Space") { ev.preventDefault(); closeQuickLook(); return; }
     if (ev.key === "ArrowRight" || ev.key === "ArrowDown") { ev.preventDefault(); stepQuickLook(1); return; }
     if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") { ev.preventDefault(); stepQuickLook(-1); return; }
-    if (ev.key === "Enter") { ev.preventDefault(); const r = (S.rows || [])[S.qlIndex]; if (r) { closeQuickLook(); openEntry(r.entry); } return; }
+    if (ev.key === "Enter") { ev.preventDefault(); const r = (S.rows || [])[S.qlIndex]; if (r && r.entry) { closeQuickLook(); openEntry(r.entry); } return; }
     return;
   }
   if (ev.key === "Escape") { closeContextMenu(); if (S.filter || S.searchResults) clearSearch(); return; }
@@ -2139,17 +5967,17 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "ArrowRight" && S.view === "list") {
     ev.preventDefault();
     const row = (S.rows || [])[S.focusIndex];
-    if (row && row.entry.is_dir && !S.expanded.has(row.entry.path)) { toggleExpand(row.entry); return; }
+    if (row && row.entry && row.entry.is_dir && !S.expanded.has(row.entry.path)) { toggleExpand(row.entry); return; }
     moveSelection(1, ev.shiftKey); return;
   }
   if (ev.key === "ArrowLeft" && S.view === "list") {
     ev.preventDefault();
     const rows = S.rows || [];
     const row = rows[S.focusIndex];
-    if (!row) return;
+    if (!row || !row.entry) return;
     if (row.entry.is_dir && S.expanded.has(row.entry.path)) { toggleExpand(row.entry); return; }
     for (let i = S.focusIndex - 1; i >= 0; i--) {
-      if (rows[i].depth < row.depth) { selectOnly(rows[i].entry.path); S.focusIndex = i; ensureVisible(i); renderAll(); renderInspector(); break; }
+      if (rows[i].entry && rows[i].depth < row.depth) { selectOnly(rows[i].entry.path); S.focusIndex = i; ensureVisible(i); renderAll(); renderInspector(); break; }
     }
     return;
   }
@@ -2192,8 +6020,8 @@ document.addEventListener("keydown", (ev) => {
   if (S.view === "gallery" && ev.key === "ArrowUp") { ev.preventDefault(); stepGallery(-1); return; }
   // Delete (Win/Linux) and Backspace (macOS ⌫) both mean Move to Trash in a file list.
   if ((ev.key === "Delete" || ev.key === "Backspace") && !ev.target.closest("button")) { ev.preventDefault(); trashEntries(); return; }
-  if (ev.key === "Home") { ev.preventDefault(); S.focusIndex = -1; moveSelection(1); if ((S.rows || []).length) { S.focusIndex = 0; selectOnly(S.rows[0].entry.path); ensureVisible(0); renderAll(); renderInspector(); } return; }
-  if (ev.key === "End") { ev.preventDefault(); const rows = S.rows || []; if (rows.length) { selectOnly(rows[rows.length - 1].entry.path); S.focusIndex = rows.length - 1; ensureVisible(S.focusIndex); renderAll(); renderInspector(); } return; }
+  if (ev.key === "Home") { ev.preventDefault(); const rows = S.rows || []; const i = rows.findIndex((r) => r.entry); if (i >= 0) { S.focusIndex = i; selectOnly(rows[i].entry.path); ensureVisible(i); renderAll(); renderInspector(); } return; }
+  if (ev.key === "End") { ev.preventDefault(); const rows = S.rows || []; let i = rows.length - 1; while (i > 0 && !rows[i].entry) i--; if (rows[i] && rows[i].entry) { selectOnly(rows[i].entry.path); S.focusIndex = i; ensureVisible(i); renderAll(); renderInspector(); } return; }
   if (ev.key.length === 1 && !mod && !ev.altKey && ev.key !== " ") {
     clearTimeout(typeTimer);
     typeBuffer += ev.key.toLowerCase();
@@ -2202,7 +6030,7 @@ document.addEventListener("keydown", (ev) => {
     const start = rows.length ? ((S.focusIndex + 1) % rows.length) : 0;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[(start + i) % rows.length];
-      if (r.entry.name.toLowerCase().startsWith(typeBuffer)) {
+      if (r.entry && r.entry.name.toLowerCase().startsWith(typeBuffer)) {
         selectOnly(r.entry.path); S.focusIndex = (start + i) % rows.length;
         ensureVisible(S.focusIndex); renderAll(); renderInspector();
         break;
@@ -2286,6 +6114,7 @@ function renderTabStrips() {
     W.sides[side].tabs.forEach((t, i) => {
       const b = document.createElement("button");
       b.className = "tab-item" + (i === W.sides[side].shown ? " active" : "");
+      b.dataset.path = t.path || S.path;
       const nm = document.createElement("span"); nm.className = "tab-name"; nm.textContent = baseName(t.path || S.path);
       b.appendChild(nm);
       if (W.sides[side].tabs.length > 1) {
@@ -2477,7 +6306,7 @@ async function renderSecondPane() {
     second.append(head, body);
     let kids = S.entries && S.entries.length ? S.entries : null;
     if (!kids) {
-      kids = await invoke("list_dir", { path: S.path, includeHidden: S.includeHidden });
+      kids = await listDirAny(S.path, S.includeHidden);
       S.entries = kids;
     }
     W.sides[1].tabs[W.sides[1].shown] = { ...savedTab, path: S.path, view: S.view, snap: snapPaneState() };
@@ -2489,6 +6318,8 @@ async function renderSecondPane() {
       row.className = "colrow pane2-row" + (S.selection.has(entry.path) ? " selected" : "") + (isActiveSide ? "" : " inactive-row");
       row.style.height = "26px";
       row.dataset.path = entry.path;
+      row.dataset.isdir = entry.is_dir ? "1" : "";
+      row.draggable = true;
       const ic = document.createElement("span"); ic.className = "cicon";
       if (category(entry) === "image") {
         const img = document.createElement("img"); img.alt = ""; img.loading = "lazy"; img.draggable = false;
@@ -2556,7 +6387,7 @@ function paintSecondPaneList(kids) {
     row.addEventListener("click", async () => {
       if (W.activeSide !== 1) await activateSide(1);
       selectOnly(entry.path);
-      S.focusIndex = (S.rows || []).findIndex((r) => r.entry.path === entry.path);
+      S.focusIndex = (S.rows || []).findIndex((r) => r.entry && r.entry.path === entry.path);
       renderAll(); renderInspector();
       renderSecondPane();
     });
@@ -2602,13 +6433,28 @@ function shownAfterClosing(shown, closed, newCount) {
   S.home = homePlace ? homePlace.path : "";
   S.trashPaths = S.places.filter((p) => p.kind === "trash").map((p) => p.path);
   renderSidebar();
-  refreshIndexStatus();
+  refreshServers().catch(() => {});
+  refreshIndexStatus().then((st) => { if (st === "ready") invoke("start_index_watcher").catch(() => {}); });
   // Dual pane session restore (sf-session-v1): restore saved layout/paths if present.
   try { restoreSession(); } catch (e) { /* fresh session */ }
   // Windows drives arrive separately so a dead network drive can't stall first paint.
   invoke("get_drives").then((drives) => {
     if (drives && drives.length) {
-      S.places = S.places.concat(drives.filter((d) => !S.places.some((p) => p.path === d.path)));
+      const has = new Set(S.places.filter((p) => p.source !== "quickaccess").map((p) => normalizePlacePath(p.path)));
+      const fresh = drives.filter((d) => !has.has(normalizePlacePath(d.path)));
+      if (fresh.length) {
+        const driveKeys = new Set(fresh.map((d) => normalizePlacePath(d.path)));
+        S.places = S.places.filter((p) => !(p.source === "quickaccess" && driveKeys.has(normalizePlacePath(p.path)))).concat(fresh);
+        renderSidebar();
+      }
+    }
+  }).catch(() => {});
+  // Import Windows Quick Access pins best-effort once at startup (additive, idempotent).
+  invoke("import_quick_access").then((pins) => {
+    if (!Array.isArray(pins) || !pins.length) return;
+    const next = mergeQuickAccessPlaces(S.places, getFavs(), pins);
+    if (next.length !== S.places.length) {
+      S.places = next;
       renderSidebar();
     }
   }).catch(() => {});

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs_engine::validate_new_name;
+use std::sync::{Arc, Condvar, Mutex};
 
 pub const CHUNK: usize = 1 << 20; // 1 MiB verify/copy chunks (upstream verify size)
 
@@ -94,7 +95,7 @@ pub fn plan_copy(sources: &[PathBuf], dest_dir: &Path, mode: &CopyMode) -> Resul
             .ok_or_else(|| format!("'{}' does not end with a usable file name.", src.display()))?;
         validate_new_name(name)?;
         let meta = fs::symlink_metadata(src)
-            .map_err(|e| format!("'{}' does not exist.", src.display()))?;
+            .map_err(|_e| format!("'{}' does not exist.", src.display()))?;
         let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
         if src_canon == dest_canon || dest_canon.starts_with(&src_canon) {
             return Err(format!(
@@ -368,12 +369,668 @@ pub fn available_dest_name(dir: &Path, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+/* ---------------- queue (job registry + worker threads) ---------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobState {
+    Queued,
+    Scanning,
+    AwaitingDecision,
+    Running,
+    Paused,
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictItem {
+    pub source: String,
+    pub dest: String,
+    pub incoming_size: Option<u64>,
+    pub existing_size: Option<u64>,
+    pub incoming_mtime_ms: i64,
+    pub existing_mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub id: String,
+    pub state: JobState,
+    pub mode: CopyMode,
+    pub dest_dir: String,
+    pub total_bytes: u64,
+    pub total_files: u64,
+    pub done_bytes: u64,
+    pub done_files: u64,
+    pub current_name: String,
+    pub error: Option<String>,
+    pub conflicts: Vec<ConflictItem>,
+    pub landed: Vec<String>,
+    pub sources: Vec<String>,
+}
+
+struct Control {
+    inner: Mutex<ControlState>,
+    cv: Condvar,
+}
+
+#[derive(PartialEq)]
+enum ControlState {
+    Run,
+    Paused,
+    Cancelled,
+}
+
+impl Control {
+    fn new() -> Self {
+        Control { inner: Mutex::new(ControlState::Run), cv: Condvar::new() }
+    }
+    /// Blocks while paused. Returns false when cancelled.
+    fn checkpoint(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            match *g {
+                ControlState::Run => return true,
+                ControlState::Cancelled => return false,
+                ControlState::Paused => {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+        }
+    }
+    fn pause(&self) {
+        *self.inner.lock().unwrap() = ControlState::Paused;
+    }
+    fn resume(&self) {
+        *self.inner.lock().unwrap() = ControlState::Run;
+        self.cv.notify_all();
+    }
+    fn cancel(&self) {
+        *self.inner.lock().unwrap() = ControlState::Cancelled;
+        self.cv.notify_all();
+    }
+    fn is_cancelled(&self) -> bool {
+        *self.inner.lock().unwrap() == ControlState::Cancelled
+    }
+}
+
+struct Job {
+    info: Mutex<JobInfo>,
+    control: Arc<Control>,
+    decisions: Arc<Mutex<Option<Vec<Resolution>>>>,
+}
+
+static JOBS: Mutex<Option<std::collections::HashMap<String, Arc<Job>>>> = Mutex::new(None);
+static JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn jobs_map() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, Arc<Job>>>> {
+    JOBS.lock().unwrap()
+}
+
+pub fn list_jobs() -> Vec<JobInfo> {
+    let guard = jobs_map();
+    let mut out: Vec<JobInfo> = match guard.as_ref() {
+        Some(m) => m.values().map(|j| j.info.lock().unwrap().clone()).collect(),
+        None => Vec::new(),
+    };
+    let rank = |s: &JobState| match s {
+        JobState::Running | JobState::Scanning | JobState::AwaitingDecision => 0,
+        JobState::Queued | JobState::Paused => 1,
+        _ => 2,
+    };
+    out.sort_by_key(|j| rank(&j.state));
+    out
+}
+
+fn set_state(job: &Arc<Job>, state: JobState) {
+    job.info.lock().unwrap().state = state;
+}
+
+/// Enqueue a copy/move. Plans immediately (pure reads): conflicts are reported
+/// via JobInfo.conflicts with state AwaitingDecision; the worker waits for
+/// `decide_job` resolutions before touching files. No-conflict jobs start at once.
+pub fn enqueue(sources: Vec<String>, dest_dir: String, mode: CopyMode, verify: bool) -> Result<JobInfo, String> {
+    let seq = JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("job-{}-{}", now_ms(), seq);
+    let bufs: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+    let dest = PathBuf::from(&dest_dir);
+    // Conflict enumeration (reads only): any dest name already taken.
+    let mut conflicts: Vec<ConflictItem> = Vec::new();
+    for src in &bufs {
+        if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
+            let d = dest.join(name);
+            if let Ok(m) = fs::symlink_metadata(&d) {
+                let sm = fs::symlink_metadata(src).ok();
+                conflicts.push(ConflictItem {
+                    source: src.to_string_lossy().into_owned(),
+                    dest: d.to_string_lossy().into_owned(),
+                    incoming_size: sm.as_ref().map(|x| x.len()),
+                    existing_size: Some(m.len()),
+                    incoming_mtime_ms: sm.and_then(|x| x.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
+                    existing_mtime_ms: m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
+                });
+            }
+        }
+    }
+    // Validate base plan (without conflict refusal): reuse plan_copy on a clean
+    // rename would refuse; so validate manually here for the no-conflict path.
+    let has_conflicts = !conflicts.is_empty();
+    let info = JobInfo {
+        id: id.clone(),
+        state: if has_conflicts { JobState::AwaitingDecision } else { JobState::Queued },
+        mode: mode.clone(),
+        dest_dir: dest_dir.clone(),
+        total_bytes: 0,
+        total_files: 0,
+        done_bytes: 0,
+        done_files: 0,
+        current_name: String::new(),
+        error: None,
+        conflicts: conflicts.clone(),
+        landed: Vec::new(),
+        sources: sources.clone(),
+    };
+    let job = Arc::new(Job {
+        info: Mutex::new(info.clone()),
+        control: Arc::new(Control::new()),
+        decisions: Arc::new(Mutex::new(None)),
+    });
+    {
+        let mut guard = jobs_map();
+        guard.get_or_insert_with(Default::default).insert(id.clone(), job.clone());
+    }
+    if !has_conflicts {
+        let j = job.clone();
+        std::thread::spawn(move || run_job(j, sources, dest_dir, mode, verify, Vec::new()));
+    }
+    Ok(info)
+}
+
+pub fn decide_job(id: &str, resolutions: Vec<Resolution>) -> Result<(), String> {
+    let job = {
+        let guard = jobs_map();
+        guard.as_ref().and_then(|m| m.get(id)).cloned().ok_or_else(|| format!("Job '{}' not found.", id))?
+    };
+    *job.decisions.lock().unwrap() = Some(resolutions);
+    set_state(&job, JobState::Queued);
+    let sources = job.info.lock().unwrap().sources.clone();
+    let dest_dir = job.info.lock().unwrap().dest_dir.clone();
+    let mode = job.info.lock().unwrap().mode.clone();
+    let conflicts = job.info.lock().unwrap().conflicts.clone();
+    let j = job.clone();
+    std::thread::spawn(move || run_job(j, sources, dest_dir, mode, true, conflicts));
+    Ok(())
+}
+
+pub fn pause_job(id: &str) -> Result<(), String> {
+    let job = find_job(id)?;
+    job.control.pause();
+    set_state(&job, JobState::Paused);
+    Ok(())
+}
+
+pub fn resume_job(id: &str) -> Result<(), String> {
+    let job = find_job(id)?;
+    job.control.resume();
+    set_state(&job, JobState::Running);
+    Ok(())
+}
+
+pub fn cancel_job(id: &str) -> Result<(), String> {
+    let job = find_job(id)?;
+    job.control.cancel();
+    Ok(())
+}
+
+pub fn clear_finished_jobs() -> usize {
+    let mut guard = jobs_map();
+    let Some(m) = guard.as_mut() else { return 0 };
+    let before = m.len();
+    m.retain(|_, j| {
+        let s = j.info.lock().unwrap().state.clone();
+        matches!(s, JobState::Queued | JobState::Scanning | JobState::AwaitingDecision | JobState::Running | JobState::Paused)
+    });
+    before - m.len()
+}
+
+fn find_job(id: &str) -> Result<Arc<Job>, String> {
+    let guard = jobs_map();
+    guard.as_ref().and_then(|m| m.get(id)).cloned().ok_or_else(|| format!("Job '{}' not found.", id))
+}
+
+fn run_job(job: Arc<Job>, sources: Vec<String>, dest_dir: String, mode: CopyMode, verify: bool, conflicts: Vec<ConflictItem>) {
+    set_state(&job, JobState::Scanning);
+    let bufs: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+    let dest = PathBuf::from(&dest_dir);
+    // Build plan pieces manually to honor per-conflict resolutions.
+    let resolutions: Vec<Resolution> = job.decisions.lock().unwrap().clone().unwrap_or_default();
+    let mut items: Vec<PlannedCopy> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut total_files: u64 = 0;
+    for src in &bufs {
+        let Some(name) = src.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else { continue };
+        let meta = match fs::symlink_metadata(src) { Ok(m) => m, Err(_) => continue };
+        let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+        let (bytes, files) = if is_dir {
+            let s = crate::fs_engine::dir_size(src, 1_000_000);
+            (s.size, s.files.max(1))
+        } else {
+            (meta.len(), 1)
+        };
+        let dest_path = dest.join(&name);
+        let conflict_idx = conflicts.iter().position(|c| c.source == src.to_string_lossy());
+        let mut final_dest = dest_path.clone();
+        let mut replace_existing = false;
+        if let Some(ci) = conflict_idx {
+            match resolutions.get(ci) {
+                Some(Resolution::Skip) | None => continue,
+                Some(Resolution::KeepBoth) => {
+                    final_dest = available_name(&dest, &name);
+                }
+                Some(Resolution::Replace) => {
+                    replace_existing = true;
+                }
+            }
+        }
+        total_bytes += bytes;
+        total_files += files;
+        items.push(PlannedCopy {
+            source: src.to_string_lossy().into_owned(),
+            dest: final_dest.to_string_lossy().into_owned(),
+            is_dir,
+            size: bytes,
+        });
+        let _ = replace_existing;
+    }
+    {
+        let mut g = job.info.lock().unwrap();
+        g.total_bytes = total_bytes;
+        g.total_files = total_files;
+    }
+    set_state(&job, JobState::Running);
+    let mut landed: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for item in &items {
+        if job.control.is_cancelled() {
+            set_state(&job, JobState::Cancelled);
+            return;
+        }
+        if !job.control.checkpoint() {
+            set_state(&job, JobState::Cancelled);
+            return;
+        }
+        {
+            let mut g = job.info.lock().unwrap();
+            g.current_name = Path::new(&item.source).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        let src = PathBuf::from(&item.source);
+        let destp = PathBuf::from(&item.dest);
+        // Replace flow: stage to temp sibling, verify, trash old, rename into place.
+        let exists = fs::symlink_metadata(&destp).is_ok();
+        let result = if exists {
+            let staging = staging_sibling(&destp);
+            match copy_tree_progress(&src, &staging, verify, &job) {
+                Ok(()) => {
+                    // Park existing in Trash, then move staging into place.
+                    let trash_res = trash::delete(&destp);
+                    match trash_res {
+                        Ok(()) => match fs::rename(&staging, &destp) {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                let _ = remove_path_quiet(&staging);
+                                Err(format!("Could not place '{}': {}", destp.display(), e))
+                            }
+                        },
+                        Err(e) => {
+                            let _ = remove_path_quiet(&staging);
+                            Err(format!("Could not replace '{}': {}", destp.display(), e))
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = remove_path_quiet(&staging);
+                    Err(e)
+                }
+            }
+        } else {
+            // Fresh dest: guard against races (create_new inside copy).
+            if fs::symlink_metadata(&destp).is_ok() {
+                let alt = available_name(destp.parent().unwrap_or(Path::new(".")), destp.file_name().and_then(|s| s.to_str()).unwrap_or("item"));
+                let alt_item = PlannedCopy { source: item.source.clone(), dest: alt.to_string_lossy().into_owned(), is_dir: item.is_dir, size: item.size };
+                match copy_tree_progress(&src, &alt, verify, &job) {
+                    Ok(()) => {
+                        if mode == CopyMode::Move { let _ = remove_source_tree(&src); }
+                        landed.push(alt_item.dest);
+                        update_progress(&job, item);
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                copy_tree_progress(&src, &destp, verify, &job)
+            }
+        };
+        match result {
+            Ok(()) => {
+                if mode == CopyMode::Move {
+                    let _ = remove_source_tree(&src);
+                }
+                landed.push(item.dest.clone());
+                update_progress(&job, item);
+            }
+            Err(e) => {
+                let _ = remove_path_quiet(&destp);
+                failures.push(e);
+            }
+        }
+    }
+    let mut g = job.info.lock().unwrap();
+    g.landed = landed.clone();
+    if job.control.is_cancelled() {
+        g.state = JobState::Cancelled;
+    } else if failures.is_empty() {
+        g.state = JobState::Finished;
+    } else if landed.is_empty() {
+        g.state = JobState::Failed;
+        g.error = Some(failures.join("\n"));
+    } else {
+        g.state = JobState::Finished;
+        g.error = Some(format!("{} item(s) could not be transferred.", failures.len()));
+    }
+    drop(g);
+    if !landed.is_empty() {
+        let entry = JournalEntry {
+            id: format!("tf-{}", now_ms()),
+            ts_ms: now_ms(),
+            kind: if mode == CopyMode::Move { "move".into() } else { "copy".into() },
+            from: items.iter().map(|i| i.source.clone()).collect(),
+            to: landed.clone(),
+            undone: false,
+            recovery_deadline_ms: None,
+        };
+        let _ = append_journal(&entry);
+    }
+}
+
+fn update_progress(job: &Arc<Job>, item: &PlannedCopy) {
+    let mut g = job.info.lock().unwrap();
+    g.done_bytes = g.done_bytes.saturating_add(item.size);
+    g.done_files = g.done_files.saturating_add(1);
+}
+
+fn staging_sibling(dest: &Path) -> PathBuf {
+    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("item").to_string();
+    let dir = dest.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let mut candidate = dir.join(format!(".{}.superfiles-staging-{}", name, now_ms()));
+    let mut n = 0u32;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        n += 1;
+        candidate = dir.join(format!(".{}.superfiles-staging-{}-{}", name, now_ms(), n));
+    }
+    candidate
+}
+
+fn copy_tree_progress(src: &Path, dest: &Path, verify: bool, job: &Arc<Job>) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("Could not read '{}': {}", src.display(), e))?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(src).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(&target, dest).map_err(|e| format!("Could not create link '{}': {}", dest.display(), e))?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(format!("'{}' is a link; links are not copied yet.", src.display()));
+        }
+    }
+    if meta.is_dir() {
+        fs::create_dir(dest).map_err(|e| format!("Could not create folder '{}': {}", dest.display(), e))?;
+        for entry in fs::read_dir(src).map_err(|e| format!("Could not read folder '{}': {}", src.display(), e))? {
+            if !job.control.checkpoint() {
+                return Err("Cancelled.".into());
+            }
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_tree_progress(&entry.path(), &dest.join(entry.file_name()), verify, job)?;
+        }
+        Ok(())
+    } else {
+        // Streaming file copy with checkpoints every chunk.
+        let mut input = fs::File::open(src).map_err(|e| format!("Could not read '{}': {}", src.display(), e))?;
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(dest)
+            .map_err(|e| format!("Could not create '{}': {}", dest.display(), e))?;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            if !job.control.checkpoint() {
+                return Err("Cancelled.".into());
+            }
+            let n = input.read(&mut buf).map_err(|e| format!("Could not read '{}': {}", src.display(), e))?;
+            if n == 0 { break; }
+            output.write_all(&buf[..n]).map_err(|e| format!("Could not write '{}': {}", dest.display(), e))?;
+        }
+        output.flush().ok();
+        if verify {
+            verify_equal(src, dest)?;
+        }
+        Ok(())
+    }
+}
+
+/// Batch rename (IMP-047, upstream RenameRules plan semantics): all-or-nothing
+/// renames from explicit (source, new_name) pairs. Preflight refuses the WHOLE
+/// batch on any problem (missing source, invalid name, unchanged name, two
+/// items aiming at one name, target held by a non-vacating file). Swaps and
+/// chains (A→B→C, incl. case-only) execute through temp siblings. Success
+/// appends ONE journal entry (kind "rename") so the batch undoes in one step.
+pub fn batch_rename(items: &[(PathBuf, String)]) -> Result<Vec<String>, String> {
+    use crate::fs_engine::{unique_temp_sibling, validate_new_name};
+    if items.is_empty() {
+        return Err("No items were selected.".to_string());
+    }
+    struct Job {
+        src: PathBuf,
+        parent: PathBuf,
+        new_name: String,
+        dest: PathBuf,
+    }
+    let mut jobs: Vec<Job> = Vec::with_capacity(items.len());
+    for (src, new_name) in items {
+        validate_new_name(new_name).map_err(|e| format!("“{}”: {}", src.display(), e))?;
+        fs::symlink_metadata(src)
+            .map_err(|_| format!("'{}' does not exist.", src.display()))?;
+        let parent = src.parent().ok_or_else(|| {
+            format!("Cannot rename '{}': it has no parent folder.", src.display())
+        })?;
+        if src.file_name().and_then(|s| s.to_str()) == Some(new_name.as_str()) {
+            return Err(format!("'{}' is unchanged.", src.display()));
+        }
+        jobs.push(Job {
+            src: src.clone(),
+            parent: parent.to_path_buf(),
+            new_name: new_name.clone(),
+            dest: parent.join(new_name),
+        });
+    }
+    // Two items must never aim at one name (case-insensitive: the rename
+    // would collide on case-insensitive filesystems).
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        for j in &jobs {
+            if !seen.insert(j.dest.to_string_lossy().to_lowercase()) {
+                return Err(format!("Two items would be named '{}'.", j.new_name));
+            }
+        }
+    }
+    // A target that exists is fine only when its holder vacates (a swap or a
+    // chain link): every job changes its name, so every source vacates.
+    let vacating: HashSet<String> = jobs
+        .iter()
+        .map(|j| j.src.to_string_lossy().to_lowercase())
+        .collect();
+    for j in &jobs {
+        if fs::symlink_metadata(&j.dest).is_ok()
+            && !vacating.contains(&j.dest.to_string_lossy().to_lowercase())
+        {
+            return Err(format!("'{}' already exists.", j.dest.display()));
+        }
+    }
+    // Phase 1: every source to a unique temp sibling.
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(jobs.len());
+    for j in &jobs {
+        let tmp = unique_temp_sibling(&j.parent);
+        if let Err(e) = fs::rename(&j.src, &tmp) {
+            for (s, t, _) in staged.iter().rev() {
+                let _ = fs::rename(t, s);
+            }
+            return Err(format!(
+                "Could not rename '{}': {}. Nothing was changed.",
+                j.src.display(),
+                e
+            ));
+        }
+        staged.push((j.src.clone(), tmp, j.dest.clone()));
+    }
+    // Phase 2: temps to finals.
+    let mut landed = 0usize;
+    for (src, tmp, dest) in &staged {
+        if let Err(e) = fs::rename(tmp, dest) {
+            for (s, _, d) in staged.iter().take(landed) {
+                let _ = fs::rename(d, s);
+            }
+            for (s, t, _) in staged.iter().skip(landed) {
+                let _ = fs::rename(t, s);
+            }
+            return Err(format!(
+                "Could not rename '{}': {}. Changes were rolled back.",
+                src.display(),
+                e
+            ));
+        }
+        landed += 1;
+    }
+    let entry = JournalEntry {
+        id: format!("rn-{}", now_ms()),
+        ts_ms: now_ms(),
+        kind: "rename".into(),
+        from: jobs.iter().map(|j| j.src.to_string_lossy().into_owned()).collect(),
+        to: jobs.iter().map(|j| j.dest.to_string_lossy().into_owned()).collect(),
+        undone: false,
+        recovery_deadline_ms: None,
+    };
+    let _ = append_journal(&entry);
+    Ok(jobs.iter().map(|j| j.dest.to_string_lossy().into_owned()).collect())
+}
+
+/// Undo the most recent journal entry (copy/move/trash/rename reversal):
+/// moves landed items back / trashes copies only when ownership paths still
+/// match the journal exactly (S4: never touch what took their place).
+/// Swap/chain undos (a `from` held by another pair's `to`) stage through temp
+/// siblings; a `from` held by anything else still refuses (this also closes a
+/// silent-overwrite hole where trash-undo skipped the from-free check).
+pub fn undo_last() -> Result<String, String> {
+    let mut entries = load_journal();
+    let Some(entry) = entries.iter_mut().rev().find(|e| !e.undone) else {
+        return Err("Nothing to undo.".to_string());
+    };
+    let renames_back = entry.kind != "copy";
+    let tos: HashSet<&String> = entry.to.iter().collect();
+    // Preflight: every `to` must exist; every `from` must be free unless a
+    // sibling pair vacates it (swap/chain).
+    for (from, to) in entry.from.iter().zip(entry.to.iter()) {
+        if fs::symlink_metadata(to).is_err() {
+            return Err(format!("Can't undo: '{}' is no longer there.", to));
+        }
+        if renames_back && fs::symlink_metadata(from).is_ok() && !tos.contains(from) {
+            return Err(format!("Can't undo: '{}' already exists again.", from));
+        }
+    }
+    let needs_stage = renames_back && entry.from.iter().any(|f| tos.contains(f));
+    let moved = if needs_stage {
+        undo_staged(entry)?
+    } else {
+        let mut moved = 0usize;
+        for (from, to) in entry.from.iter().zip(entry.to.iter()) {
+            let result: Result<(), String> = match entry.kind.as_str() {
+                "copy" => trash::delete(to).map_err(|e| e.to_string()),
+                _ => fs::rename(to, from).map_err(|e| e.to_string()),
+            };
+            match result {
+                Ok(()) => moved += 1,
+                Err(e) => return Err(format!("Undo stopped after {} item(s): {}", moved, e)),
+            }
+        }
+        moved
+    };
+    entry.undone = true;
+    // Persist undone flag by rewriting journal (load-safe: full rewrite here is
+    // our own writer path, not the load path S7 protects).
+    if let Some(path) = journal_path() {
+        let mut text = String::new();
+        for e in &entries {
+            if let Ok(line) = serde_json::to_string(e) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        let _ = fs::write(&path, text);
+    }
+    Ok(format!("Undid {} item(s).", moved))
+}
+
+/// Swap/chain undo: every `to` moves to a temp sibling first, then temps move
+/// to their `from`s. Mid-flight failures roll back best-effort and report how
+/// far the undo got (same message shape as the direct path).
+fn undo_staged(entry: &JournalEntry) -> Result<usize, String> {
+    use crate::fs_engine::unique_temp_sibling;
+    let pairs: Vec<(&String, &String)> = entry.from.iter().zip(entry.to.iter()).collect();
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
+    for (from, to) in &pairs {
+        let to_path = PathBuf::from(to);
+        let parent = to_path.parent().ok_or_else(|| format!("Can't undo: '{}' has no parent folder.", to))?;
+        let tmp = unique_temp_sibling(parent);
+        if let Err(e) = fs::rename(&to_path, &tmp) {
+            for (_, t, o) in staged.iter().rev() {
+                let _ = fs::rename(t, o);
+            }
+            return Err(format!("Undo stopped after 0 item(s): {}", e));
+        }
+        staged.push((PathBuf::from(from), tmp, to_path));
+    }
+    let mut moved = 0usize;
+    for (from, tmp, _) in &staged {
+        if let Err(e) = fs::rename(tmp, from) {
+            // Landed pairs go back to their `to`s; the rest (still temps, the
+            // failed one included) go back to theirs.
+            for (f, _, o) in staged.iter().take(moved) {
+                let _ = fs::rename(f, o);
+            }
+            for (_, t, o) in staged.iter().skip(moved) {
+                let _ = fs::rename(t, o);
+            }
+            return Err(format!("Undo stopped after {} item(s): {}", moved, e));
+        }
+        moved += 1;
+    }
+    Ok(moved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Journal tests share the real history file (backed up + restored): they
+    // must not run concurrently with each other.
+    static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_root(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -398,6 +1055,27 @@ mod tests {
 
     fn cleanup(root: &Path) {
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn backup_journal() -> (Option<PathBuf>, Option<PathBuf>) {
+        let path = journal_path();
+        let bak = path.as_ref().map(|p| p.with_extension("testbak"));
+        if let (Some(p), Some(b)) = (path.as_ref(), bak.as_ref()) {
+            let _ = fs::copy(p, b);
+            let _ = fs::remove_file(p);
+        }
+        (path, bak)
+    }
+
+    fn restore_journal(saved: (Option<PathBuf>, Option<PathBuf>)) {
+        let (path, bak) = saved;
+        if let (Some(p), Some(b)) = (path, bak) {
+            let _ = fs::remove_file(&p);
+            if b.exists() {
+                let _ = fs::copy(&b, &p);
+                let _ = fs::remove_file(&b);
+            }
+        }
     }
 
     #[test]
@@ -512,6 +1190,7 @@ mod tests {
 
     #[test]
     fn journal_survives_corrupt_tail() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
         let path = journal_path().unwrap();
         let dir = path.parent().unwrap().to_path_buf();
         let backup = if path.exists() {
@@ -545,5 +1224,116 @@ mod tests {
             let _ = fs::copy(&b, &path);
             let _ = fs::remove_file(&b);
         }
+    }
+
+    #[test]
+    fn batch_rename_happy_path_keeps_contents() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("rn_happy");
+        write(&root.join("src/a.txt"), "A");
+        write(&root.join("src/b.txt"), "B");
+        let out = batch_rename(&[
+            (root.join("src/a.txt"), "a1.txt".into()),
+            (root.join("src/b.txt"), "b1.txt".into()),
+        ])
+        .unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(fs::read_to_string(root.join("src/a1.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(root.join("src/b1.txt")).unwrap(), "B");
+        assert!(!root.join("src/a.txt").exists());
+        let journaled = load_journal();
+        assert_eq!(journaled.len(), 1);
+        assert_eq!(journaled[0].kind, "rename");
+        assert_eq!(journaled[0].from.len(), 2);
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn batch_rename_swap_exchanges_contents() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("rn_swap");
+        write(&root.join("a.txt"), "A");
+        write(&root.join("b.txt"), "B");
+        batch_rename(&[
+            (root.join("a.txt"), "b.txt".into()),
+            (root.join("b.txt"), "a.txt".into()),
+        ])
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "A");
+        // One-step undo reverses the swap through staged temps.
+        undo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "B");
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn batch_rename_chain_and_case_only() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("rn_chain");
+        write(&root.join("a.txt"), "A");
+        write(&root.join("b.txt"), "B");
+        write(&root.join("Notes.txt"), "N");
+        batch_rename(&[
+            (root.join("a.txt"), "b.txt".into()),
+            (root.join("b.txt"), "c.txt".into()),
+            (root.join("Notes.txt"), "NOTES.txt".into()),
+        ])
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(root.join("c.txt")).unwrap(), "B");
+        assert!(!root.join("a.txt").exists());
+        let notes = if root.join("NOTES.txt").exists() {
+            root.join("NOTES.txt")
+        } else {
+            root.join("Notes.txt")
+        };
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "N");
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn batch_rename_refusals_change_nothing() {
+        let root = temp_root("rn_refuse");
+        write(&root.join("a.txt"), "A");
+        write(&root.join("b.txt"), "B");
+        write(&root.join("taken.txt"), "T");
+        // Collision with an outsider.
+        let err = batch_rename(&[
+            (root.join("a.txt"), "a2.txt".into()),
+            (root.join("b.txt"), "taken.txt".into()),
+        ])
+        .unwrap_err();
+        assert!(err.contains("already exists"), "{}", err);
+        // Two items, one name.
+        let err = batch_rename(&[
+            (root.join("a.txt"), "same.txt".into()),
+            (root.join("b.txt"), "same.txt".into()),
+        ])
+        .unwrap_err();
+        assert!(err.contains("Two items"), "{}", err);
+        // Invalid name.
+        let err = batch_rename(&[(root.join("a.txt"), "bad/name".into())]).unwrap_err();
+        assert!(err.contains("not allowed"), "{}", err);
+        // Unchanged.
+        let err = batch_rename(&[(root.join("a.txt"), "a.txt".into())]).unwrap_err();
+        assert!(err.contains("unchanged"), "{}", err);
+        // Missing source.
+        let err = batch_rename(&[(root.join("ghost.txt"), "x.txt".into())]).unwrap_err();
+        assert!(err.contains("does not exist"), "{}", err);
+        // Nothing moved by any refusal.
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(root.join("taken.txt")).unwrap(), "T");
+        assert!(!root.join("a2.txt").exists());
+        assert!(!root.join("same.txt").exists());
+        cleanup(&root);
     }
 }

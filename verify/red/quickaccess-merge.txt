@@ -1,0 +1,7 @@
+# made by 100x verify mutate
+# command: node verify/quickaccess-merge.mjs
+# defect: ui/app.js:276 condition: typeof p !== "string" becomes true
+# exit: 1
+# digest: 6d8a0fa69caaa11c
+FAIL  quickaccess-merge. a planted defect made the check fail at ui/app.js:276: condition: typeof p !== "string" becomes true (exit 1)
+normalizePlacePath("C:\\") = "", expected "c:\\"
