@@ -5910,6 +5910,12 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (mod && ev.key === "[") { ev.preventDefault(); goBack(); return; }
   if (mod && ev.key === "]") { ev.preventDefault(); goForward(); return; }
+  if (mod && ev.key.toLowerCase() === "z") {
+    ev.preventDefault();
+    if (ev.shiftKey) { toast("Redo arrives with the journal fold (Phase 3 remainder)."); return; }
+    invoke("undo_last_transfer").then((m) => { toast(m); loadCurrent(); }).catch((e) => toast(String(e), true));
+    return;
+  }
   if (mod && ev.key.toLowerCase() === "o") {
     ev.preventDefault();
     const sel = selectedEntries();

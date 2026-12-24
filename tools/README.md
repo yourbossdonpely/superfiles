@@ -16,6 +16,7 @@ Rule for this repo: **all helper scripts, downloaded tools, and one-off utilitie
 | `bench.ps1` | Runs the Rust-engine performance gates (list 2,000 files, fixture size walk, filename search) from `src-tauri/examples/bench.rs` and prints timings. |
 | `icon-inventory.py` | Scans upstream Swift for every `systemSymbolName:`/symbol use and writes `docs/ICON_INVENTORY.md` — the exact icon port target (37 SF Symbols). |
 | `sync-github-issues.py` | Creates GitHub issues for every unimplemented IMP ledger row (idempotent). Gate: `docs/guide/implementation.md` §5. |
+| `update-ledger.py` | Flips IMP statuses in `docs/guide/implementation.md` (+ optional progress-log line). Gate helper for ledger updates. |
 | `view-shot.ps1` | Screenshots one named view (`icons/list/columns/gallery/disk`) of the fixture: launches the app, presses Ctrl+1..5, captures with PrintWindow. |
 
 ## Run them

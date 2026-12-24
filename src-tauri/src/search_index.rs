@@ -869,8 +869,133 @@ pub struct SearchResult {
     pub chips: Vec<String>,
 }
 
+/// Deterministic plain-English interpreter subset (upstream QueryInterpreter).
+/// Only applies when the explicit parse found no filters. Returns a rewritten
+/// query string plus chip labels, or None when nothing interpretable was found.
+pub fn interpret_plain_english(raw: &str) -> Option<(String, Vec<String>)> {
+    let lower = raw.to_lowercase();
+    let explicit = parse_query(raw);
+    let has_explicit = !explicit.exts.is_empty()
+        || !explicit.kinds.is_empty()
+        || explicit.min_size.is_some()
+        || explicit.max_size.is_some()
+        || explicit.min_mtime.is_some()
+        || explicit.scope_path.is_some()
+        || explicit.regex_raw.is_some();
+    if has_explicit {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut chips: Vec<String> = Vec::new();
+    let mut consumed = lower.clone();
+
+    // kind words
+    let kind_words: [(&str, &str, &str); 14] = [
+        ("videos bigger", "video", "Movies"),
+        ("videos", "video", "Movies"),
+        ("movies", "video", "Movies"),
+        ("films", "video", "Movies"),
+        ("clips", "video", "Movies"),
+        ("footage", "video", "Movies"),
+        ("photos", "image", "Pictures"),
+        ("pictures", "image", "Pictures"),
+        ("images", "image", "Images"),
+        ("pdfs", "pdf", "PDFs"),
+        ("pdf", "pdf", "PDFs"),
+        ("music", "audio", "Music"),
+        ("songs", "audio", "Music"),
+        ("folders", "folder", "Folders"),
+    ];
+    for (word, kind, chip) in kind_words {
+        if consumed.contains(word) {
+            parts.push(format!("kind:{}", kind));
+            chips.push(chip.to_string());
+            consumed = consumed.replace(word, " ");
+            break;
+        }
+    }
+    // size relations: "(bigger|larger|over|above|at least) [than] N unit" etc.
+    let re_size = regex::Regex::new(
+        r"(bigger|larger|greater|heavier|more|over|above|exceeding|at least|smaller|less|lighter|under|below|at most|up to|no more|than)\s*(?:than\s*)?(\d+(?:\.\d+)?)\s*(tb|gb|mb|kb|tib|gib|mib|kib|b)?",
+    )
+    .ok()?;
+    if let Some(m) = re_size.find(&lower) {
+        let text = &lower[m.start()..m.end()];
+        let caps = re_size.captures(text)?;
+        let op = caps.get(1)?.as_str();
+        let num = caps.get(2)?.as_str();
+        let unit = caps.get(3).map(|u| u.as_str()).unwrap_or("b");
+        let bound = parse_size_bound(&format!("{}{}", num, unit))?;
+        if matches!(op, "smaller" | "less" | "lighter" | "under" | "below" | "at most" | "up to" | "no more") {
+            parts.push(format!("size:<={}", bound));
+            chips.push(format!("Under {}", crate::fs_engine::format_bytes_pub(bound as u64)));
+        } else {
+            parts.push(format!("size:>={}", bound));
+            chips.push(format!("Over {}", crate::fs_engine::format_bytes_pub(bound as u64)));
+        }
+        consumed = consumed.replace(text, " ");
+    }
+    // date relations
+    if consumed.contains("last week") {
+        parts.push("modified:>14d".into());
+        chips.push("Last week".into());
+        consumed = consumed.replace("last week", " ");
+    } else if consumed.contains("this week") {
+        parts.push("modified:>7d".into());
+        chips.push("This week".into());
+        consumed = consumed.replace("this week", " ");
+    } else if consumed.contains("last month") {
+        parts.push("modified:>60d".into());
+        chips.push("Last month".into());
+        consumed = consumed.replace("last month", " ");
+    } else if consumed.contains("today") {
+        parts.push("modified:today".into());
+        chips.push("Today".into());
+        consumed = consumed.replace("today", " ");
+    } else if consumed.contains("yesterday") {
+        parts.push("modified:yesterday".into());
+        chips.push("Yesterday".into());
+        consumed = consumed.replace("yesterday", " ");
+    }
+    if consumed.contains("older than") {
+        parts.push("modified:>30d".into());
+        chips.push("Older".into());
+    }
+    // named/called/titled ... X
+    let re_named = regex::Regex::new(r"(?:named|called|titled|name contains|starting with)\s+([^\s]+)").ok()?;
+    if let Some(caps) = re_named.captures(&consumed) {
+        let term = caps.get(1)?.as_str().trim_matches('"').to_string();
+        if !term.is_empty() {
+            parts.push(term);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    // Keep leftover plain terms (minus fillers) as searchable terms.
+    let fillers = ["than", "from", "with", "the", "a", "an", "in", "of", "bigger", "larger", "smaller", "over", "under", "videos", "movies", "pdfs", "photos"];
+    let leftover: Vec<String> = consumed
+        .split_whitespace()
+        .filter(|w| !fillers.contains(w) && w.chars().any(|c| c.is_alphanumeric()))
+        .map(|w| w.to_string())
+        .collect();
+    for t in leftover.iter().take(3) {
+        if !parts.iter().any(|p| p == t) {
+            parts.push(t.clone());
+        }
+    }
+    Some((parts.join(" "), chips))
+}
+
 pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, String> {
-    let q = parse_query(raw_query);
+    let mut effective = raw_query.to_string();
+    let mut natural_chips: Vec<String> = Vec::new();
+    if let Some((rewritten, chips)) = interpret_plain_english(raw_query) {
+        effective = rewritten;
+        natural_chips = chips;
+    }
+    let q = parse_query(&effective);
+    let _ = &natural_chips;
     let conn = open_db()?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1109,7 +1234,15 @@ pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, Strin
     Ok(SearchResult {
         total: total_matched,
         hits: scored,
-        chips: build_chips(&q),
+        chips: {
+            let mut c = natural_chips.clone();
+            for chip in build_chips(&q) {
+                if !c.contains(&chip) {
+                    c.push(chip);
+                }
+            }
+            c
+        },
     })
 }
 
@@ -1323,6 +1456,19 @@ mod tests {
         assert!(q3.min_mtime.is_some());
         let q4 = parse_query("size:empty");
         assert_eq!((q4.min_size, q4.max_size), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn plain_english_interpreter_basics() {
+        let (q, chips) = interpret_plain_english("videos bigger than 500 MB").unwrap();
+        assert!(q.contains("kind:video"), "{}", q);
+        assert!(q.contains("size:>=500000000") || q.contains("500000000"), "{}", q);
+        assert!(chips.iter().any(|c| c.contains("Movies")), "{:?}", chips);
+        let (q2, chips2) = interpret_plain_english("pdfs from last week").unwrap();
+        assert!(q2.contains("pdf"), "{}", q2);
+        assert!(chips2.iter().any(|c| c.contains("week") || c.contains("Week")), "{:?}", chips2);
+        // Explicit filters suppress interpretation.
+        assert!(interpret_plain_english("kind:video size:>1gb").is_none());
     }
 
     #[test]
