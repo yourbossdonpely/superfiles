@@ -59,6 +59,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+#[cfg(not(windows))]
 fn wait_for<F: FnMut() -> Option<PathBuf>>(mut probe: F, timeout: Duration) -> Option<PathBuf> {
     let start = Instant::now();
     loop {

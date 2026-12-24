@@ -2181,6 +2181,7 @@ function previewContent(entry, big) {
   if (pvExt === "kra" || pvExt === "ora" || pvExt === "sketch" || pvExt === "procreate") return previewDesign(entry, wrap, note);
   if (pvExt === "ipynb") return previewNotebook(entry, wrap, note);
   if (pvExt === "cer" || pvExt === "crt" || pvExt === "der" || pvExt === "pem") return previewCert(entry, wrap, note);
+  if (pvExt === "parquet" || pvExt === "pq") return previewParquet(entry, wrap, note);
   if (cat === "text") {
     const ext = extOf(entry);
     const isCode = CODE_EXTS.has(ext);
@@ -2238,6 +2239,53 @@ function formatCertValidity(c) {
   const span = formatDate(c.not_before_ms) + " → " + formatDate(c.not_after_ms);
   if (c.is_expired) return span + "  ·  EXPIRED";
   return span;
+}
+function previewParquet(entry, wrap, note) {
+  const d = document.createElement("div");
+  d.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.55";
+  d.textContent = "Reading parquet schema…";
+  wrap.appendChild(d);
+  invoke("preview_parquet", { path: entry.path })
+    .then((info) => {
+      d.innerHTML = "";
+      const head = document.createElement("div");
+      head.style.cssText = "color:var(--secondary);font-size:12px;margin-bottom:8px";
+      head.textContent = `Parquet · ${info.num_rows.toLocaleString()} rows · ${info.num_row_groups} row group(s) · ${formatSize(info.file_size)}${info.created_by ? " · written by " + info.created_by : ""}`;
+      d.appendChild(head);
+      if (info.columns?.length) {
+        const tbl = document.createElement("table");
+        tbl.className = "insp-rows";
+        tbl.style.cssText = "width:100%;border-collapse:collapse;font-size:12.5px";
+        const th = document.createElement("tr");
+        for (const h of ["Column", "Physical type", "Logical type", "Repetition"]) {
+          const td = document.createElement("th");
+          td.textContent = h;
+          td.style.cssText = "text-align:left;padding:4px 8px 4px 0;color:var(--secondary);font-weight:600;border-bottom:1px solid var(--border)";
+          th.appendChild(td);
+        }
+        tbl.appendChild(th);
+        for (const c of info.columns) {
+          const tr = document.createElement("tr");
+          for (const v of [c.path, c.physical_type, c.logical_type, c.repetition]) {
+            const td = document.createElement("td");
+            td.textContent = v;
+            td.style.cssText = "padding:4px 8px 4px 0;border-bottom:1px solid var(--border);word-break:break-word";
+            tr.appendChild(td);
+          }
+          tbl.appendChild(tr);
+        }
+        d.appendChild(tbl);
+      }
+      const kvEntries = Object.entries(info.key_value || {});
+      if (kvEntries.length) {
+        const kvBox = document.createElement("div");
+        kvBox.style.cssText = "margin-top:10px;font-size:12px;color:var(--secondary)";
+        kvBox.textContent = "Metadata: " + kvEntries.map(([k, v]) => `${k}=${v}`).join(" · ");
+        d.appendChild(kvBox);
+      }
+    })
+    .catch((e) => { d.textContent = "Parquet preview unavailable: " + e; });
+  return wrap;
 }
 function previewCert(entry, wrap, note) {
   const d = document.createElement("div");
