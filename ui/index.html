@@ -219,6 +219,21 @@
   </div>
 </div>
 
+<div id="shelf" hidden aria-label="Shelf">
+  <div class="shelf-head">
+    <span class="shelf-grip" id="shelf-grip" draggable="true" title="Drag all shelf items out">⠿</span>
+    <span class="shelf-title">Shelf</span>
+    <span class="shelf-count" id="shelf-count"></span>
+    <button class="icon-btn shelf-close" id="shelf-close" aria-label="Close Shelf" title="Close Shelf">✕</button>
+  </div>
+  <div class="shelf-items" id="shelf-items"></div>
+  <div class="shelf-actions">
+    <button class="modal-btn" id="shelf-copy" title="Copy the shelf items into the current folder">Copy Here</button>
+    <button class="modal-btn" id="shelf-move" title="Move the shelf items into the current folder">Move Here</button>
+    <button class="modal-btn" id="shelf-clear" title="Remove all items from the Shelf">Clear</button>
+  </div>
+</div>
+
 <div id="palette" hidden>
   <div class="pal-backdrop" id="pal-backdrop"></div>
   <div class="pal-card" role="dialog" aria-label="Command palette">

@@ -1,290 +1,241 @@
-# Handoff — Super Files by Don PELY (session paused 2026-12-23)
+# Handoff / audit — Super Files by Don PELY (updated 2026-12-24)
 
-This file is the complete continuation guide. If you are an agent picking up
-tonight: read this file first, then `docs/guide/implementation.md` (the
-ledger — the source of truth for what is built), then the sections below in
-order. Do not guess what is done: everything below was true when the previous
-session stopped, with the tree green (106/106 cargo tests, zero warnings).
+Read this file first, then `docs/guide/implementation.md` (the ledger — the
+source of truth for every IMP row), then `docs/PARITY_CHECKLIST.md` (158-row
+parity matrix). Everything below was true at handoff time and the tree was
+clean and pushed.
 
-## 1. Status snapshot
+## 1. Status snapshot (2026-12-24, end of day)
 
-- **HEAD:** `058387b` (Phase 3 seam). **Everything since is UNCOMMITTED** in
-  the working tree by standing owner rule (see §2). Do not commit unless the
-  owner explicitly asks — this overrides the 100x skill's "commit often".
-- **Uncommitted work (11 modified, 12 untracked):**
-  - Modified: `docs/PARITY_CHECKLIST.md`, `docs/guide/implementation.md`,
-    `src-tauri/Cargo.lock`, `src-tauri/Cargo.toml`, `src-tauri/src/fs_engine.rs`,
-    `src-tauri/src/lib.rs`, `src-tauri/src/search_index.rs`,
-    `src-tauri/src/transfer.rs`, `ui/app.js`, `ui/index.html`, `ui/styles.css`
-  - New files: `src-tauri/src/{agent,archive,book_preview,font_preview,
-    grid_preview,remote,remote_edit,sftp,ssh_config,terminal,track_preview}.rs`,
-    `ui/vendor/xterm/` (xterm.js 6.0.0 + fit addon 0.11.0, MIT, LICENSE kept)
-- **IMP-054 slices 1–9 DONE** (FTP/FTPS, SFTP, agent, ssh-config, ProxyJump,
-  save-back, chains, hop passwords, hop keys). **Slice 10 (terminal) is
-  BACKEND-DONE, UI-NOT-STARTED** — see §6 for the exact remaining steps.
-- **Next queued feature:** IMP-055 Windows Quick Access import (new ledger
-  row, Not started) — full spec in §7. The owner also asked that upcoming
-  builds follow the **100x skill** workflow (loaded from
-  `~/.agents/skills/100x/SKILL.md` on 2026-12-23; **no 100x pipeline has been
-  run yet** — the first 100x build starts with you).
-- **Parity:** 158 rows — Done 2, Partial 72, Not started 84 (recount command
-  in §9; the ledger §5 rule 4 line matches).
+- **Branch:** `master`, remote `https://github.com/yourbossdonpely/superfiles`.
+  **The working tree is clean and every change is pushed to `origin master`.**
+  `HEAD` is the commit with subject “Shelf panel (⌥⌘S) + handoff/audit refresh”
+  (run `git log -1 --oneline` to confirm; earlier batch commits are listed in
+  §3).
+- **Checks at handoff:** `cargo test --manifest-path src-tauri/Cargo.toml`
+  → **151 passed, 0 failed, zero warnings**; `node --check ui/app.js` → clean;
+  `python tools/verify-foundation.py` → “All foundation checks passed.”
+- **Ledger (`docs/guide/implementation.md`): 47 rows → 41 Done, 5 Partial,
+  1 Not started.** Partial rows: IMP-049 (other AI's claim — check its note),
+  IMP-052 (left: parquet, OneNote; Sketch/Procreate), IMP-054 (left: cloud
+  storage, SMB, Docker containers, FTPS live TLS handshake, connection pools),
+  IMP-090 (release: Windows/Linux CI green, macOS job queued), IMP-093 (manual
+  QA/UI campaign). Not started: IMP-094 (judge re-review — needs an external
+  judge).
+- **Parity (`docs/PARITY_CHECKLIST.md`, 158 rows): 2 Done / 99 Partial /
+  57 Not started.** The counts line in ledger §5 rule 4 and `README.md` match.
+- **GitHub issues:** 5 open at handoff — #28 (IMP-049, other AI's claim), #31,
+  #33, #34, #35. Issues mirror ledger rows (`tools/sync-github-issues.py`);
+  the other AI closes issues when it marks rows Done.
+- **Not verified visually:** no agent has looked at the new UI in a browser
+  (shelf panel, archive/design previews, eject menu, etc.). The owner checks
+  visuals. Treat all new UI as “built + syntax-checked, visual pass pending”.
 
 ## 2. Standing conventions (do not break these)
 
-1. **Keep work uncommitted** unless the owner explicitly asks to commit/push.
-   (Owner rule — wins over any skill default, including 100x's.)
-2. **Ledger + parity in the same change:** every implementation change updates
-   `docs/guide/implementation.md` (row + progress log) AND
-   `docs/PARITY_CHECKLIST.md` (row notes) AND recounts the 158 rows. The
-   verifier hard-fails if the ledger is missing.
-3. **Verify with real evidence before reporting done:** `cargo test`
-   (whole `--lib` suite), `node --check ui/app.js`, and
-   `python tools/verify-foundation.py`. Zero warnings is the bar.
-4. **Final chat replies** in this project end with exactly 3 lines in a
-   `[SUGGEST]...[/SUGGEST]` block (chip label `|`, full follow-up message),
-   are self-contained (never assume earlier answers were visible), and keep
-   responses short with file links as descriptive Markdown links.
-5. **Rust changes go through the editing tools**, never paste-only. New
-   behavior gets committed tests next to the code it covers (toy servers in
-   `remote.rs`/`sftp.rs` tests modules); throwaway probes live in `$env:TEMP`
-   and stay out of the repo.
-6. **No secrets in the repo.** Test keys are generated at runtime
-   (seeded `StdRng`, never committed fixtures).
+1. **Commit and push immediately.** Owner rule (RUNBOOK §1c, 2026-12-24):
+   every verified major change is committed and pushed to `origin master` in
+   the same turn. No finished batch waits in the worktree.
+2. **Ledger + parity in the same commit:** every change updates the IMP row
+   (status, code paths, evidence), the progress log line, the matching
+   `docs/PARITY_CHECKLIST.md` row note, the parity counts (158 rows), the
+   counts line in `docs/guide/implementation.md` §5.4, and the counts in
+   `README.md`. `python tools/verify-foundation.py` must pass.
+3. **Verify before claiming done:** `cargo test --manifest-path
+   src-tauri/Cargo.toml` (whole suite, zero warnings), `node --check
+   ui/app.js`, `python tools/verify-foundation.py`. For UI work that was never
+   viewed, say “visual pass pending” in the row and in the reply.
+4. **Two AIs can share the working tree.** The other AI runs in parallel:
+   - Before starting a batch, check `git fetch` / `git log origin/master` /
+     `git status` to see what it is editing (uncommitted hunks) and avoid
+     those functions/files.
+   - Claim the ledger row(s) first: write “CLAIMED by parallel AI (date): …”
+     into the Status cell of the row, commit only `docs/guide/implementation.md`
+     and push. Remove the claim when the work lands.
+   - If both AIs changed the same file, stage only your hunks (split `git
+     diff` by `@@` and `git apply --cached --recount` from a patch written
+     under `.git/`).
+   - The other AI often commits with `git add -A`; your work may already be
+     in its commit — check `git status` and `git log` before pushing.
+   - If a push is rejected, `git fetch`, integrate, push again.
+5. **Final replies** are short, in plain English, and end with the 3-line
+   `[SUGGEST]` block (chip label `|` full follow-up message). Report only
+   what was checked; say what was not checked.
+6. **No secrets in the repo.** Test keys are generated at runtime. Rust
+   checks that touch the real `servers.json` must hold `TEST_SERVERS_LOCK`
+   and back up/restore the file.
+7. **Docs for every change:** HANDOFF (this file) is refreshed at the end of
+   each session; the ledger progress log is the chronological record.
 
-## 3. Doc map (where truth lives)
+## 3. What was built in the latest sessions (2026-12-24)
 
-| File | Role |
+Committed history (newest last; all on `origin master`):
+
+| Commit (short) | Content |
 |---|---|
-| `docs/guide/HANDOFF.md` (this file) | Session continuation: state, specs, gotchas |
-| `docs/guide/implementation.md` | **Ledger (hard gate):** every IMP row, code paths, evidence, progress log |
-| `docs/PARITY_CHECKLIST.md` | 158-row upstream-parity matrix with per-row notes |
-| `README.md` | Public entry: status, features, build/test, doc pointers |
-| `NOTICE.md` | GPL + MIT attributions (Strata upstream + vendored xterm.js) |
-| `docs/RUNBOOK.md` | Agent working rules incl. the sub-agent gate (§1) |
-| `docs/PORTING_PLAN.md`, `docs/VIEWS_SPEC.md`, `docs/SEARCH_INDEX_SPEC.md`, `docs/COPY_QUEUE_SPEC.md` | Phase specs (reference; dated evidence rows are history) |
-| `docs/QA_GATES.md`, `docs/JUDGE_PHASE1.md` | QA gates + old judge verdict (history; B1 still open) |
-| `docs/DESIGN_SPEC.md`, `docs/ICON_INVENTORY.md` | Design + icon targets |
-| `tools/README.md` | Every helper script (check-env, verify, smoke, bench…) |
-| `ui/vendor/xterm/README.md` | What is vendored, versions, how to upgrade |
-| `.100x/STATE.md`, `.100x/decisions.tsv` | 100x-suite state (refreshed this session; see §4) |
+| `d1c9f85` and earlier | Phase 1 core + views, queue lanes/reorder/conflict sheet, retry + space check, file identity undo/redo, inspector cards/tags/comments, syntax highlighting, slideshow, lazy disk sizes, sidebar Frequent/Tags, archive compress, index reconcile, cert preview |
+| `a41d21a`, `9ec67b0`, `afd6903`, `bf59043`, `fc67e03`, `70873c8` (other AI) | IMP-051 PDF previews, palette slash listing, pane2 Icons/Gallery, IMP-020 created column, IMP-024 treemap drill-in, IMP-025 global defaults, IMP-028 folder-tree mode, trash work swept |
+| `d64ccaf` | IMP-049 preview toolbar (line numbers, Wrap, Find), IMP-022 columns fit-to-names, IMP-023 gallery Index Sheet (⌘Return), IMP-031 tab drag-reorder + drag to other pane |
+| `2841133` | IMP-053 Git + Scripts cards: new `git.rs` (read-only Git, hooks/fsmonitor/external diff/textconv off, prompts off), branch pill, M/A/D/R/U/! badges, View Changes diff modal, Scripts card (lists only, never runs) |
+| `afd6903`/`bf59043` sweep | IMP-045: `duplicate_paths`, Duplicate ⌘D, Verify Copies toggle, Compare Selected Files modal; Delete Immediately + Empty Trash (`trash_ops.rs`) |
+| `19a0192`, `c5c9213`, `71b0b68` (other AI) | IMP-043 live search refresh, IMP-047 EXIF camera tokens (Done); commit-immediately gate in RUNBOOK; `tools/progress-report.py` |
+| `5af1f07` (other AI) | IMP-041 encrypted-at-rest search index (AES-256-GCM envelope, keychain key) — Done |
+| `15a36bb` (parallel AI) | **Package archives** (`.apk`, `.ipa`, `.jar`, `.whl`, `.nupkg`, `.vsix`, `.xpi`, plus `.cbz`/`.epub` browse/extract as zip; `list_archive` labels jar/apk/ipa/whl/…; 1 Rust test) + **design previews** `.kra`/`.ora` (`design_preview.rs`: saved `mergedimage.png` or `Thumbnails/thumbnail.png`, canvas size, layer names, bounded; 3 Rust tests; `preview_design` command + `previewDesign` card) |
+| `a466107` (parallel AI) | **Frecency ranking in palette** (`freqRank` from `sf-freq`; prefix tier first, then frecency) + **Eject volume ⌘E** (`volumes.rs`: Windows kernel32 lock/dismount/allow-removal/eject-media for removable drives and optical discs, refuses system/fixed/network; macOS `diskutil eject`; Linux `umount` on `/proc/mounts` removable mounts; 2 Rust tests; drive context menu, palette, shortcut rows) |
+| `91c3ee3` (other AI) | IMP-044 palette indexed results — palette row marked Done |
+| HEAD (this commit) | **Shelf panel (⌥⌘S)**: floating 240×210 panel (`#shelf` in `ui/index.html`, `.shelf-*` in `ui/styles.css`, Shelf section in `ui/app.js`), persisted in `sf-shelf`; collect by dropping file-list rows or OS files, context-menu/palette “Add to Shelf”/“Add Selection to Shelf”; drag one item or the ⠿ grip to drag all out onto any drop target; Copy Here / Move Here via the transfer queue; Clear; double-click reveals; + this handoff/audit refresh |
 
-## 4. 100x state
+Parity rows flipped Not started → Partial in these sessions: Packages
+(JAR/APK/IPA/WHL), Preview design files `.kra/.ora`, Frecency ranking in
+search/palette, Eject volume (⌘E), Shelf (⌥⌘S).
 
-- The owner chose **"Load the 100x skill"** for upcoming feature builds.
-  The skill body was read from `~/.agents/skills/100x/SKILL.md` (v0.1.8).
-  No 100x pipeline stages, judges, commits, or tags have been run — the
-  first 100x-driven build is still ahead of you.
-- The `100x` CLI exists at `~/.local/bin/100x.cmd` (Windows). It was NOT
-  used this session.
-- Conflict resolved: 100x says "commit locally and often"; the owner's
-  standing rule says keep everything uncommitted. **Owner rule wins —
-  do not commit** until the owner says so.
-- `.100x/STATE.md` was refreshed by hand to true values (it was stale from
-  2026-12-16). If you run the 100x pipeline, let the tool own it from there.
-- `decisions.tsv` has the session's key decisions appended (xterm vendoring,
-  poll-based shell). New decisions go there in the same 6-column shape.
+## 4. Architecture map (what lives where)
 
-## 5. Architecture map (what lives where)
+Rust (`src-tauri/src/`, crate `superfiles_lib`; every command needs a
+`#[tauri::command]` fn in `lib.rs` AND an entry in `generate_handler!`; async
+commands use `spawn_blocking`):
 
-Rust (`src-tauri/src/`, crate `superfiles_lib`, Tauri 2 commands in `lib.rs`,
-all async commands use `spawn_blocking`):
-
-| Module | Owns |
+| Module | Owns / status |
 |---|---|
-| `fs_engine.rs` | Local filesystem engine (list/sizes/search/create/rename/trash-plan) |
-| `transfer.rs` | Copy queue + journal/undo + batch rename + plan/execute |
-| `archive.rs` | zip/tar/tar.gz list/extract |
-| `search_index.rs` | SQLite FTS index + notify watcher + large-files/duplicates |
-| `grid_preview.rs` | Delimited/SQLite/XLSX/ODS parsing (+ `quick-xml 0.43`, `zip`) |
-| `book_preview.rs` | EPUB/CBZ/CBT/subs/JSONL + STL/3MF part unpack |
-| `font_preview.rs` | Font parsing (TTF/OTF/WOFF/WOFF2 shapes, TTC) |
-| `track_preview.rs` | GPX/KML/GeoJSON tracks |
-| `remote.rs` | Server profiles (`servers.json`, no secrets) + OS vault (keyring) + FTP/FTPS engine (suppaftp/rustls) + all `*_remote` dispatch by `kind` |
-| `sftp.rs` | SFTP engine (russh 0.67 + ring backend, russh-sftp 4.0): `connect_ssh` legs, `SftpConn`/`SshConn`, known_hosts TOFU trust, toy SSH/SFTP test server |
-| `agent.rs` | SSH-agent auth (russh agent client + `Signer` impl) + fake-agent tests |
-| `ssh_config.rs` | `~/.ssh/config` parser (Host blocks, first-match-wins, wildcards, `%` tokens) |
-| `remote_edit.rs` | Save-back sessions (stage → notify watcher → debounced upload + `remote-saved-back` event) |
-| `terminal.rs` | **(slice 10, backend done)** pty shell sessions: open/write/poll/resize/close over `connect_ssh` (jump chains work); output drained as base64 |
-| `lib.rs` | Tauri command surface + registration list (every command must be added in BOTH places) |
+| `fs_engine.rs` | Local filesystem engine (list/sizes/create/rename/trash-plan, `same_volume`) |
+| `transfer.rs` | Copy queue, lanes, conflicts, verify, journal/undo/redo, batch rename, `duplicate_paths`, `conflict_diff`, file identity (kernel32 FFI on Windows) |
+| `archive.rs` | zip/tar/tar.gz list/extract/member-read/compress; package containers `.apk .ipa .jar .whl .nupkg .vsix .xpi .cbz .epub` are zip; `zip_format_label`; 7z/rar unsupported |
+| `design_preview.rs` | `.kra` / `.ora` saved artwork + size + layers (new, 3 tests) |
+| `book_preview.rs` | EPUB/CBZ/CBT/subs/JSONL + STL/3MF + base64 helpers (`base64_encode` pub) |
+| `grid_preview.rs` | Delimited/SQLite/XLSX/ODS parsing (quick-xml, rusqlite bundled, zip) |
+| `font_preview.rs`, `track_preview.rs`, `cert_preview.rs` | Font (TTF/OTF/WOFF/TTC), GPX/KML/GeoJSON, PEM/DER certs |
+| `exif.rs` | EXIF camera tokens for search (IMP-047) |
+| `search_index.rs` | SQLite FTS index, notify watcher, reconcile, large-files/duplicates, query syntax/scoring, encrypted index (IMP-041), palette index search |
+| `git.rs` | Read-only Git helpers (`git_info`, `git_diff`) — never runs hooks/diff drivers; 4 tests incl. live temp repo |
+| `trash_ops.rs` | Permanent delete guards, Recycle Bin stats/empty (Windows FFI; Unix Trash folders); 4 tests |
+| `volumes.rs` | `eject_volume` (removable media only; 2 tests) |
+| `quickaccess.rs` | Windows Quick Access pin import (PowerShell/COM; best-effort) |
+| `remote.rs`, `sftp.rs`, `ssh_config.rs`, `agent.rs`, `remote_edit.rs`, `terminal.rs` | FTP/FTPS, SFTP (russh 0.67, russh-sftp 4.0), SSH agent, ssh_config, save-back edit sessions, remote terminal sessions |
+| `lib.rs` | Tauri command surface + registration |
 
-Key shared pieces: `TrustHandler` (known_hosts check/learn, `SUPERFILES_TEST_KNOWN_HOSTS`
-seam for tests), `TEST_SERVERS_LOCK` + `with_saved_profile` (all tests touching
-`servers.json` MUST hold it — FTP and SFTP suites share the real file with
-backup/restore), memory vault under `#[cfg(test)]`, one global tokio runtime
-(`sftp::runtime()`, `sftp::block_on`, both `pub(crate)`).
+Test seams and locks: `TEST_SERVERS_LOCK` + backup/restore of the REAL
+`servers.json` for all tests touching profiles; memory vault under
+`#[cfg(test)]`; `JOURNAL_LOCK` for tests touching the journal; scratch
+`SUPERFILES_TEST_KNOWN_HOSTS`; toy FTP/SFTP servers in `remote.rs`/`sftp.rs`.
 
 JS (`ui/app.js`, plain script, no bundler; `node --check` is the gate):
 
-- Remotes section (~line 4280+): `isRemotePath`, `parseRemoteUrl` (ftp/sftp
-  schemes), `remoteUrl/remoteParent/remoteJoin/buildRemoteCrumbs`,
-  `listDirAny`, connect modal (protocol switch, key/agent/jump/ssh-config
-  rows), `list_servers`/`save_server` flows, edit sessions
-  (`openForEditing`/`finishEditing` + `remote-saved-back` listener).
-- Tauri calls go through `invoke(cmd, args)` (`window.__TAURI__.core`);
-  camelCase args map to snake_case Rust params. Events via guarded
-  `window.__TAURI__.event.listen`.
-- Headless harnesses live in `$env:TEMP` (`sftp-url-test.mjs`,
-  `sftp-jump-test.mjs`, …): they extract pure functions from `app.js` source
-  and assert. Re-run, don't rewrite, unless the function changed.
+- State in `S` (per-folder prefs, entries, rows, selection …), window/tabs in
+  `W`; localStorage keys `sf-freq`, `sf-tags`, `sf-comments`, `sf-shelf`,
+  `sf-verify-copies`, `sf-session-v1`, etc.
+- Views: `renderAll` dispatch → icons/list/columns/gallery/disk; dual pane via
+  `renderSecondPane` (pane hosts); tabs (`tabstrip-0/1`).
+- Search: `onSearchInput` → Rust `search_index`/`search_names` (index) or
+  `S.filter` (folder); palette in `openPalette`/`buildPaletteItems` (+
+  `buildPaletteSlashListing`, `buildPaletteIndexResults`, `freqRank`).
+- Previews: `previewContent` dispatch → `previewDesign`, `previewComic`,
+  `previewCert`, `previewNotebook`, `gridPreviewStatic`, `previewPdf`,
+  archive listing (`list_archive`, `read_archive_member`,
+  `extract_archive`), etc. Quick Look reuses the same code.
+- DnD: `DD.paths`, `onDragStart`/`onDragOver`/`onDrop`, `dropTransfer`,
+  `decideDrop`, `spring`; Shelf uses the same drop pipeline.
+- Other surfaces: `appendInspectorCards`, `openGitChanges`,
+  `compareSelectedModal`, `duplicatePaths`, `deleteImmediately`,
+  `emptyTrashConfirm`, `ejectCurrentVolume`, `viewOptionsModal`, Save/Load
+  session, `initShelf`.
+- Tauri calls go through `invoke(cmd, args)`; camelCase JS args map to
+  snake_case Rust params. Events via guarded `window.__TAURI__.event.listen`.
 
-## 6. Slice 10 remaining work: terminal panel UI (backend DONE)
+UI files: `ui/index.html` (overlays: `#shelf`, `#index-sheet`, `#quicklook`,
+`#palette`, `#transfers-panel`, `#slideshow`), `ui/styles.css`,
+`ui/themes.json`, `ui/vendor/{xterm,pdfjs}`.
 
-Backend state (all green, do not rebuild): `terminal.rs` with
-`open_remote_shell(server_id, cols, rows)`,
-`write_remote_shell(session_id, data: String)`,
-`poll_remote_shell(session_id) -> {data_b64, alive}`,
-`resize_remote_shell(session_id, cols, rows)`,
-`close_remote_shell(session_id)`; commands registered in `lib.rs`.
-Tests: `terminal::tests::{unknown_shell_ids, size_clamp}`,
-`sftp::tests::{shell_roundtrip, shell_through_jump}`,
-`remote::tests::shell_refuses_ftp` (FTP rightly refused).
-Toy shell in `sftp.rs` tests answers every line with `got: <line>` after a
-`toy-sh ready` banner. xterm 6.0.0 + fit 0.11.0 vendored at
-`ui/vendor/xterm/` (UMD globals `Terminal`, `FitAddon`; CSS included).
+Tools (`tools/`): `verify-foundation.py` (hard gates: ledger, names, license,
+parity counts), `progress-report.py` (checklist printer),
+`sync-github-issues.py` (GitHub issues mirror ledger rows),
+`update-ledger.py`, `check-env.ps1`, `check-clean.ps1`, `smoke.ps1`,
+`bench.ps1`, `view-shot.ps1`, `make-fixture.py`, `make-icon.py`,
+`icon-inventory.py`.
 
-What is NOT done (your job):
+## 5. Open work / next steps for the next agent
 
-1. `ui/index.html`: add `<link rel="stylesheet" href="vendor/xterm/css/xterm.css">`
-   in `<head>` and `<script src="vendor/xterm/lib/xterm.js">` +
-   `<script src="vendor/xterm/lib/addon-fit.js">` before `app.js`.
-   Add a terminal drawer container, e.g.
-   `<div id="term-panel" hidden><div id="term-head">…title + close…</div><div id="term-body"></div></div>`
-   near `#transfers-panel` (~line 191).
-2. `ui/styles.css`: bottom-drawer styles (fixed height ~300px, dark bg,
-   resizable is optional — skip it).
-3. `ui/app.js`: `openTerminal(serverId)` — create `new Terminal({cols,rows,
-   theme})`, `new FitAddon.FitAddon()`, open into `#term-body`, fit,
-   `open_remote_shell`, `term.onData(d => write_remote_shell(...))`, and a
-   ~120ms poll loop (`poll_remote_shell` → base64-decode →
-   `term.write`; on `!alive` show "shell closed" + cleanup). Close button
-   stops polling and calls `close_remote_shell`. Entry points: sidebar
-   server context menu ("Open Terminal", SFTP only) and/or a remote toolbar
-   button — pick one, keep it small.
-4. Base64 decode in JS: `Uint8Array.from(atob(b64), c => c.charCodeAt(0))`
-   then `term.write(bytes)`.
-5. Resize: on drawer/window resize, `fit.proposeDimensions()` (guard nulls)
-   → `term.resize` + `resize_remote_shell`.
-6. Docs: close out slice 10 in the IMP-054 row + progress log + parity SFTP
-   row (assert counts!), then full verify (§9).
+1. **Read the ledger and parity matrix first.** Pick the next unclaimed
+   Partial or Not started row. Check `git fetch` + `git status` + `git log`
+   for the other AI's activity, then claim the row (convention §2.4).
+2. **IMP-052 leftovers:** Parquet preview (needs a Parquet reader; no crate
+   exists in `Cargo.toml` yet — pick a maintained pure-Rust one or propose
+   one), OneNote `.one` preview; Sketch/Procreate design previews (parity row
+   is Partial); WOFF2 needs a Brotli crate; CBR needs a RAR crate.
+3. **IMP-054 leftovers:** cloud storage (S3/Azure/GCS), SMB, Docker
+   containers, FTPS live TLS handshake test, connection pools.
+4. **Parity Not started rows (57 at handoff):** run
+   `python tools/progress-report.py` (or read `docs/PARITY_CHECKLIST.md`) to
+   list them. Highlights seen in earlier audits: search filter syntax
+   (`ext:`, `kind:`, `size:`, `modified:`, `in:`, `!word`, quoted phrases),
+   regex search + Match Case, Filters popover, plain-English queries, content
+   search/embeddings, download-source search, search index settings,
+   workspaces, session restore audit, New Window (⌘N, single Tauri window
+   today), Compare & Sync, sandbox worker, markup, summaries, models
+   `.npy`/GGUF, tags in search, project cleanup, Open in Terminal for local
+   folders, SMB, containers, cloud, Bonjour, Settings window, localization,
+   URL scheme, updates, Ask Strata, sounds.
+5. **IMP-090 release:** Windows/Linux CI jobs green; macOS job queued —
+   owner/CI action. **IMP-093:** manual QA gates through the real UI — needs
+   a human. **IMP-094:** judge re-review — needs an external judge.
+6. **Visual pass:** the owner must look at the new UI (shelf, previews, eject
+   menu, palette ranking, status badges, etc.) in a running build.
+7. **Refresh this file at the end of each session** (state, commits, checks,
+   open items) so the next platform can continue without guessing.
 
-Gotchas: xterm `Terminal` global exists only when the vendor scripts load —
-guard with `typeof Terminal === "undefined"` + toast. Do NOT auto-open the
-panel; only on user action. One shell per panel is fine (no tabs).
+## 6. Commands cheat sheet (Git Bash on Windows; POSIX syntax)
 
-## 7. IMP-055 Quick Access spec (next feature, NOT started)
-
-Owner request (2026-12-23, verbatim intent): when the app starts, automatically
-import Windows File Explorer Quick Access pins so moving to this software is
-smooth. Nothing is implemented; no code exists. Agreed approach (from the
-pausing session — validate, don't blindly trust):
-
-- **Source: pinned items only** (deliberate user pins, not auto frequent
-  folders). Enumerate via PowerShell + Shell COM, no new Rust deps:
-  `(New-Object -ComObject Shell.Application).Namespace("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}").Items()`,
-  keep items whose verbs include "Unpin from Quick access", emit `.Path`
-  lines. Filter to existing filesystem paths (skip virtual items).
-- **Rust:** new `src-tauri/src/quickaccess.rs`:
-  `quick_access_pins() -> Vec<String>` (spawns PowerShell, parses stdout;
-  **best-effort: any failure yields empty vec, never an error** — startup
-  must not break) + `#[tauri::command] import_quick_access()`.
-  `#[cfg(windows)]` for the shell-out; other platforms return empty.
-- **JS:** at startup (after places load), call `import_quick_access` once and
-  merge new paths into sidebar Places idempotently (match by normalized path;
-  additive only — never remove user entries). Mark imported entries so a
-  future "unpin" can distinguish them (e.g. `source: "quickaccess"`).
-- **Tests:** strict parser unit tests on fixture PowerShell output (pins,
-  frequent-only items skipped, virtual items skipped, empty/garbage input);
-  a lenient smoke test that the command runs without error. Headless test
-  the JS merge if you make it a pure function (recommended).
-- **Docs:** flip IMP-055 to Partial with evidence, note the sidebar parity
-  row (no new parity row — not upstream parity), progress log line.
-- Rejected alternative: parsing
-  `Recent/AutomaticDestinations/f01b4d95cf55d32a.automaticDestinations-ms`
-  (OLE compound + DestList forensics — hundreds of lines). Revisit only if
-  the COM route proves unreliable.
-- Read `ui/app.js` `renderSidebar` + Places persistence first (know where
-  `S.places` lives and how it is saved) before writing the merge.
-
-## 8. Backlog after that (ledger ID order)
-
-1. Finish slice 10 terminal UI (§6), then IMP-055 (§7).
-2. IMP-054 remainder: cloud/SMB/containers + connection pools +
-   FTPS-live-handshake test (toy is plaintext; FTPS verify path untested).
-3. IMP-052 leftovers: certs/OneNote/parquet/3D-models-beyond-STL-3MF/design/
-   notebooks + WOFF2 + CBR + TTC face picker.
-4. IMP-094 judge re-review (needs an external judge; cannot self-perform).
-5. Blocked (IMP-090/091/092): GitHub remote + issues + release — owner action.
-
-## 9. Commands cheat sheet (PowerShell syntax — this is Windows)
-
-```powershell
-cargo test --manifest-path src-tauri/Cargo.toml          # full Rust suite (106/106 green, zero warnings)
-node --check ui/app.js                                   # JS syntax gate
-python tools/verify-foundation.py                        # repo hard gates (ledger, names, license)
-node $env:TEMP/sftp-url-test.mjs                         # headless URL asserts (24)
-node $env:TEMP/sftp-jump-test.mjs                        # headless jump-field asserts (8)
-npm test                                                 # node check + cargo test (package.json)
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml    # full Rust suite (151/151 at handoff, zero warnings)
+node --check ui/app.js                             # JS syntax gate
+python tools/verify-foundation.py                  # repo hard gates
+python tools/progress-report.py                    # print the full parity checklist
+npm test                                           # node check + cargo test (package.json)
+git fetch origin && git status --short && git log --oneline -3
 ```
 
-Parity recount (run after every checklist edit; must stay 158 rows):
+Parity recount (must total 158):
 
-```powershell
-$rows = Get-Content docs/PARITY_CHECKLIST.md | Select-String "^\| .* \| (Done|Partial|Not started|Blocked) \|"
-"total: $($rows.Count)"
-$rows | ForEach-Object { if ($_ -match "\| (Done|Partial|Not started|Blocked) \|") { $matches[1] } } | Group-Object | Select-Object Name, Count
+```bash
+python - <<'EOF'
+t = open("docs/PARITY_CHECKLIST.md", encoding="utf-8").read()
+main = t.split("## No Windows/Linux equivalent")[0]
+c = {"Done":0,"Partial":0,"Not started":0}
+for line in main.splitlines():
+    if not line.startswith("| "): continue
+    cells = [x.strip() for x in line.strip().strip("|").split("|")]
+    if len(cells) >= 3 and cells[2] in c: c[cells[2]] += 1
+print(c, sum(c.values()))
+EOF
 ```
 
-Current counts: Done 2, Partial 72, Not started 84.
+## 7. Gotchas (hard-won, do not relearn)
 
-## 10. Gotchas (hard-won, do not relearn)
-
-- **PowerShell lies about failures:** cargo writes "Compiling/Finished" to
-  stderr, which PowerShell surfaces as `NativeCommandError`/exit 1 even on
-  success. Capture to a string and read `test result:` / `$LASTEXITCODE`
-  instead of trusting the exit code. Same for `Select-String` finding nothing
-  (exit 1 = no match, not an error).
-- **PowerShell has no `Select-String -Recurse`**; recurse with
-  `Get-ChildItem -Recurse -Filter *.rs | Select-String`. No `&&`/`||`
-  (syntax errors on 5.1); no `grep`/`cat`/`head`/`ls` semantics.
-- **`Set-Content` can corrupt Unicode:** always use `-Encoding UTF8` (and
-  `-NoNewline` when round-tripping file bytes) or curly quotes/apostrophes
-  in user-facing strings get mangled. Verify after every scripted rewrite.
-- **Disk filled to zero mid-session** (C: hit 0 bytes, ENOSPC build errors,
-  space freed itself later). If builds fail with "not enough space", check
-  `Get-PSDrive` before touching code; never delete user files to fix it.
-- **Vendored crates are the API truth:** `~/.cargo/registry/src/*/russh-0.67.1`,
-  `russh-sftp-4.0.0`, `ssh-key-0.7.1` were read directly for every signature.
-  Docs/age drift — always re-check the source, especially:
-  - `russh_sftp::protocol::SftpString` is a **`pub type SftpString = String`**
-    alias unless the `raw-string` feature is on (it is off here).
-  - russh `Signer::auth_sign` must return `to_sign` + the **outer `string`**
-    wrapped signature (missing wrapper = server EOF + disconnect; took hours
-    to find — see `agent.rs` comment).
-  - russh agent `authenticate_publickey_with` returns `Ok(Failure)` (not Err)
-    when the driver dies — a dead session looks like a refusal.
-- **`rand` 0.10:** `OsRng` is gone (use seeded `StdRng` for infallible
-  `CryptoRng`; `SysRng` is fallible `TryRng` and does NOT satisfy
-  `PrivateKey::random`).
-- **tokio:** `tokio::io::split` returns Arc-based `ReadHalf`/`WriteHalf`
-  (there is no `OwnedWriteHalf` in `tokio::io`); `server::Session` is NOT
-  `Clone`; `Channel` is NOT `Clone`; `ChannelOpenHandle` must be
-  accept()ed or the channel is auto-rejected.
-- **Async + std Mutex:** never hold a `std::sync::MutexGuard` across `.await`
-  (future becomes `!Send`). Clone an `Arc` out under a short lock, or use
-  `tokio::sync::Mutex`. Same for guard temporaries in `if let` + tail
-  expressions (bind to a variable first).
-- **russh test seams (all intentional, keep them):**
-  `SUPERFILES_TEST_KNOWN_HOSTS` (scratch known_hosts),
-  `stash_test_agent` (pre-connected fake agent stream),
-  `TEST_SERVERS_LOCK` + backup/restore of the REAL `servers.json`,
-  memory vault under `#[cfg(test)]`.
-- **Tauri:** camelCase JS args → snake_case Rust params automatically; every
-  command needs the `#[tauri::command]` fn AND a registration-list entry;
-  `AppHandle::emit` needs `use tauri::Emitter`.
-- **`ui/vendor/xterm/` is 500KB of MIT code** — never "clean it up", never
-  edit the bundles; upgrade by replacing files (see its README).
-- **Known untested-by-design:** FTPS live TLS handshake (toy is plaintext),
-  RSA agent path, cert identities, in-app visuals for ALL recent slices
-  (browser verification was never performed — the owner checks visually).
-
+- **Terminal is Git Bash, not PowerShell.** Use POSIX (`ls`, `mv`, `rm`, `cp`,
+  `grep`); write paths with `/`. PowerShell only via a `.ps1` file. PowerShell
+  reports stderr as errors even on success (cargo “Finished” lines).
+- **Windows kernel32 FFI signatures must match across the crate.** `transfer.rs`
+  declares `CreateFileW -> *mut c_void` and `CloseHandle(*mut c_void) -> i32`;
+  `volumes.rs` was aligned to the same types to avoid “redeclared with a
+  different signature” warnings.
+- **Rust tests on Windows:** `Path::join("/repo","src/a.rs")` yields
+  `/repo\src/a.rs`; compare with `root.join(...)`.
+- **zip-based previews must be bounded** (read caps, member-name validation,
+  50k entry cap in archive.rs); never extract member paths from previews.
+- **Tauri:** camelCase JS args → snake_case Rust params; register every
+  command in BOTH `lib.rs` places; `AppHandle::emit` needs `use tauri::Emitter`.
+- **Async + std Mutex:** never hold a `std::sync::MutexGuard` across `.await`.
+- **russh seams (keep):** `SUPERFILES_TEST_KNOWN_HOSTS`, `stash_test_agent`,
+  `TEST_SERVERS_LOCK`, memory vault under `#[cfg(test)]`. `rand` 0.10 has no
+  `OsRng`; use seeded `StdRng`. See `agent.rs`/`sftp.rs` comments for the
+  agent signature wrapper and `authenticate_publickey_with` behaviour.
+- **`ui/vendor/` is vendored MIT code** (xterm 6.0.0 + fit 0.11.0, pdf.js) —
+  never edit bundles; replace files to upgrade.
+- **Visuals untested by agents:** no browser/screenshot verification was done
+  for any recent UI slice; the owner checks visually.
+- **Known untested by design:** FTPS live TLS handshake (toy is plaintext),
+  RSA agent path, cert identities, real removable-media eject on hardware,
+  cross-window Shelf.
+- **Open design decisions:** Shelf items stored in `sf-shelf` (viewer-local,
+  max 100, local paths only); tags/comments/frecency are viewer-local
+  localStorage (no sync); Scripts card lists project scripts but never runs
+  them; Git helpers are read-only.

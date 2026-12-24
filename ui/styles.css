@@ -1027,3 +1027,39 @@ body.dual-on #statusbar { display: none; }
 .history-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-state { font-size: 11px; color: var(--secondary); white-space: nowrap; }
 .history-empty { padding: 18px 14px; font-size: 12.5px; color: var(--secondary); text-align: center; }
+
+/* Shelf (⌥⌘S floating panel) */
+#shelf {
+  position: fixed; right: 18px; bottom: 34px; z-index: 78;
+  width: 240px; height: 210px;
+  display: flex; flex-direction: column;
+  background: color-mix(in srgb, var(--window) 92%, transparent);
+  backdrop-filter: blur(18px) saturate(1.5);
+  border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.30);
+  overflow: hidden;
+}
+#shelf[hidden] { display: none; }
+#shelf.shelf-drop { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent), 0 16px 44px rgba(0, 0, 0, 0.30); }
+.shelf-head { display: flex; align-items: center; gap: 6px; padding: 7px 8px 6px 10px; border-bottom: 1px solid var(--border); flex: 0 0 auto; }
+.shelf-grip { cursor: grab; color: var(--secondary); font-size: 14px; line-height: 1; padding: 2px 3px; border-radius: 5px; user-select: none; }
+.shelf-grip:hover { background: var(--hover); }
+.shelf-grip:active { cursor: grabbing; }
+.shelf-title { font-size: 12px; font-weight: 600; }
+.shelf-count { font-size: 11px; color: var(--secondary); background: var(--chip); border-radius: 8px; padding: 0 6px; min-width: 0; }
+.shelf-count:empty { display: none; }
+.shelf-close { margin-left: auto; width: 22px; height: 22px; font-size: 11px; border-radius: 6px; }
+.shelf-close:hover { background: var(--hover); }
+.shelf-items { flex: 1 1 auto; overflow-y: auto; padding: 4px 5px; display: flex; flex-direction: column; gap: 1px; }
+.shelf-empty { padding: 14px 10px; font-size: 11.5px; line-height: 1.45; color: var(--secondary); text-align: center; }
+.shelf-item { display: flex; align-items: center; gap: 6px; padding: 4px 5px; border-radius: 7px; cursor: grab; user-select: none; }
+.shelf-item:hover { background: var(--hover); }
+.shelf-item:active { cursor: grabbing; }
+.shelf-ic { flex: 0 0 16px; display: grid; place-items: center; color: var(--secondary); }
+.shelf-name { flex: 1 1 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shelf-rm { flex: 0 0 18px; width: 18px; height: 18px; border-radius: 5px; font-size: 12px; line-height: 1; color: var(--secondary); opacity: 0; }
+.shelf-item:hover .shelf-rm, .shelf-rm:focus-visible { opacity: 1; }
+.shelf-rm:hover { background: var(--chip); color: var(--text); }
+.shelf-actions { display: flex; gap: 4px; padding: 6px 7px 7px; border-top: 1px solid var(--border); flex: 0 0 auto; }
+.shelf-actions .modal-btn { flex: 1 1 0; padding: 4px 4px; font-size: 11px; border-radius: 7px; white-space: nowrap; }
+.shelf-actions .modal-btn:disabled { opacity: 0.4; cursor: default; }

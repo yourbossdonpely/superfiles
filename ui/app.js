@@ -2752,6 +2752,7 @@ function entryContextItems(entry) {
     { sep: true },
     { label: inMulti ? `Rename ${targets.length} Items…` : "Rename…", hint: inMulti ? "" : "F2", action: () => { if (inMulti) batchRenameModal(targets); else renameEntry(entry); } },
     ...(remote ? [] : [{ label: inMulti ? `Duplicate ${targets.length} Items` : "Duplicate", hint: MOD + "+D", action: () => duplicatePaths(targets.map((t) => t.path)) }]),
+    ...(remote ? [] : [{ label: inMulti ? `Add ${targets.length} Items to Shelf` : "Add to Shelf", action: () => { const n = addToShelf(targets); toast(n ? `Added ${n} item${n === 1 ? "" : "s"} to Shelf` : "Already on the Shelf"); if (n && !shelfOpen) toggleShelf(true); } }]),
     ...(targets.length === 2 && targets.every((t) => !t.is_dir && !isRemotePath(t.path)) ? [{ label: "Compare Selected Files…", action: () => compareSelectedModal() }] : []),
     ...(remote ? [] : [{ label: inMulti ? `Compress ${targets.length} Items…` : "Compress…", action: () => compressEntries(targets) }]),
     ...(remote
@@ -2887,6 +2888,7 @@ function shortcutsModal() {
       [`${MOD}+D`, "Duplicate selected item(s)"],
       [`${MOD}+Alt+K`, "Connect to Server…"],
       [`${MOD}+E`, "Eject the removable drive or disc holding the selection"],
+      [`⌥${MOD}+S`, "Show or hide the Shelf (collect files, copy/move them later)"],
       ["Esc", "Close preview / menus, or clear search"],
     ];
     const table = document.createElement("table"); table.className = "shortcuts-table";
@@ -3097,6 +3099,149 @@ async function ejectCurrentVolume(pathOverride) {
       if (S.home) await navigate(S.home);
     }
   } catch (e) { toast(String(e), true); }
+}
+
+/* ---------------- Shelf (⌥⌘S floating panel) ---------------- */
+const LS_SHELF = "sf-shelf";
+let shelfOpen = false;
+function getShelf() {
+  try {
+    const v = JSON.parse(localStorage.getItem(LS_SHELF) || "[]");
+    return Array.isArray(v) ? v.filter((x) => x && typeof x.path === "string" && !isRemotePath(x.path)) : [];
+  } catch (e) { return []; }
+}
+function saveShelf(items) {
+  try { localStorage.setItem(LS_SHELF, JSON.stringify(items.slice(0, 100))); } catch (e) { /* storage full — shelf stays session-only */ }
+}
+function addToShelf(items) {
+  const shelf = getShelf();
+  const seen = new Set(shelf.map((x) => x.path));
+  let added = 0;
+  for (const raw of items) {
+    const e = typeof raw === "string" ? { path: raw } : raw;
+    if (!e || !e.path || isRemotePath(e.path) || seen.has(e.path)) continue;
+    seen.add(e.path);
+    shelf.push({ path: e.path, name: e.name || baseName(e.path), dir: !!e.is_dir });
+    added++;
+  }
+  if (added) saveShelf(shelf);
+  renderShelf();
+  return added;
+}
+function removeFromShelf(path) {
+  saveShelf(getShelf().filter((x) => x.path !== path));
+  renderShelf();
+}
+function toggleShelf(force) {
+  const el = $("shelf");
+  if (!el) return;
+  shelfOpen = typeof force === "boolean" ? force : !shelfOpen;
+  el.hidden = !shelfOpen;
+  if (shelfOpen) renderShelf();
+}
+function renderShelf() {
+  const box = $("shelf-items");
+  if (!box) return;
+  const items = getShelf();
+  $("shelf-count").textContent = items.length ? String(items.length) : "";
+  $("shelf-copy").disabled = !items.length;
+  $("shelf-move").disabled = !items.length;
+  $("shelf-clear").disabled = !items.length;
+  box.innerHTML = "";
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "shelf-empty";
+    empty.textContent = "Drag files here to keep them handy. Drag the grip out to a folder, or use Copy/Move Here.";
+    box.appendChild(empty);
+    return;
+  }
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "shelf-item";
+    row.draggable = true;
+    row.title = it.path;
+    const ic = document.createElement("span"); ic.className = "shelf-ic";
+    ic.innerHTML = svgKind({ is_dir: !!it.dir, extension: (it.name.split(".").pop() || "").toLowerCase(), name: it.name }, 15);
+    const nm = document.createElement("span"); nm.className = "shelf-name"; nm.textContent = it.name;
+    const rm = document.createElement("button"); rm.className = "shelf-rm"; rm.textContent = "×"; rm.title = "Remove from Shelf"; rm.setAttribute("aria-label", `Remove ${it.name} from Shelf`);
+    rm.addEventListener("click", (ev) => { ev.stopPropagation(); removeFromShelf(it.path); });
+    row.append(ic, nm, rm);
+    row.addEventListener("dragstart", (ev) => {
+      DD.paths = [it.path];
+      DD.seq++;
+      try {
+        ev.dataTransfer.effectAllowed = "copyMove";
+        ev.dataTransfer.setData("text/plain", it.path);
+      } catch (e) { /* DD.paths still carries it */ }
+    });
+    row.addEventListener("dragend", () => endDrag());
+    row.addEventListener("dblclick", () => {
+      const entry = findEntry(it.path);
+      if (entry) { if (entry.is_dir) navigate(entry.path); else openEntry(entry); return; }
+      const parent = parentPath(it.path);
+      if (parent) {
+        navigate(parent).then(() => {
+          const idx = (S.rows || []).findIndex((r) => r.entry && r.entry.path === it.path);
+          if (idx >= 0) { S.focusIndex = idx; selectOnly(it.path); renderAll(); renderInspector(); }
+        }).catch(() => {});
+      }
+    });
+    box.appendChild(row);
+  }
+}
+function shelfDragAll(ev) {
+  const items = getShelf();
+  if (!items.length || !ev.dataTransfer) return;
+  DD.paths = items.map((x) => x.path);
+  DD.seq++;
+  try {
+    ev.dataTransfer.effectAllowed = "copyMove";
+    ev.dataTransfer.setData("text/plain", DD.paths.join("\n"));
+  } catch (e) { /* DD.paths still carries them */ }
+}
+function shelfCopyMove(mode) {
+  const items = getShelf();
+  if (!items.length) { toast("The Shelf is empty."); return; }
+  if (isRemotePath(S.path)) { toast("Open a local folder first, then Copy/Move Here.", true); return; }
+  let paths = items.map((x) => x.path);
+  if (mode === "move") paths = paths.filter((p) => parentPath(p) !== S.path);
+  if (!paths.length) { toast("Those items are already in this folder."); return; }
+  dropTransfer(paths, S.path, mode);
+  saveShelf(getShelf().filter((x) => !paths.includes(x.path)));
+  renderShelf();
+}
+function initShelf() {
+  const el = $("shelf");
+  if (!el) return;
+  $("shelf-grip").addEventListener("dragstart", shelfDragAll);
+  $("shelf-grip").addEventListener("dragend", () => endDrag());
+  $("shelf-close").addEventListener("click", () => toggleShelf(false));
+  $("shelf-clear").addEventListener("click", () => { saveShelf([]); renderShelf(); });
+  $("shelf-copy").addEventListener("click", () => shelfCopyMove("copy"));
+  $("shelf-move").addEventListener("click", () => shelfCopyMove("move"));
+  el.addEventListener("dragover", (ev) => {
+    const hasFiles = ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes("Files");
+    if (!DD.paths.length && !hasFiles) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+    el.classList.add("shelf-drop");
+  });
+  el.addEventListener("dragleave", (ev) => { if (!el.contains(ev.relatedTarget)) el.classList.remove("shelf-drop"); });
+  el.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    el.classList.remove("shelf-drop");
+    let paths = DD.paths.slice();
+    if (!paths.length && ev.dataTransfer?.files?.length) {
+      paths = [...ev.dataTransfer.files].map((f) => f.path).filter(Boolean);
+    }
+    endDrag();
+    if (!paths.length) { toast("Couldn't read the dropped file paths on this platform.", true); return; }
+    const entries = paths.map((p) => findEntry(p) || { path: p, name: baseName(p), is_dir: false });
+    const n = addToShelf(entries);
+    toast(n ? `Added ${n} item${n === 1 ? "" : "s"} to Shelf` : "Already on the Shelf");
+  });
+  renderShelf();
 }
 
 /* ---------------- search ---------------- */
@@ -3853,6 +3998,8 @@ function paletteCommands() {
     go("Delete Immediately…", "⌥" + MOD + "+⌫", () => deleteImmediately()),
     go("Empty Trash…", MOD + "+Shift+⌫", () => emptyTrashConfirm()),
     go("Eject Volume", MOD + "+E", () => ejectCurrentVolume()),
+    go(shelfOpen ? "Hide Shelf" : "Show Shelf", "⌥" + MOD + "+S", () => toggleShelf()),
+    go("Add Selection to Shelf", "", () => { const sel = selectedEntries(); if (!sel.length) { toast("Select items first."); return; } const n = addToShelf(sel); toast(n ? `Added ${n} item${n === 1 ? "" : "s"} to Shelf` : "Already on the Shelf"); if (n && !shelfOpen) toggleShelf(true); }),
     go("Reconcile Search Index", "", () => reconcileIndexNow()),
     go("Start Slideshow", "", () => openSlideshow(paneFiles(), S.galleryIdx)),
     go("Index Sheet (Gallery)", MOD + "+Return", () => openIndexSheet()),
@@ -7749,6 +7896,7 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.key === "j") { ev.preventDefault(); viewOptionsModal(); return; }
   if (mod && ev.key === "\\") { ev.preventDefault(); toggleDualPane(); return; }
   if (mod && ev.altKey && ev.key.toLowerCase() === "k") { ev.preventDefault(); connectServerModal(); return; }
+  if (mod && ev.altKey && (ev.code === "KeyS" || ev.key.toLowerCase() === "s" || ev.key === "ß")) { ev.preventDefault(); toggleShelf(); return; }
   if (mod && ev.altKey && ev.key === "\\") { ev.preventDefault(); if (W.dual) activateSide(1 - W.activeSide); return; }
   if (mod && ev.key === "Enter" && S.view === "gallery") { ev.preventDefault(); openIndexSheet(); return; }
   if (mod && ev.key.toLowerCase() === "t") { ev.preventDefault(); newTab(W.activeSide); return; }
@@ -8487,6 +8635,7 @@ function shownAfterClosing(shown, closed, newCount) {
 /* ---------------- init ---------------- */
 (async function init() {
   initPrefsLoad();
+  initShelf();
   document.body.dataset.alternate = S.alternateRows ? "1" : "0";
   $("shortcuts-label").textContent = "Keyboard Shortcuts";
   if (innerWidth < 900) { document.body.classList.add("no-inspector"); $("btn-inspector").setAttribute("aria-pressed", "false"); }
