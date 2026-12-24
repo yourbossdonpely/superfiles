@@ -13,6 +13,7 @@ pub mod git;
 pub mod grid_preview;
 pub mod quickaccess;
 pub mod remote;
+pub mod share_mount;
 pub mod remote_edit;
 pub mod sftp;
 pub mod terminal;
@@ -419,6 +420,32 @@ async fn test_server_connection(
         let hpw = jump_passwords.unwrap_or_default();
         let hkp = jump_key_passphrases.unwrap_or_default();
         remote::test_connection(&profile, &pw, kp.as_deref(), &hpw, &hkp)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mount_server_share(server_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let servers = remote::load_servers();
+        let profile = servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| format!("Server '{}' not found.", server_id))?
+            .clone();
+        if profile.kind != "smb" {
+            return Err("Only SMB servers mount as shares.".to_string());
+        }
+        let share = profile.path.clone().unwrap_or_default();
+        let pw = remote::vault_get(&profile.id);
+        let mounted = share_mount::mount_share(
+            &profile.host,
+            share.trim().trim_matches('/'),
+            profile.user.as_deref(),
+            pw.as_deref(),
+        )?;
+        Ok(mounted.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -970,6 +997,7 @@ pub fn run() {
             save_server,
             delete_server,
             test_server_connection,
+            mount_server_share,
             list_remote,
             mkdir_remote,
             delete_remote,

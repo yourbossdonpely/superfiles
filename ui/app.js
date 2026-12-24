@@ -605,7 +605,19 @@ function renderSidebar() {
     srvBox.innerHTML = "";
     for (const s of (S.servers || [])) {
       const start = s.path && s.path.trim() ? s.path.trim() : "/";
-      const item = sideItem(s.name, remoteUrl(s.id, start), "server");
+      const isSmb = s.kind === "smb";
+      const item = sideItem(s.name, isSmb ? (s.host || "") : remoteUrl(s.id, start), "server");
+      if (isSmb) {
+        item.title = `SMB share “${start}” on ${s.host} — click mounts via the OS`;
+        item.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          toast(`Mounting “${start}” on ${s.host}…`);
+          try {
+            const local = await invoke("mount_server_share", { serverId: s.id });
+            await navigate(local, true);
+          } catch (e) { toast(String(e), true); }
+        });
+      }
       item.addEventListener("contextmenu", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -6365,7 +6377,7 @@ function parseRemoteUrl(url) {
   if (!rest.slice(0, i)) return null;
   return { scheme, id: rest.slice(0, i), path: rest.slice(i) || "/" };
 }
-function serverKind(id) { const s = serverById(id); return s && s.kind === "sftp" ? "sftp" : "ftp"; }
+function serverKind(id) { const s = serverById(id); return s && (s.kind === "sftp" || s.kind === "smb") ? s.kind : "ftp"; }
 function jumpFieldText(ed) {
   const jumps = (ed && ed.jumps) || [];
   return jumps.map((j) => {
@@ -6437,7 +6449,7 @@ async function connectServerModal(existing) {
   };
   const nameI = mkInput(ed.name || "", "Office server");
   const protoSel = document.createElement("select"); protoSel.className = "modal-input";
-  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"]]) {
+  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"], ["smb", "SMB (network share)"]]) {
     const o = document.createElement("option"); o.value = v; o.textContent = t;
     if ((ed.kind || "ftp") === v) o.selected = true;
     protoSel.appendChild(o);
@@ -6536,8 +6548,14 @@ async function connectServerModal(existing) {
   const passI = mkInput("", ed.id ? "(unchanged — type to replace)" : "Password");
   passI.type = "password";
   const pathI = mkInput((ed.path == null ? "" : ed.path), "/ (start folder)");
+  const shareI = mkInput((ed.path == null ? "" : ed.path.replace(/^\/+/, "")), "Public (share name)");
+  const shareLabel = mkLabel("Share name (SMB only)");
   const syncProto = () => {
+    const isSmb = protoSel.value === "smb";
     const isSftp = protoSel.value === "sftp";
+    shareLabel.style.display = isSmb ? "" : "none";
+    shareI.style.display = isSmb ? "" : "none";
+    pathI.style.display = isSmb ? "none" : "";
     protLabel.style.display = isSftp ? "none" : "";
     protSel.style.display = isSftp ? "none" : "";
     plainWarn.style.display = (!isSftp && protSel.value === "plain") ? "" : "none";
@@ -6552,8 +6570,8 @@ async function connectServerModal(existing) {
     fillB.style.display = isSftp ? "" : "none";
     if (isSftp) addrI.setAttribute("list", "ssh-alias-list");
     else addrI.removeAttribute("list");
-    userLabel.textContent = isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
-    addrI.placeholder = isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
+    userLabel.textContent = isSmb ? "Username (blank = Windows login, or guest)" : isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
+    addrI.placeholder = isSmb ? "nas.local or smb://user@host/Share" : isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
   };
   protoSel.addEventListener("change", syncProto);
   protSel.addEventListener("change", syncProto);
@@ -6566,11 +6584,11 @@ async function connectServerModal(existing) {
   btns.append(cancelB, testB, goB);
   card.append(mkLabel("Name"), nameI, mkLabel("Protocol"), protoSel, mkLabel("Server address"), addrI, aliasList, fillB,
     protLabel, protSel, plainWarn, keyLabel, keyI, keyPassLabel, keyPassI, agentWrap, jumpLabel, jumpI, jumpPwWrap,
-    userLabel, userI, mkLabel("Password"), passI, mkLabel("Start folder"), pathI, btns);
+    userLabel, userI, mkLabel("Password"), passI, shareLabel, shareI, mkLabel("Start folder"), pathI, btns);
   function readProfile() {
     const addrText = addrI.value.trim();
     if (!addrText) { toast("Enter a host name or URL first.", true); return null; }
-    const kind = protoSel.value === "sftp" ? "sftp" : "ftp";
+    const kind = protoSel.value === "sftp" ? "sftp" : protoSel.value === "smb" ? "smb" : "ftp";
     return {
       id: ed.id || "",
       name: nameI.value.trim(),
@@ -6578,8 +6596,8 @@ async function connectServerModal(existing) {
       user: userI.value.trim() || null,
       port: null,
       kind,
-      protection: kind === "sftp" ? "sftp" : protSel.value,
-      path: pathI.value.trim() || null,
+      protection: kind === "sftp" ? "sftp" : kind === "smb" ? "smb" : protSel.value,
+      path: kind === "smb" ? (shareI.value.trim().replace(/^\/+/, "") || null) : (pathI.value.trim() || null),
       key_path: kind === "sftp" ? (keyI.value.trim() || null) : null,
       agent: kind === "sftp" ? agentI.checked : true,
       jump_raw: kind === "sftp" ? jumpI.value.trim() : "",
@@ -6643,9 +6661,17 @@ async function connectServerModal(existing) {
       const saved = await invoke("save_server", { profile, password: passI.value || null, keyPassphrase: keyPassI.value || null, jumpPasswords: profile.jump_passwords, jumpKeyPassphrases: profile.jump_key_passphrases });
       await refreshServers();
       closeModal(true);
-      const start = saved.path && saved.path.trim() ? saved.path.trim() : "/";
-      if (!ed.id) await navigate(remoteUrl(saved.id, start), true);
-      else toast("Server saved.");
+      if (saved.kind === "smb") {
+        toast(`Mounting share “${saved.path || ""}”…`);
+        try {
+          const local = await invoke("mount_server_share", { serverId: saved.id });
+          await navigate(local, true);
+        } catch (e) { toast(String(e), true); }
+      } else {
+        const start = saved.path && saved.path.trim() ? saved.path.trim() : "/";
+        if (!ed.id) await navigate(remoteUrl(saved.id, start), true);
+        else toast("Server saved.");
+      }
     } catch (e) { toast(String(e), true); goB.disabled = false; }
   });
   renderJumpHopRows();

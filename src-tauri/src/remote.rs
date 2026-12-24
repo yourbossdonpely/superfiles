@@ -165,11 +165,12 @@ pub fn validate_profile(p: &ServerProfile) -> Result<(), String> {
     if p.host.contains([' ', '\0', '/', '?', '#']) {
         return Err("That host name isn’t valid.".to_string());
     }
-    if !matches!(p.kind.as_str(), "ftp" | "sftp") {
+    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb") {
         return Err("Unknown server kind.".to_string());
     }
     let protection_ok = (p.kind == "ftp" && matches!(p.protection.as_str(), "explicit" | "implicit" | "plain"))
-        || (p.kind == "sftp" && p.protection == "sftp");
+        || (p.kind == "sftp" && p.protection == "sftp")
+        || (p.kind == "smb" && p.protection == "smb");
     if !protection_ok {
         return Err("Unknown protection mode.".to_string());
     }
@@ -584,6 +585,16 @@ pub fn test_connection(
     jump_key_passphrases: &[Option<String>],
 ) -> Result<String, String> {
     validate_profile(profile)?;
+    if profile.kind == "smb" {
+        let share = profile.path.as_deref().unwrap_or("").trim().trim_matches('/');
+        let mounted = crate::share_mount::mount_share(
+            &profile.host,
+            share,
+            profile.user.as_deref(),
+            if password.is_empty() { None } else { Some(password) },
+        )?;
+        return Ok(format!("Mounted {} at {}", share, mounted.display()));
+    }
     if is_sftp(profile) {
         return crate::sftp::test_connection(profile, password, key_passphrase, jump_passwords, jump_key_passphrases);
     }
