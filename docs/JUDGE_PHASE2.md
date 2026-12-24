@@ -1,4 +1,11 @@
-# Judge — Phase 2 (independent re-review)
+# Judge - Phase 2 (independent re-review)
+
+> **FIXES APPLIED 2026-12-24 (commit `80a00d6`):** NB1 fixed (replace parks by
+> rename to private sibling + restore on failure; error path never deletes
+> dest). NB2 fixed (journal from/to zipped 1:1 over landed pairs only).
+> NB3 fixed (SFTP/FTP rename/move/upload/download refuse existing
+> destinations; save-back uses internal force path for its own staged file).
+> B1 remains open pending green macOS/Linux release proof (IMP-090).
 
 **Reviewed:** HEAD `51b3ee4` ("IMP-052 OneNote preview"), tree clean at write
 time. The tree moved during this review (`56b5060` → `51b3ee4`, parallel
