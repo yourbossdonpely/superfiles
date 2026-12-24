@@ -2182,6 +2182,7 @@ function previewContent(entry, big) {
   if (pvExt === "ipynb") return previewNotebook(entry, wrap, note);
   if (pvExt === "cer" || pvExt === "crt" || pvExt === "der" || pvExt === "pem") return previewCert(entry, wrap, note);
   if (pvExt === "parquet" || pvExt === "pq") return previewParquet(entry, wrap, note);
+  if (pvExt === "one" || pvExt === "onetoc2" || pvExt === "onepkg") return previewOneNote(entry, wrap, note);
   if (cat === "text") {
     const ext = extOf(entry);
     const isCode = CODE_EXTS.has(ext);
@@ -2239,6 +2240,40 @@ function formatCertValidity(c) {
   const span = formatDate(c.not_before_ms) + " → " + formatDate(c.not_after_ms);
   if (c.is_expired) return span + "  ·  EXPIRED";
   return span;
+}
+function previewOneNote(entry, wrap, note) {
+  const d = document.createElement("div");
+  d.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.55";
+  d.textContent = "Reading OneNote…";
+  wrap.appendChild(d);
+  invoke("preview_onenote", { path: entry.path })
+    .then((info) => {
+      d.innerHTML = "";
+      const head = document.createElement("div");
+      head.style.cssText = "color:var(--secondary);font-size:12px;margin-bottom:8px";
+      head.textContent = `OneNote · ${info.format} · ${info.pages?.length || 0} page(s)${info.streams?.length ? " · " + info.streams.length + " streams" : ""}${info.truncated ? " · truncated" : ""}`;
+      d.appendChild(head);
+      for (const page of info.pages || []) {
+        const card = document.createElement("div");
+        card.style.cssText = "border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;background:var(--toolbar)";
+        const t = document.createElement("div");
+        t.style.cssText = "font-weight:600;margin-bottom:6px";
+        t.textContent = page.title;
+        const body = document.createElement("pre");
+        body.style.cssText = "white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:12.5px;max-height:320px;overflow:auto;margin:0";
+        body.textContent = (page.text || "").slice(0, 12000) || "(no extractable text)";
+        card.append(t, body);
+        d.appendChild(card);
+      }
+      if (info.note) {
+        const n = document.createElement("div");
+        n.className = "pv-note";
+        n.textContent = info.note;
+        d.appendChild(n);
+      }
+    })
+    .catch((e) => { d.textContent = "OneNote preview unavailable: " + e; });
+  return wrap;
 }
 function previewParquet(entry, wrap, note) {
   const d = document.createElement("div");

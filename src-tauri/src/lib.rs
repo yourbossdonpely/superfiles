@@ -19,6 +19,7 @@ pub mod sftp;
 pub mod terminal;
 pub mod search_index;
 pub mod ssh_config;
+pub mod onenote_preview;
 pub mod parquet_preview;
 pub mod track_preview;
 pub mod trash_ops;
@@ -367,6 +368,13 @@ async fn preview_track(path: String) -> Result<track_preview::TrackPreview, Stri
 #[tauri::command]
 async fn preview_parquet(path: String) -> Result<parquet_preview::ParquetPreview, String> {
     tauri::async_runtime::spawn_blocking(move || parquet_preview::preview_parquet(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_onenote(path: String) -> Result<onenote_preview::OneNotePreview, String> {
+    tauri::async_runtime::spawn_blocking(move || onenote_preview::preview_onenote(Path::new(&path)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -998,6 +1006,7 @@ pub fn run() {
             preview_track,
             preview_cert,
             preview_parquet,
+            preview_onenote,
             preview_design,
             list_servers,
             parse_server_address,
