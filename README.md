@@ -16,7 +16,7 @@
 
 Super Files by Don PELY aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
 
-> **Status: v0.1.0 in progress — Phase 1 core plus large Phase 2/3 slices** (all five views, search index, dual pane/tabs, transfers+undo, archives, broad previews, FTP/SFTP servers; see [docs/guide/implementation.md](docs/guide/implementation.md)). Live status: Rust suite 116/116 green (verified 2026-12-24), parity 2 done / 73 partial / 83 not started of 158 rows (recounted from [docs/PARITY_CHECKLIST.md](docs/PARITY_CHECKLIST.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
+> **Status: v0.1.0 in progress — Phase 1 core plus large Phase 2/3 slices** (all five views, search index, dual pane/tabs, transfers+undo, archives, broad previews, FTP/SFTP servers; see [docs/guide/implementation.md](docs/guide/implementation.md)). Live status: Rust suite 132/132 green (verified 2026-12-24), parity 2 done / 87 partial / 69 not started of 158 rows (recounted from [docs/PARITY_CHECKLIST.md](docs/PARITY_CHECKLIST.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
 
 - License: **GNU GPL-3.0** — © 2026 Don PELY (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
 - Platforms: **Windows · macOS · Linux**
@@ -41,15 +41,15 @@ Super Files by Don PELY aims to bring the experience of a native macOS file mana
 
 ## Features
 
-Status is deliberately honest: most of the parity surface exists today as working **partial** builds, not finished features. Per-feature truth lives in [the implementation ledger](docs/guide/implementation.md) and the [158-row parity checklist](docs/PARITY_CHECKLIST.md) (**2 Done / 73 Partial / 83 Not started**).
+Status is deliberately honest: most of the parity surface exists today as working **partial** builds, not finished features. Per-feature truth lives in [the implementation ledger](docs/guide/implementation.md) and the [158-row parity checklist](docs/PARITY_CHECKLIST.md) (**2 Done / 87 Partial / 69 Not started**).
 
 | Area | Implemented today | Still on the roadmap |
 | --- | --- | --- |
-| Window & browsing | Custom rounded window with traffic-light controls drawn from one UI codebase on all platforms; sidebar (Favorites, Recent, Locations/drives, saved servers); path bar / Go to Folder; customizable toolbar | Visual pass on macOS/Linux (CI pending); sidebar drag-in/reorder, Frequent and Tags sections |
-| Views & panes | All five views — Icons, List (virtualised), Columns, Gallery, Disk Usage treemap — plus Dual Pane, tabs, drag & drop with spring-loading; live folder sizes | Per-pane view hosts in Dual Pane, windowing in Icons view, Gallery slideshow, Disk Usage lazy Calculate-Size flow |
+| Window & browsing | Custom rounded window with traffic-light controls drawn from one UI codebase on all platforms; sidebar (Favorites with drag-in/reorder, Recent, Frequent, Tags, Locations/drives, saved servers); tabs and Dual Pane; path bar / Go to Folder; customizable toolbar | Visual pass on macOS/Linux (CI pending); independent per-pane view hosts, Folders tree sidebar mode |
+| Views & panes | All five views — Icons, List (virtualised, Tags column), Columns, Gallery with filmstrip and full-screen slideshow, Disk Usage treemap with lazy Calculate-Size — plus Dual Pane, tabs, drag & drop with spring-loading; live folder sizes | Per-pane view hosts in Dual Pane, windowing in Icons view, index sheet, fit-to-names columns |
 | Search & find | Instant indexed search (SQLite FTS) with walk fallback + folder watcher; command palette (`Ctrl`/`⌘K`); saved searches; Large Files and Duplicates finders | Full reconcile + encrypted index; plain-English query interpreter is a subset today |
-| Files, safely | Copy queue with pause/resume and conflict decisions; append-only journal with one-step undo; batch rename with live preview; archive browse/extract (zip/tar/tar.gz); move-to-Trash/Recycle Bin with confirmation — never silent permanent delete, never overwrite | Redo + History window; side-by-side conflict sheet with diff; archive compress, encrypted archives, 7z/rar |
-| Previews | Space-key preview for text/code/Markdown/JSON, grids (CSV/SQLite/XLSX/ODS), PDF/media/images, fonts (incl. TTC face picker), books/comics, geo tracks, Jupyter notebooks, STL/3MF 3D models | Cert/OneNote/parquet/design previews (cert backend done, UI pending), syntax highlighting, PDF.js upgrade |
+| Files, safely | Copy queue with pause/resume, per-disk serialisation and queue ordering (Run Next/Up/Down); side-by-side conflict sheet with text diff and folder merge; append-only journal with one-step undo and redo + History window; batch rename with live preview; archive browse/extract/compress (zip/tar/tar.gz); move-to-Trash/Recycle Bin with confirmation — never silent permanent delete, never overwrite | Retry and space check on transfers; encrypted archives, 7z/rar |
+| Previews | Space-key preview for text/code (lightweight syntax highlighting)/Markdown/JSON, grids (CSV/SQLite/XLSX/ODS), PDF/media/images, fonts (incl. TTC face picker), books/comics, geo tracks, Jupyter notebooks, STL/3MF 3D models, certificates; Inspector cards for Media, Project, Tags and Comments | OneNote/parquet/design previews, PDF.js upgrade, line numbers and Find in code previews |
 | Remote & servers | FTP/FTPS and SFTP servers with connect sheet, OS-vaulted secrets, key/agent/ssh-config/ProxyJump-chain auth (incl. per-hop passwords/keys), remote edit-with-save-back, in-app terminal panel (backend + xterm drawer) | Cloud/SMB/containers, connection pools, FTPS live-handshake test; visual pass pending |
 | Themes & migration | 18 upstream theme palettes plus light/dark; create/rename in-app; Windows Quick Access pins auto-imported into sidebar Places at startup | Quick Access unpin action; per-folder view settings are approximated today |
 
@@ -179,7 +179,7 @@ superfiles/
 The rebuild targets feature-for-feature parity with the original macOS app. Truth lives in two files — everything below is tracked there row by row:
 
 - [`docs/guide/implementation.md`](docs/guide/implementation.md) — the implementation ledger (every feature, status, code path, evidence)
-- [`docs/PARITY_CHECKLIST.md`](docs/PARITY_CHECKLIST.md) — the 158-row parity matrix (currently **2 Done / 73 Partial / 83 Not started**)
+- [`docs/PARITY_CHECKLIST.md`](docs/PARITY_CHECKLIST.md) — the 158-row parity matrix (currently **2 Done / 74 Partial / 82 Not started**)
 
 Near-term, in ledger order:
 

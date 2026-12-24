@@ -197,8 +197,7 @@ pub fn build_index(exclusions: Vec<String>) -> Result<IndexStatus, String> {
     result
 }
 
-fn build_index_inner(exclusions: &[String]) -> Result<IndexStatus, String> {
-    let roots = default_roots();
+fn collect_rows_for_roots(roots: &[String], exclusions: &[String]) -> Vec<IndexRow> {
     let excl: HashSet<String> = exclusions.iter().take(100).map(|s| s.to_lowercase()).collect();
     let noise_roots: Vec<PathBuf> = dirs::home_dir()
         .map(|h| h.join("Library"))
@@ -206,12 +205,12 @@ fn build_index_inner(exclusions: &[String]) -> Result<IndexStatus, String> {
         .collect();
 
     let mut rows: Vec<IndexRow> = Vec::new();
-    for root in &roots {
+    for root in roots {
         let root_path = PathBuf::from(root);
         if !root_path.exists() {
             continue;
         }
-        set_status(IndexStatus { state: "building".into(), entries: rows.len() as i64, roots: roots.clone(), message: format!("Indexing {root}…") });
+        set_status(IndexStatus { state: "building".into(), entries: rows.len() as i64, roots: roots.to_vec(), message: format!("Indexing {root}…") });
         scan_dir(&root_path, &root_path, 0, false, false, &excl, &noise_roots, &mut rows);
     }
 
@@ -243,39 +242,29 @@ fn build_index_inner(exclusions: &[String]) -> Result<IndexStatus, String> {
             }
         }
     }
+    rows
+}
 
+fn upsert_row(tx: &rusqlite::Transaction<'_>, r: &IndexRow) -> Result<(), String> {
+    let stem = r.name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&r.name).to_string();
+    tx.execute(
+        "INSERT INTO entries(path,name,name_folded,stem_folded,path_folded,parent_folded,ext,kind,is_dir,is_package,is_symlink,is_hidden,is_noise,size,mtime_ms,depth) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
+         ON CONFLICT(path) DO UPDATE SET name=excluded.name,name_folded=excluded.name_folded,stem_folded=excluded.stem_folded,path_folded=excluded.path_folded,parent_folded=excluded.parent_folded,ext=excluded.ext,kind=excluded.kind,is_dir=excluded.is_dir,is_package=excluded.is_package,is_symlink=excluded.is_symlink,is_hidden=excluded.is_hidden,is_noise=excluded.is_noise,size=excluded.size,mtime_ms=excluded.mtime_ms,depth=excluded.depth",
+        params![r.path, r.name, r.name_folded, fold(&stem), r.path_folded, r.parent_folded, r.ext, r.kind, r.is_dir as i32, r.is_package as i32, r.is_symlink as i32, r.is_hidden as i32, r.is_noise as i32, r.size, r.mtime_ms, r.depth],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn build_index_inner(exclusions: &[String]) -> Result<IndexStatus, String> {
+    let roots = default_roots();
+    let rows = collect_rows_for_roots(&roots, exclusions);
     let mut conn = open_db()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM entries", []).map_err(|e| e.to_string())?;
-    {
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO entries(path,name,name_folded,stem_folded,path_folded,parent_folded,ext,kind,is_dir,is_package,is_symlink,is_hidden,is_noise,size,mtime_ms,depth)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-            )
-            .map_err(|e| e.to_string())?;
-        for r in &rows {
-            let stem = r.name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&r.name).to_string();
-            stmt.execute(params![
-                r.path,
-                r.name,
-                r.name_folded,
-                fold(&stem),
-                r.path_folded,
-                r.parent_folded,
-                r.ext,
-                r.kind,
-                r.is_dir as i32,
-                r.is_package as i32,
-                r.is_symlink as i32,
-                r.is_hidden as i32,
-                r.is_noise as i32,
-                r.size,
-                r.mtime_ms,
-                r.depth,
-            ])
-            .map_err(|e| e.to_string())?;
-        }
+    for r in &rows {
+        upsert_row(&tx, r)?;
     }
     tx.execute(
         "INSERT INTO meta(key,value) VALUES('built_at', strftime('%s','now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -292,6 +281,99 @@ fn build_index_inner(exclusions: &[String]) -> Result<IndexStatus, String> {
     };
     set_status(st.clone());
     Ok(st)
+}
+
+/* ---------------- full reconcile (IMP-041) ---------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub entries: i64,
+}
+
+/// Diff a scanned row set against the index and apply only the differences
+/// (added / changed / removed paths) in one transaction. Folder sizes are
+/// part of the row set, so a changed descendant also marks its ancestors
+/// updated.
+pub fn reconcile_conn(conn: &mut Connection, rows: &[IndexRow]) -> Result<ReconcileReport, String> {
+    let existing: std::collections::HashMap<String, (Option<i64>, i64, String)> = {
+        let mut stmt = conn.prepare("SELECT path, size, mtime_ms, name FROM entries").map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut map = std::collections::HashMap::new();
+        for row in mapped.flatten() {
+            map.insert(row.0, row.1);
+        }
+        map
+    };
+    let new_paths: HashSet<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut removed = 0usize;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for path in existing.keys() {
+        if !new_paths.contains(path.as_str()) {
+            tx.execute("DELETE FROM entries WHERE path = ?1", params![path]).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    for r in rows {
+        match existing.get(&r.path) {
+            None => {
+                upsert_row(&tx, r)?;
+                added += 1;
+            }
+            Some((size, mtime, name)) => {
+                if *size != r.size || *mtime != r.mtime_ms || name != &r.name {
+                    upsert_row(&tx, r)?;
+                    updated += 1;
+                }
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES('reconciled_at', strftime('%s','now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    let entries: i64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    Ok(ReconcileReport { added, updated, removed, entries })
+}
+
+/// Full reconcile: rescan all roots from disk and diff against the index.
+/// Picks up changes missed while the watcher was not running (app closed,
+/// dropped events) without rebuilding from scratch.
+pub fn reconcile_index(exclusions: Vec<String>) -> Result<ReconcileReport, String> {
+    let mut guard = BUILDING.lock().map_err(|e| e.to_string())?;
+    if *guard {
+        return Err("Index build already running.".into());
+    }
+    *guard = true;
+    let result = (|| {
+        let roots = default_roots();
+        let rows = collect_rows_for_roots(&roots, &exclusions);
+        let mut conn = open_db()?;
+        let rep = reconcile_conn(&mut conn, &rows)?;
+        let st = IndexStatus {
+            state: "ready".into(),
+            entries: rep.entries,
+            roots,
+            message: "Index reconciled.".into(),
+        };
+        set_status(st);
+        Ok(rep)
+    })();
+    *guard = false;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1308,6 +1390,8 @@ pub fn start_watcher() -> Result<String, String> {
     }
     std::mem::forget(watcher); // keep alive for process lifetime (leaked handle)
     std::thread::spawn(move || {
+        // Startup catch-up: reconcile changes missed while the app was closed.
+        let _ = reconcile_index(Vec::new());
         let mut pending: std::collections::HashSet<PathBuf> = HashSet::new();
         loop {
             // Drain events with a short timeout, then refresh queued folders.
@@ -1476,5 +1560,39 @@ mod tests {
         // kind:app cond in SQL is (is_package=1 AND ext='app'); here just url-check kinds parse.
         let q = parse_query("kind:app");
         assert!(q.kinds.contains(&"app".to_string()));
+    }
+
+    #[test]
+    fn reconcile_diffs_disk_against_index() {
+        let root = std::env::temp_dir().join(format!("superfiles-reconcile-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), "one").unwrap();
+        std::fs::write(root.join("sub/b.txt"), "bb").unwrap();
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let rows = collect_rows_for_roots(&roots, &[]);
+        let rep = reconcile_conn(&mut conn, &rows).unwrap();
+        assert_eq!(rep.removed, 0);
+        assert_eq!(rep.added, rows.len());
+        assert_eq!(rep.entries, rows.len() as i64);
+        // Unchanged rescan is a no-op diff.
+        let rep2 = reconcile_conn(&mut conn, &rows).unwrap();
+        assert_eq!((rep2.added, rep2.updated, rep2.removed), (0, 0, 0));
+        // Change one file, add one, delete one.
+        std::fs::write(root.join("a.txt"), "changed content").unwrap();
+        std::fs::write(root.join("sub/c.txt"), "c").unwrap();
+        std::fs::remove_file(root.join("sub/b.txt")).unwrap();
+        let rows2 = collect_rows_for_roots(&roots, &[]);
+        let rep3 = reconcile_conn(&mut conn, &rows2).unwrap();
+        assert!(rep3.updated >= 1, "updated expected: {:?}", rep3);
+        assert!(rep3.added >= 1, "added expected: {:?}", rep3);
+        assert!(rep3.removed >= 1, "removed expected: {:?}", rep3);
+        let gone: i64 = conn.query_row("SELECT COUNT(*) FROM entries WHERE name = 'b.txt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(gone, 0);
+        let size: i64 = conn.query_row("SELECT size FROM entries WHERE name = 'a.txt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(size, 15);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

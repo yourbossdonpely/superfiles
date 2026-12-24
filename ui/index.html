@@ -39,6 +39,14 @@
         <div class="side-title">Recent</div>
         <div id="recent-list"></div>
       </div>
+      <div class="side-section" id="frequent-section" hidden>
+        <div class="side-title">Frequent</div>
+        <div id="frequent-list"></div>
+      </div>
+      <div class="side-section" id="tags-section" hidden>
+        <div class="side-title">Tags</div>
+        <div id="tags-list"></div>
+      </div>
       <div class="side-section">
         <div class="side-title">Insights</div>
         <button class="side-item" id="insight-large"><span class="side-ic"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-3.8-3.8"/></svg></span><span class="side-name">Large Files</span></button>
@@ -125,6 +133,7 @@
             <div class="col col-name sortable" data-sort="name">Name <span class="sort-arrow" data-sort-arrow="name"></span></div>
             <div class="col col-date sortable" data-sort="date">Date Modified <span class="sort-arrow" data-sort-arrow="date"></span></div>
             <div class="col col-size sortable" data-sort="size">Size <span class="sort-arrow" data-sort-arrow="size"></span></div>
+            <div class="col col-tags">Tags</div>
             <div class="col col-kind sortable" data-sort="kind">Kind <span class="sort-arrow" data-sort-arrow="kind"></span></div>
           </div>
           <div id="list-scroll" tabindex="0"><div id="list-spacer"></div></div>
@@ -139,6 +148,7 @@
             <div class="gal-preview" id="gal-preview"></div>
             <div class="gal-name" id="gal-name"></div>
             <div class="gal-detail" id="gal-detail"></div>
+            <button class="pill-btn gal-play" id="gal-play" title="Show images full screen">▶ Slideshow</button>
           </div>
           <div class="gal-strip" id="gal-strip"></div>
         </div>
@@ -178,6 +188,13 @@
   </main>
 </div>
 
+<div id="slideshow" hidden>
+  <button class="icon-btn ss-close" id="ss-close" aria-label="Close slideshow">✕</button>
+  <button class="icon-btn ss-nav ss-prev" id="ss-prev" aria-label="Previous image">‹</button>
+  <img id="ss-img" alt="">
+  <div id="ss-caption"></div>
+  <button class="icon-btn ss-nav ss-next" id="ss-next" aria-label="Next image">›</button>
+</div>
 <div id="quicklook" hidden>
   <div class="ql-backdrop" id="ql-backdrop"></div>
   <div class="ql-card" role="dialog" aria-label="Quick look">
@@ -203,6 +220,7 @@
   <div id="transfers-list"></div>
   <div class="tp-foot">
     <button class="modal-btn" id="tp-clear">Clear Finished</button>
+    <button class="modal-btn" id="tp-redo">Redo Last</button>
     <button class="modal-btn primary" id="tp-undo">Undo Last</button>
   </div>
 </div>

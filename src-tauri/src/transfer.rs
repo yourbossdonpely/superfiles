@@ -15,13 +15,14 @@
 //! state machine (pause/resume UI) wraps it in lib.rs commands.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs_engine::validate_new_name;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const CHUNK: usize = 1 << 20; // 1 MiB verify/copy chunks (upstream verify size)
@@ -306,6 +307,176 @@ fn remove_source_tree(src: &Path) -> Result<(), String> {
 
 /* ---------------- journal (append-only JSONL, corrupt-tail safe) ---------------- */
 
+/// Saved file identity: volume + file id (Unix `dev`/`ino`; Windows volume
+/// serial + file index), kind, and for regular files size + mtime as a
+/// secondary sanity gate. A record without volume/file id is descriptive only
+/// and never authorises undo or redo (missing ownership refuses).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    pub volume: Option<String>,
+    pub file_id: Option<String>,
+    pub kind: String, // "file" | "dir" | "symlink"
+    pub size: Option<u64>,
+    pub mtime_ms: Option<i64>,
+    #[serde(default)]
+    pub link_target: Option<String>,
+}
+
+impl FileIdentity {
+    pub fn has_ownership(&self) -> bool {
+        self.volume.is_some() && self.file_id.is_some()
+    }
+    /// Strict match: both sides need ownership, volume + file id, kind, and
+    /// link target equal; for files size and mtime must also match (fail-safe:
+    /// a touched file simply becomes un-undoable).
+    pub fn matches(&self, other: &FileIdentity) -> bool {
+        if !self.has_ownership() || !other.has_ownership() {
+            return false;
+        }
+        if self.kind != other.kind {
+            return false;
+        }
+        if self.volume != other.volume || self.file_id != other.file_id {
+            return false;
+        }
+        if self.link_target != other.link_target {
+            return false;
+        }
+        if self.kind == "file" {
+            if self.size != other.size {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (self.mtime_ms, other.mtime_ms) {
+                if a != b {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Read the identity of the item at `path` without following links. Returns
+/// None when the path does not exist or cannot be read.
+pub fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let ft = meta.file_type();
+    let kind = if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
+        "dir"
+    } else {
+        "file"
+    };
+    #[cfg(unix)]
+    let (volume, file_id) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            Some(format!("dev:{}", meta.dev())),
+            Some(format!("ino:{}", meta.ino())),
+        )
+    };
+    #[cfg(windows)]
+    let (volume, file_id) = windows_file_id(path);
+    #[cfg(not(any(unix, windows)))]
+    let (volume, file_id): (Option<String>, Option<String>) = (None, None);
+    let link_target = if kind == "symlink" {
+        fs::read_link(path).ok().map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    Some(FileIdentity {
+        volume,
+        file_id,
+        kind: kind.to_string(),
+        size: if kind == "file" { Some(meta.len()) } else { None },
+        mtime_ms: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64),
+        link_target,
+    })
+}
+
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> (Option<String>, Option<String>) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation: FileTime,
+        last_access: FileTime,
+        last_write: FileTime,
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_ALL: u32 = 0x7;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        );
+        if h.is_null() || h as isize == -1 {
+            return (None, None);
+        }
+        let mut info: ByHandleFileInformation = std::mem::zeroed();
+        let ok = GetFileInformationByHandle(h, &mut info);
+        CloseHandle(h);
+        if ok == 0 {
+            return (None, None);
+        }
+        let idx = ((info.index_high as u64) << 32) | info.index_low as u64;
+        (
+            Some(format!("vol:{}", info.volume_serial)),
+            Some(format!("idx:{}", idx)),
+        )
+    }
+}
+
+pub fn capture_identities(paths: &[String]) -> Vec<Option<FileIdentity>> {
+    paths.iter().map(|p| file_identity(Path::new(p))).collect()
+}
+
+fn identity_check(expected: Option<&FileIdentity>, path: &str, verb: &str) -> Result<(), String> {
+    let Some(exp) = expected else { return Ok(()) };
+    match file_identity(Path::new(path)) {
+        Some(cur) if exp.matches(&cur) => Ok(()),
+        Some(_) => Err(format!("Can't {}: '{}' has changed since it was recorded.", verb, path)),
+        None => Err(format!("Can't {}: '{}' is no longer there.", verb, path)),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub id: String,
@@ -316,6 +487,12 @@ pub struct JournalEntry {
     pub undone: bool,
     #[serde(default)]
     pub recovery_deadline_ms: Option<i64>,
+    /// Saved identities parallel to `from` (redo ownership check).
+    #[serde(default)]
+    pub from_ids: Vec<Option<FileIdentity>>,
+    /// Saved identities parallel to `to` (undo ownership check).
+    #[serde(default)]
+    pub to_ids: Vec<Option<FileIdentity>>,
 }
 
 pub fn journal_path() -> Option<PathBuf> {
@@ -391,6 +568,9 @@ pub struct ConflictItem {
     pub existing_size: Option<u64>,
     pub incoming_mtime_ms: i64,
     pub existing_mtime_ms: i64,
+    pub incoming_is_dir: bool,
+    pub existing_is_dir: bool,
+    pub can_merge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,11 +578,13 @@ pub enum Resolution {
     Replace,
     Skip,
     KeepBoth,
+    Merge,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobInfo {
     pub id: String,
+    pub seq: u64,
     pub state: JobState,
     pub mode: CopyMode,
     pub dest_dir: String,
@@ -415,6 +597,8 @@ pub struct JobInfo {
     pub conflicts: Vec<ConflictItem>,
     pub landed: Vec<String>,
     pub sources: Vec<String>,
+    /// Source paths of items that failed in the last pass (retry target).
+    pub failed: Vec<String>,
 }
 
 struct Control {
@@ -457,6 +641,10 @@ impl Control {
         *self.inner.lock().unwrap() = ControlState::Cancelled;
         self.cv.notify_all();
     }
+    fn reset(&self) {
+        *self.inner.lock().unwrap() = ControlState::Run;
+        self.cv.notify_all();
+    }
     fn is_cancelled(&self) -> bool {
         *self.inner.lock().unwrap() == ControlState::Cancelled
     }
@@ -466,27 +654,190 @@ struct Job {
     info: Mutex<JobInfo>,
     control: Arc<Control>,
     decisions: Arc<Mutex<Option<Vec<Resolution>>>>,
+    lane_key: String,
+    verify: bool,
+    started: AtomicBool,
+    /// Sources for the next pass (all sources first, then only failed ones).
+    run_sources: Mutex<Vec<String>>,
+    /// Sources that failed in the last pass.
+    failed_sources: Mutex<Vec<String>>,
+}
+
+/// Per-disk lanes: one running job per destination volume, plus the waiting
+/// priority list (front = next to start). Reorder acts only on queued jobs.
+struct Lanes {
+    owners: HashMap<String, String>,
+    priority: Vec<String>,
 }
 
 static JOBS: Mutex<Option<std::collections::HashMap<String, Arc<Job>>>> = Mutex::new(None);
+static LANES: Mutex<Option<Lanes>> = Mutex::new(None);
+static LANE_CV: Condvar = Condvar::new();
 static JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn jobs_map() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, Arc<Job>>>> {
     JOBS.lock().unwrap()
 }
 
+fn lane_guard() -> std::sync::MutexGuard<'static, Option<Lanes>> {
+    LANES.lock().unwrap()
+}
+
+/// Destination volume key used for the disk lane: st_dev on Unix, drive prefix
+/// on Windows (fallback: the path text).
+fn lane_key_for(dest: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let probe = if dest.is_dir() {
+            dest.to_path_buf()
+        } else {
+            dest.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dest.to_path_buf())
+        };
+        if let Ok(m) = fs::metadata(&probe) {
+            return format!("dev:{}", m.dev());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(c) = dest.components().next() {
+            let s = c.as_os_str().to_string_lossy().to_lowercase();
+            if !s.is_empty() {
+                return format!("vol:{}", s);
+            }
+        }
+    }
+    dest.to_string_lossy().to_lowercase()
+}
+
+fn lane_try_reserve(key: &str, owner: &str) -> bool {
+    let mut g = lane_guard();
+    let l = g.get_or_insert_with(|| Lanes { owners: HashMap::new(), priority: Vec::new() });
+    if l.owners.contains_key(key) {
+        return false;
+    }
+    l.owners.insert(key.to_string(), owner.to_string());
+    true
+}
+
+fn lane_release_key(key: &str, owner: &str) {
+    {
+        let mut g = lane_guard();
+        if let Some(l) = g.as_mut() {
+            if l.owners.get(key).map(|o| o == owner).unwrap_or(false) {
+                l.owners.remove(key);
+            }
+        }
+    }
+    LANE_CV.notify_all();
+}
+
+fn lane_release(job: &Arc<Job>) {
+    let id = job.info.lock().unwrap().id.clone();
+    lane_release_key(&job.lane_key, &id);
+}
+
+fn priority_push_back(id: &str) {
+    let mut g = lane_guard();
+    let l = g.get_or_insert_with(|| Lanes { owners: HashMap::new(), priority: Vec::new() });
+    if !l.priority.iter().any(|x| x == id) {
+        l.priority.push(id.to_string());
+    }
+}
+
+fn priority_remove(id: &str) {
+    let mut g = lane_guard();
+    if let Some(l) = g.as_mut() {
+        l.priority.retain(|x| x != id);
+    }
+    LANE_CV.notify_all();
+}
+
+/// Start the first queued job (in priority order) for every free disk lane.
+fn dispatch_queued() {
+    loop {
+        let mut spawn: Option<Arc<Job>> = None;
+        {
+            let guard = jobs_map();
+            let Some(map) = guard.as_ref() else { return };
+            let mut lg = lane_guard();
+            let Some(lanes) = lg.as_mut() else { return };
+            let mut pick: Option<usize> = None;
+            for (i, id) in lanes.priority.iter().enumerate() {
+                let Some(job) = map.get(id) else { continue };
+                if job.started.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let st = job.info.lock().unwrap().state.clone();
+                if st != JobState::Queued {
+                    continue;
+                }
+                // Conflict jobs wait until the user decides.
+                if job.info.lock().unwrap().conflicts.len() > 0 && job.decisions.lock().unwrap().is_none() {
+                    continue;
+                }
+                if lanes.owners.contains_key(&job.lane_key) {
+                    continue;
+                }
+                pick = Some(i);
+                break;
+            }
+            if let Some(i) = pick {
+                let id = lanes.priority.remove(i);
+                if let Some(job) = map.get(&id).cloned() {
+                    lanes.owners.insert(job.lane_key.clone(), id);
+                    job.started.store(true, Ordering::SeqCst);
+                    spawn = Some(job);
+                }
+            }
+        }
+        match spawn {
+            Some(job) => {
+                std::thread::spawn(move || run_job(job));
+            }
+            None => return,
+        }
+    }
+}
+
+fn cancel_and_release(job: &Arc<Job>) {
+    set_state(job, JobState::Cancelled);
+    lane_release(job);
+    dispatch_queued();
+}
+
 pub fn list_jobs() -> Vec<JobInfo> {
-    let guard = jobs_map();
-    let mut out: Vec<JobInfo> = match guard.as_ref() {
-        Some(m) => m.values().map(|j| j.info.lock().unwrap().clone()).collect(),
-        None => Vec::new(),
+    let mut out: Vec<JobInfo> = {
+        let guard = jobs_map();
+        match guard.as_ref() {
+            Some(m) => m.values().map(|j| j.info.lock().unwrap().clone()).collect(),
+            None => Vec::new(),
+        }
     };
-    let rank = |s: &JobState| match s {
+    let prio: Vec<String> = {
+        let lg = lane_guard();
+        lg.as_ref().map(|l| l.priority.clone()).unwrap_or_default()
+    };
+    let group = |s: &JobState| match s {
         JobState::Running | JobState::Scanning | JobState::AwaitingDecision => 0,
         JobState::Queued | JobState::Paused => 1,
         _ => 2,
     };
-    out.sort_by_key(|j| rank(&j.state));
+    out.sort_by(|a, b| {
+        let ga = group(&a.state);
+        let gb = group(&b.state);
+        ga.cmp(&gb).then_with(|| {
+            if ga == 0 {
+                a.seq.cmp(&b.seq)
+            } else if ga == 1 {
+                let pa = prio.iter().position(|x| x == &a.id).unwrap_or(usize::MAX);
+                let pb = prio.iter().position(|x| x == &b.id).unwrap_or(usize::MAX);
+                pa.cmp(&pb).then(a.seq.cmp(&b.seq))
+            } else {
+                b.seq.cmp(&a.seq)
+            }
+        })
+    });
     out
 }
 
@@ -496,7 +847,8 @@ fn set_state(job: &Arc<Job>, state: JobState) {
 
 /// Enqueue a copy/move. Plans immediately (pure reads): conflicts are reported
 /// via JobInfo.conflicts with state AwaitingDecision; the worker waits for
-/// `decide_job` resolutions before touching files. No-conflict jobs start at once.
+/// `decide_job` resolutions before touching files. No-conflict jobs join the
+/// queue and start when their destination disk lane is free.
 pub fn enqueue(sources: Vec<String>, dest_dir: String, mode: CopyMode, verify: bool) -> Result<JobInfo, String> {
     let seq = JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let id = format!("job-{}-{}", now_ms(), seq);
@@ -509,22 +861,26 @@ pub fn enqueue(sources: Vec<String>, dest_dir: String, mode: CopyMode, verify: b
             let d = dest.join(name);
             if let Ok(m) = fs::symlink_metadata(&d) {
                 let sm = fs::symlink_metadata(src).ok();
+                let src_dir = sm.as_ref().map(|x| x.is_dir() && !x.file_type().is_symlink()).unwrap_or(false);
+                let existing_dir = m.is_dir() && !m.file_type().is_symlink();
                 conflicts.push(ConflictItem {
                     source: src.to_string_lossy().into_owned(),
                     dest: d.to_string_lossy().into_owned(),
                     incoming_size: sm.as_ref().map(|x| x.len()),
                     existing_size: Some(m.len()),
-                    incoming_mtime_ms: sm.and_then(|x| x.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
+                    incoming_mtime_ms: sm.as_ref().and_then(|x| x.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
                     existing_mtime_ms: m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
+                    incoming_is_dir: src_dir,
+                    existing_is_dir: existing_dir,
+                    can_merge: mode == CopyMode::Copy && src_dir && existing_dir,
                 });
             }
         }
     }
-    // Validate base plan (without conflict refusal): reuse plan_copy on a clean
-    // rename would refuse; so validate manually here for the no-conflict path.
     let has_conflicts = !conflicts.is_empty();
     let info = JobInfo {
         id: id.clone(),
+        seq,
         state: if has_conflicts { JobState::AwaitingDecision } else { JobState::Queued },
         mode: mode.clone(),
         dest_dir: dest_dir.clone(),
@@ -537,56 +893,187 @@ pub fn enqueue(sources: Vec<String>, dest_dir: String, mode: CopyMode, verify: b
         conflicts: conflicts.clone(),
         landed: Vec::new(),
         sources: sources.clone(),
+        failed: Vec::new(),
     };
     let job = Arc::new(Job {
         info: Mutex::new(info.clone()),
         control: Arc::new(Control::new()),
         decisions: Arc::new(Mutex::new(None)),
+        lane_key: lane_key_for(&dest),
+        verify,
+        started: AtomicBool::new(false),
+        run_sources: Mutex::new(sources.clone()),
+        failed_sources: Mutex::new(Vec::new()),
     });
     {
         let mut guard = jobs_map();
         guard.get_or_insert_with(Default::default).insert(id.clone(), job.clone());
     }
     if !has_conflicts {
-        let j = job.clone();
-        std::thread::spawn(move || run_job(j, sources, dest_dir, mode, verify, Vec::new()));
+        priority_push_back(&id);
+        dispatch_queued();
     }
     Ok(info)
 }
 
 pub fn decide_job(id: &str, resolutions: Vec<Resolution>) -> Result<(), String> {
-    let job = {
-        let guard = jobs_map();
-        guard.as_ref().and_then(|m| m.get(id)).cloned().ok_or_else(|| format!("Job '{}' not found.", id))?
-    };
+    let job = find_job(id)?;
+    {
+        let g = job.info.lock().unwrap();
+        if g.state != JobState::AwaitingDecision {
+            return Err(format!("Job '{}' is not waiting for a conflict decision.", id));
+        }
+    }
     *job.decisions.lock().unwrap() = Some(resolutions);
     set_state(&job, JobState::Queued);
-    let sources = job.info.lock().unwrap().sources.clone();
-    let dest_dir = job.info.lock().unwrap().dest_dir.clone();
-    let mode = job.info.lock().unwrap().mode.clone();
-    let conflicts = job.info.lock().unwrap().conflicts.clone();
-    let j = job.clone();
-    std::thread::spawn(move || run_job(j, sources, dest_dir, mode, true, conflicts));
+    priority_push_back(id);
+    dispatch_queued();
     Ok(())
 }
 
 pub fn pause_job(id: &str) -> Result<(), String> {
     let job = find_job(id)?;
+    let state = job.info.lock().unwrap().state.clone();
+    if !matches!(state, JobState::Running | JobState::Scanning | JobState::Queued) {
+        return Err(format!("Job '{}' cannot be paused in its current state.", id));
+    }
     job.control.pause();
     set_state(&job, JobState::Paused);
+    if job.started.load(Ordering::SeqCst) {
+        // Release the disk lane so other transfers to that disk can proceed.
+        lane_release(&job);
+        dispatch_queued();
+    }
     Ok(())
 }
 
 pub fn resume_job(id: &str) -> Result<(), String> {
     let job = find_job(id)?;
-    job.control.resume();
-    set_state(&job, JobState::Running);
+    let state = job.info.lock().unwrap().state.clone();
+    if state != JobState::Paused {
+        return Err(format!("Job '{}' is not paused.", id));
+    }
+    if job.started.load(Ordering::SeqCst) {
+        // Re-acquire the disk lane before the worker continues.
+        loop {
+            if job.control.is_cancelled() {
+                return Err(format!("Job '{}' was cancelled.", id));
+            }
+            if job.info.lock().unwrap().state == JobState::Cancelled {
+                return Err(format!("Job '{}' was cancelled.", id));
+            }
+            if lane_try_reserve(&job.lane_key, id) {
+                break;
+            }
+            let g = lane_guard();
+            let _ = LANE_CV.wait_timeout(g, std::time::Duration::from_millis(25)).unwrap();
+        }
+        job.control.resume();
+        set_state(&job, JobState::Running);
+    } else {
+        set_state(&job, JobState::Queued);
+        dispatch_queued();
+    }
     Ok(())
 }
 
 pub fn cancel_job(id: &str) -> Result<(), String> {
     let job = find_job(id)?;
+    let state = job.info.lock().unwrap().state.clone();
+    if matches!(state, JobState::Finished | JobState::Failed | JobState::Cancelled) {
+        return Ok(());
+    }
     job.control.cancel();
+    if !job.started.load(Ordering::SeqCst) {
+        priority_remove(id);
+        set_state(&job, JobState::Cancelled);
+        dispatch_queued();
+    }
+    Ok(())
+}
+
+/// Reorder a waiting job inside its own disk lane. Actions: "next" (run next),
+/// "up" (move up one), "down" (move down one). Only queued, not-started jobs
+/// can be reordered; running, paused and finished jobs are refused.
+pub fn reorder_job(id: &str, action: &str) -> Result<(), String> {
+    let job = find_job(id)?;
+    {
+        let g = job.info.lock().unwrap();
+        if g.state != JobState::Queued || job.started.load(Ordering::SeqCst) {
+            return Err("Only waiting jobs can be reordered.".to_string());
+        }
+    }
+    let lane_keys: HashMap<String, String> = {
+        let guard = jobs_map();
+        match guard.as_ref() {
+            Some(m) => m.iter().map(|(k, j)| (k.clone(), j.lane_key.clone())).collect(),
+            None => HashMap::new(),
+        }
+    };
+    {
+        let mut g = lane_guard();
+        let l = g.get_or_insert_with(|| Lanes { owners: HashMap::new(), priority: Vec::new() });
+        if !l.priority.iter().any(|x| x == id) {
+            l.priority.push(id.to_string());
+        }
+        let i = l.priority.iter().position(|x| x == id).unwrap();
+        let same_lane = |pid: &String| lane_keys.get(pid).map(|k| k == &job.lane_key).unwrap_or(false);
+        match action {
+            "next" => {
+                let first = l.priority.iter().position(|pid| same_lane(pid)).unwrap_or(i);
+                let x = l.priority.remove(i);
+                let at = first.min(l.priority.len());
+                l.priority.insert(at, x);
+            }
+            "up" => {
+                if let Some(prev) = (0..i).rev().find(|&k| same_lane(&l.priority[k])) {
+                    l.priority.swap(prev, i);
+                }
+            }
+            "down" => {
+                if let Some(next) = (i + 1..l.priority.len()).find(|&k| same_lane(&l.priority[k])) {
+                    l.priority.swap(next, i);
+                }
+            }
+            other => return Err(format!("Unknown reorder action '{}'.", other)),
+        }
+    }
+    dispatch_queued();
+    Ok(())
+}
+
+/// Retry a finished/failed job for its failed items only (fresh pass on a new
+/// lane slot). Refused for running/paused/cancelled jobs and when nothing
+/// failed.
+pub fn retry_job(id: &str) -> Result<(), String> {
+    let job = find_job(id)?;
+    {
+        let g = job.info.lock().unwrap();
+        if !matches!(g.state, JobState::Finished | JobState::Failed) {
+            return Err("Only finished or failed jobs can be retried.".to_string());
+        }
+        if g.error.is_none() || g.failed.is_empty() {
+            return Err("This job has no failed items to retry.".to_string());
+        }
+    }
+    let failed = job.failed_sources.lock().unwrap().clone();
+    if failed.is_empty() {
+        return Err("This job has no failed items to retry.".to_string());
+    }
+    *job.run_sources.lock().unwrap() = failed;
+    job.control.reset();
+    job.started.store(false, Ordering::SeqCst);
+    {
+        let mut g = job.info.lock().unwrap();
+        g.error = None;
+        g.done_bytes = 0;
+        g.done_files = 0;
+        g.current_name.clear();
+        g.landed.clear();
+        g.state = JobState::Queued;
+    }
+    priority_push_back(id);
+    dispatch_queued();
     Ok(())
 }
 
@@ -606,8 +1093,14 @@ fn find_job(id: &str) -> Result<Arc<Job>, String> {
     guard.as_ref().and_then(|m| m.get(id)).cloned().ok_or_else(|| format!("Job '{}' not found.", id))
 }
 
-fn run_job(job: Arc<Job>, sources: Vec<String>, dest_dir: String, mode: CopyMode, verify: bool, conflicts: Vec<ConflictItem>) {
+fn run_job(job: Arc<Job>) {
     set_state(&job, JobState::Scanning);
+    let (dest_dir, mode, conflicts) = {
+        let g = job.info.lock().unwrap();
+        (g.dest_dir.clone(), g.mode.clone(), g.conflicts.clone())
+    };
+    let sources: Vec<String> = job.run_sources.lock().unwrap().clone();
+    let verify = job.verify;
     let bufs: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
     let dest = PathBuf::from(&dest_dir);
     // Build plan pieces manually to honor per-conflict resolutions.
@@ -638,6 +1131,25 @@ fn run_job(job: Arc<Job>, sources: Vec<String>, dest_dir: String, mode: CopyMode
                 Some(Resolution::Replace) => {
                     replace_existing = true;
                 }
+                Some(Resolution::Merge) => {
+                    // Folder merge: expand children into items. File merge: newer
+                    // incoming replaces, older or equal incoming is skipped.
+                    if is_dir {
+                        if let Ok(dm) = fs::symlink_metadata(&dest_path) {
+                            if dm.is_dir() && !dm.file_type().is_symlink() {
+                                merge_into_folder(src, &dest_path, &mut items, &mut total_bytes, &mut total_files);
+                                continue;
+                            }
+                        }
+                    }
+                    let incoming_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                    let existing_secs = fs::symlink_metadata(&dest_path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                    if incoming_secs > existing_secs {
+                        replace_existing = true;
+                    } else {
+                        continue;
+                    }
+                }
             }
         }
         total_bytes += bytes;
@@ -655,16 +1167,34 @@ fn run_job(job: Arc<Job>, sources: Vec<String>, dest_dir: String, mode: CopyMode
         g.total_bytes = total_bytes;
         g.total_files = total_files;
     }
+    // Space check before any byte moves (best-effort volume query; unknown => proceed).
+    if let Some(free) = free_space_bytes(&dest) {
+        if let Some(msg) = space_refusal(total_bytes, free) {
+            let failed_sources: Vec<String> = items.iter().map(|i| i.source.clone()).collect();
+            *job.failed_sources.lock().unwrap() = failed_sources.clone();
+            {
+                let mut g = job.info.lock().unwrap();
+                g.state = JobState::Failed;
+                g.error = Some(msg);
+                g.failed = failed_sources;
+                g.landed = Vec::new();
+            }
+            lane_release(&job);
+            dispatch_queued();
+            return;
+        }
+    }
     set_state(&job, JobState::Running);
     let mut landed: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    let mut new_failed: Vec<String> = Vec::new();
     for item in &items {
         if job.control.is_cancelled() {
-            set_state(&job, JobState::Cancelled);
+            cancel_and_release(&job);
             return;
         }
         if !job.control.checkpoint() {
-            set_state(&job, JobState::Cancelled);
+            cancel_and_release(&job);
             return;
         }
         {
@@ -728,12 +1258,15 @@ fn run_job(job: Arc<Job>, sources: Vec<String>, dest_dir: String, mode: CopyMode
             }
             Err(e) => {
                 let _ = remove_path_quiet(&destp);
+                new_failed.push(item.source.clone());
                 failures.push(e);
             }
         }
     }
+    *job.failed_sources.lock().unwrap() = new_failed.clone();
     let mut g = job.info.lock().unwrap();
     g.landed = landed.clone();
+    g.failed = new_failed;
     if job.control.is_cancelled() {
         g.state = JobState::Cancelled;
     } else if failures.is_empty() {
@@ -747,17 +1280,275 @@ fn run_job(job: Arc<Job>, sources: Vec<String>, dest_dir: String, mode: CopyMode
     }
     drop(g);
     if !landed.is_empty() {
+        let froms: Vec<String> = items.iter().map(|i| i.source.clone()).collect();
+        let to_ids = capture_identities(&landed);
+        // A move keeps the source item's identity at its destination; a copy
+        // keeps the original source, so read that source separately.
+        let from_ids = if mode == CopyMode::Move { to_ids.clone() } else { capture_identities(&froms) };
         let entry = JournalEntry {
             id: format!("tf-{}", now_ms()),
             ts_ms: now_ms(),
             kind: if mode == CopyMode::Move { "move".into() } else { "copy".into() },
-            from: items.iter().map(|i| i.source.clone()).collect(),
+            from: froms,
             to: landed.clone(),
             undone: false,
             recovery_deadline_ms: None,
+            from_ids,
+            to_ids,
         };
         let _ = append_journal(&entry);
     }
+    lane_release(&job);
+    dispatch_queued();
+}
+
+/// Expand a copy merge of `src` into the existing folder `dest`: missing
+/// children are copied, folder pairs recurse, type mismatches are copied
+/// beside the existing item (keep both), and same-kind files are replaced only
+/// when the incoming modified time (whole seconds) is newer.
+fn merge_into_folder(src: &Path, dest: &Path, items: &mut Vec<PlannedCopy>, total_bytes: &mut u64, total_files: &mut u64) {
+    let Ok(rd) = fs::read_dir(src) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let child_src = entry.path();
+        let Ok(smeta) = fs::symlink_metadata(&child_src) else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_dest = dest.join(&name);
+        let src_is_dir = smeta.is_dir() && !smeta.file_type().is_symlink();
+        let size_of = |p: &Path, is_dir: bool, meta: &fs::Metadata| -> (u64, u64) {
+            if is_dir {
+                let s = crate::fs_engine::dir_size(p, 1_000_000);
+                (s.size, s.files.max(1))
+            } else {
+                (meta.len(), 1)
+            }
+        };
+        match fs::symlink_metadata(&child_dest) {
+            Err(_) => {
+                let (bytes, files) = size_of(&child_src, src_is_dir, &smeta);
+                *total_bytes += bytes;
+                *total_files += files;
+                items.push(PlannedCopy {
+                    source: child_src.to_string_lossy().into_owned(),
+                    dest: child_dest.to_string_lossy().into_owned(),
+                    is_dir: src_is_dir,
+                    size: bytes,
+                });
+            }
+            Ok(dmeta) => {
+                let dst_is_dir = dmeta.is_dir() && !dmeta.file_type().is_symlink();
+                if src_is_dir && dst_is_dir {
+                    merge_into_folder(&child_src, &child_dest, items, total_bytes, total_files);
+                } else if src_is_dir != dst_is_dir {
+                    // File vs folder mismatch: keep both, copied beside existing.
+                    let alt = available_name(dest, &name);
+                    let (bytes, files) = size_of(&child_src, src_is_dir, &smeta);
+                    *total_bytes += bytes;
+                    *total_files += files;
+                    items.push(PlannedCopy {
+                        source: child_src.to_string_lossy().into_owned(),
+                        dest: alt.to_string_lossy().into_owned(),
+                        is_dir: src_is_dir,
+                        size: bytes,
+                    });
+                } else {
+                    // Same kind (two files or two links): newer incoming wins.
+                    let incoming_secs = smeta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                    let existing_secs = dmeta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                    if incoming_secs > existing_secs {
+                        *total_bytes += smeta.len();
+                        *total_files += 1;
+                        items.push(PlannedCopy {
+                            source: child_src.to_string_lossy().into_owned(),
+                            dest: child_dest.to_string_lossy().into_owned(),
+                            is_dir: false,
+                            size: smeta.len(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Free-space check: refuse only when the planned bytes exceed free space.
+fn space_refusal(needed: u64, free: u64) -> Option<String> {
+    if needed > free {
+        Some(format!(
+            "Not enough free space: need {} but only {} is free.",
+            human_bytes(needed),
+            human_bytes(free)
+        ))
+    } else {
+        None
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0usize;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", n, UNITS[i])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
+#[cfg(windows)]
+fn free_space_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(directory: *const u16, free_available: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok == 0 {
+        None
+    } else {
+        Some(avail)
+    }
+}
+
+#[cfg(unix)]
+fn free_space_bytes(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_space_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn meta_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffRow {
+    /// "eq" (same line), "del" (incoming only) or "add" (existing only).
+    pub tag: String,
+    pub a: Option<String>,
+    pub b: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictDiff {
+    pub a_name: String,
+    pub b_name: String,
+    pub a_size: u64,
+    pub b_size: u64,
+    pub a_mtime_ms: i64,
+    pub b_mtime_ms: i64,
+    pub is_binary: bool,
+    pub identical: bool,
+    pub too_large: bool,
+    pub rows: Vec<DiffRow>,
+}
+
+/// Side-by-side text diff for the conflict sheet (read-only, never changes the
+/// files). `a` is the incoming source, `b` the existing destination. Files over
+/// 512 KiB, binary bytes, or very large line tables return metadata only.
+pub fn conflict_diff(a: &str, b: &str, max_lines: Option<usize>) -> Result<ConflictDiff, String> {
+    const MAX_BYTES: u64 = 512 * 1024;
+    let pa = Path::new(a);
+    let pb = Path::new(b);
+    let ma = fs::symlink_metadata(pa).map_err(|e| format!("Could not read '{}': {}", a, e))?;
+    let mb = fs::symlink_metadata(pb).map_err(|e| format!("Could not read '{}': {}", b, e))?;
+    if ma.is_dir() || mb.is_dir() {
+        return Err("Diff is only available for files.".to_string());
+    }
+    let mut out = ConflictDiff {
+        a_name: pa.file_name().and_then(|s| s.to_str()).unwrap_or(a).to_string(),
+        b_name: pb.file_name().and_then(|s| s.to_str()).unwrap_or(b).to_string(),
+        a_size: ma.len(),
+        b_size: mb.len(),
+        a_mtime_ms: meta_mtime_ms(&ma),
+        b_mtime_ms: meta_mtime_ms(&mb),
+        is_binary: false,
+        identical: false,
+        too_large: false,
+        rows: Vec::new(),
+    };
+    if ma.len() > MAX_BYTES || mb.len() > MAX_BYTES {
+        out.too_large = true;
+        return Ok(out);
+    }
+    let ba = fs::read(pa).map_err(|e| format!("Could not read '{}': {}", a, e))?;
+    let bb = fs::read(pb).map_err(|e| format!("Could not read '{}': {}", b, e))?;
+    if ba == bb {
+        out.identical = true;
+        return Ok(out);
+    }
+    let (sa, sb) = match (String::from_utf8(ba), String::from_utf8(bb)) {
+        (Ok(x), Ok(y)) => (x, y),
+        _ => {
+            out.is_binary = true;
+            return Ok(out);
+        }
+    };
+    let la: Vec<&str> = sa.lines().take(4000).collect();
+    let lb: Vec<&str> = sb.lines().take(4000).collect();
+    let (n, m) = (la.len(), lb.len());
+    let w = m + 1;
+    if (n + 1).saturating_mul(m + 1) > 6_000_000 {
+        out.too_large = true;
+        return Ok(out);
+    }
+    let mut dp = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for k in (0..m).rev() {
+            dp[i * w + k] = if la[i] == lb[k] {
+                dp[(i + 1) * w + k + 1] + 1
+            } else {
+                dp[(i + 1) * w + k].max(dp[i * w + k + 1])
+            };
+        }
+    }
+    let mut rows: Vec<DiffRow> = Vec::new();
+    let (mut i, mut k) = (0usize, 0usize);
+    while i < n && k < m {
+        if la[i] == lb[k] {
+            rows.push(DiffRow { tag: "eq".into(), a: Some(la[i].into()), b: Some(lb[k].into()) });
+            i += 1;
+            k += 1;
+        } else if dp[(i + 1) * w + k] >= dp[i * w + k + 1] {
+            rows.push(DiffRow { tag: "del".into(), a: Some(la[i].into()), b: None });
+            i += 1;
+        } else {
+            rows.push(DiffRow { tag: "add".into(), a: None, b: Some(lb[k].into()) });
+            k += 1;
+        }
+    }
+    while i < n {
+        rows.push(DiffRow { tag: "del".into(), a: Some(la[i].into()), b: None });
+        i += 1;
+    }
+    while k < m {
+        rows.push(DiffRow { tag: "add".into(), a: None, b: Some(lb[k].into()) });
+        k += 1;
+    }
+    let cap = max_lines.unwrap_or(400).max(1).saturating_mul(4);
+    if rows.len() > cap {
+        rows.truncate(cap);
+        out.too_large = true;
+    }
+    out.rows = rows;
+    Ok(out)
 }
 
 fn update_progress(job: &Arc<Job>, item: &PlannedCopy) {
@@ -916,14 +1707,20 @@ pub fn batch_rename(items: &[(PathBuf, String)]) -> Result<Vec<String>, String> 
         }
         landed += 1;
     }
+    let froms: Vec<String> = jobs.iter().map(|j| j.src.to_string_lossy().into_owned()).collect();
+    let tos: Vec<String> = jobs.iter().map(|j| j.dest.to_string_lossy().into_owned()).collect();
+    // A rename keeps the item's identity, so both sides share the landed ids.
+    let ids = capture_identities(&tos);
     let entry = JournalEntry {
         id: format!("rn-{}", now_ms()),
         ts_ms: now_ms(),
         kind: "rename".into(),
-        from: jobs.iter().map(|j| j.src.to_string_lossy().into_owned()).collect(),
-        to: jobs.iter().map(|j| j.dest.to_string_lossy().into_owned()).collect(),
+        from: froms,
+        to: tos,
         undone: false,
         recovery_deadline_ms: None,
+        from_ids: ids.clone(),
+        to_ids: ids,
     };
     let _ = append_journal(&entry);
     Ok(jobs.iter().map(|j| j.dest.to_string_lossy().into_owned()).collect())
@@ -944,7 +1741,11 @@ pub fn undo_last() -> Result<String, String> {
     let tos: HashSet<&String> = entry.to.iter().collect();
     // Preflight: every `to` must exist; every `from` must be free unless a
     // sibling pair vacates it (swap/chain).
-    for (from, to) in entry.from.iter().zip(entry.to.iter()) {
+    for (i, (from, to)) in entry.from.iter().zip(entry.to.iter()).enumerate() {
+        // Never touch an item that is not the one this entry recorded.
+        if let Some(exp) = entry.to_ids.get(i).and_then(|x| x.as_ref()) {
+            identity_check(Some(exp), to, "undo")?;
+        }
         if fs::symlink_metadata(to).is_err() {
             return Err(format!("Can't undo: '{}' is no longer there.", to));
         }
@@ -970,19 +1771,22 @@ pub fn undo_last() -> Result<String, String> {
         moved
     };
     entry.undone = true;
-    // Persist undone flag by rewriting journal (load-safe: full rewrite here is
-    // our own writer path, not the load path S7 protects).
-    if let Some(path) = journal_path() {
-        let mut text = String::new();
-        for e in &entries {
-            if let Ok(line) = serde_json::to_string(e) {
-                text.push_str(&line);
-                text.push('\n');
-            }
-        }
-        let _ = fs::write(&path, text);
-    }
+    let _ = save_journal(&entries);
     Ok(format!("Undid {} item(s).", moved))
+}
+
+/// Rewrite the journal with current flags (our own writer path; load stays
+/// corrupt-tail tolerant). Used by undo and redo to persist `undone`.
+fn save_journal(entries: &[JournalEntry]) -> Result<(), String> {
+    let Some(path) = journal_path() else { return Ok(()) };
+    let mut text = String::new();
+    for e in entries {
+        if let Ok(line) = serde_json::to_string(e) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    fs::write(&path, text).map_err(|e| format!("Could not write history journal: {e}"))
 }
 
 /// Swap/chain undo: every `to` moves to a temp sibling first, then temps move
@@ -1016,6 +1820,125 @@ fn undo_staged(entry: &JournalEntry) -> Result<usize, String> {
                 let _ = fs::rename(t, o);
             }
             return Err(format!("Undo stopped after {} item(s): {}", moved, e));
+        }
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+/// Newest-first history for the History window (bounded).
+pub fn list_history(limit: usize) -> Vec<JournalEntry> {
+    let mut entries = load_journal();
+    entries.reverse();
+    entries.truncate(limit.min(1000));
+    entries
+}
+
+/// Redo the most recently undone journal entry. Standard stack rule: a newer
+/// applied entry clears the redo stack ("Nothing to redo."). Copy redo copies
+/// the original source again (undo trashed the copy); move/rename/trash redo
+/// moves `from` back to `to` with the same preflight as undo (never overwrite;
+/// swap/chain through temp siblings).
+pub fn redo_last() -> Result<String, String> {
+    let mut entries = load_journal();
+    let Some(idx) = entries.iter().rposition(|e| e.undone) else {
+        return Err("Nothing to redo.".to_string());
+    };
+    if entries[idx + 1..].iter().any(|e| !e.undone) {
+        return Err("Nothing to redo.".to_string());
+    }
+    let moved = {
+        let entry = &entries[idx];
+        match entry.kind.as_str() {
+            "copy" => redo_copy(entry)?,
+            "rename" | "move" | "trash" => redo_move(entry)?,
+            other => return Err(format!("Can't redo a '{}' entry.", other)),
+        }
+    };
+    entries[idx].undone = false;
+    if entries[idx].kind == "copy" {
+        // A recopy is a new file object: save its fresh identity for a later undo.
+        entries[idx].to_ids = capture_identities(&entries[idx].to);
+    }
+    let _ = save_journal(&entries);
+    Ok(format!("Redid {} item(s).", moved))
+}
+
+fn redo_move(entry: &JournalEntry) -> Result<usize, String> {
+    use crate::fs_engine::unique_temp_sibling;
+    let froms: HashSet<&String> = entry.from.iter().collect();
+    for (i, (from, to)) in entry.from.iter().zip(entry.to.iter()).enumerate() {
+        if let Some(exp) = entry.from_ids.get(i).and_then(|x| x.as_ref()) {
+            identity_check(Some(exp), from, "redo")?;
+        }
+        if fs::symlink_metadata(from).is_err() {
+            return Err(format!("Can't redo: '{}' is no longer there.", from));
+        }
+        if fs::symlink_metadata(to).is_ok() && !froms.contains(to) {
+            return Err(format!("Can't redo: '{}' already exists.", to));
+        }
+    }
+    let needs_stage = entry.to.iter().any(|t| froms.contains(t));
+    if needs_stage {
+        // Swap/chain redo: every `from` goes to a temp sibling, then temps
+        // land on their `to`s. Mid-flight failures roll back best-effort.
+        let pairs: Vec<(&String, &String)> = entry.from.iter().zip(entry.to.iter()).collect();
+        let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
+        for (from, to) in &pairs {
+            let from_path = PathBuf::from(from);
+            let parent = from_path
+                .parent()
+                .ok_or_else(|| format!("Can't redo: '{}' has no parent folder.", from))?;
+            let tmp = unique_temp_sibling(parent);
+            if let Err(e) = fs::rename(&from_path, &tmp) {
+                for (_, t, o) in staged.iter().rev() {
+                    let _ = fs::rename(t, o);
+                }
+                return Err(format!("Redo stopped after 0 item(s): {}", e));
+            }
+            staged.push((PathBuf::from(to), tmp, from_path));
+        }
+        let mut moved = 0usize;
+        for (to, tmp, _) in &staged {
+            if let Err(e) = fs::rename(tmp, to) {
+                for (t, _, o) in staged.iter().take(moved) {
+                    let _ = fs::rename(t, o);
+                }
+                for (_, t, o) in staged.iter().skip(moved) {
+                    let _ = fs::rename(t, o);
+                }
+                return Err(format!("Redo stopped after {} item(s): {}", moved, e));
+            }
+            moved += 1;
+        }
+        return Ok(moved);
+    }
+    let mut moved = 0usize;
+    for (from, to) in entry.from.iter().zip(entry.to.iter()) {
+        if let Err(e) = fs::rename(from, to) {
+            return Err(format!("Redo stopped after {} item(s): {}", moved, e));
+        }
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+fn redo_copy(entry: &JournalEntry) -> Result<usize, String> {
+    for (i, (from, to)) in entry.from.iter().zip(entry.to.iter()).enumerate() {
+        if let Some(exp) = entry.from_ids.get(i).and_then(|x| x.as_ref()) {
+            identity_check(Some(exp), from, "redo")?;
+        }
+        if fs::symlink_metadata(from).is_err() {
+            return Err(format!("Can't redo: the original '{}' is no longer there.", from));
+        }
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(format!("Can't redo: '{}' already exists.", to));
+        }
+    }
+    let mut moved = 0usize;
+    for (from, to) in entry.from.iter().zip(entry.to.iter()) {
+        if let Err(e) = copy_tree(Path::new(from), Path::new(to), true) {
+            return Err(format!("Redo stopped after {} item(s): {}", moved, e));
         }
         moved += 1;
     }
@@ -1209,6 +2132,8 @@ mod tests {
             to: vec!["/b".into()],
             undone: false,
             recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: Vec::new(),
         })
         .unwrap();
         // Simulate crash mid-append.
@@ -1335,5 +2260,466 @@ mod tests {
         assert!(!root.join("a2.txt").exists());
         assert!(!root.join("same.txt").exists());
         cleanup(&root);
+    }
+
+    #[test]
+    fn redo_swap_rename_roundtrip() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("redo_swap");
+        write(&root.join("a.txt"), "A");
+        write(&root.join("b.txt"), "B");
+        batch_rename(&[
+            (root.join("a.txt"), "b.txt".into()),
+            (root.join("b.txt"), "a.txt".into()),
+        ])
+        .unwrap();
+        // Nothing undone yet -> redo refuses and changes nothing.
+        assert!(redo_last().unwrap_err().contains("Nothing to redo"));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "B");
+        undo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "A");
+        redo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "A");
+        // Undo again still works after a redo.
+        undo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "B");
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn redo_move_and_refuse_when_target_taken() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("redo_move");
+        write(&root.join("src/one.txt"), "hello");
+        batch_rename(&[(root.join("src/one.txt"), "moved.txt".into())]).unwrap();
+        undo_last().unwrap();
+        assert!(root.join("src/one.txt").exists());
+        assert!(!root.join("src/moved.txt").exists());
+        // Occupied target refuses the redo without changing anything.
+        write(&root.join("src/moved.txt"), "other");
+        assert!(redo_last().unwrap_err().contains("already exists"));
+        assert_eq!(fs::read_to_string(root.join("src/moved.txt")).unwrap(), "other");
+        assert_eq!(fs::read_to_string(root.join("src/one.txt")).unwrap(), "hello");
+        fs::remove_file(root.join("src/moved.txt")).unwrap();
+        redo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/moved.txt")).unwrap(), "hello");
+        assert!(!root.join("src/one.txt").exists());
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn redo_copy_recopies_and_new_operation_clears_redo() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("redo_copy");
+        write(&root.join("src/one.txt"), "hello");
+        append_journal(&JournalEntry {
+            id: "redo-copy-1".into(),
+            ts_ms: 1,
+            kind: "copy".into(),
+            from: vec![root.join("src/one.txt").to_string_lossy().into_owned()],
+            to: vec![root.join("dest/out.txt").to_string_lossy().into_owned()],
+            undone: true,
+            recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: Vec::new(),
+        })
+        .unwrap();
+        redo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("dest/out.txt")).unwrap(), "hello");
+        // Mark it undone again, then append a newer applied entry: the redo
+        // stack is cleared by the newer operation.
+        let mut entries = load_journal();
+        entries.last_mut().unwrap().undone = true;
+        save_journal(&entries).unwrap();
+        append_journal(&JournalEntry {
+            id: "newer-op".into(),
+            ts_ms: 2,
+            kind: "rename".into(),
+            from: vec![],
+            to: vec![],
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: Vec::new(),
+        })
+        .unwrap();
+        assert!(redo_last().unwrap_err().contains("Nothing to redo"));
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn list_history_newest_first() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        for (i, id) in ["h1", "h2", "h3"].iter().enumerate() {
+            append_journal(&JournalEntry {
+                id: (*id).into(),
+                ts_ms: i as i64,
+                kind: "move".into(),
+                from: vec![],
+                to: vec![],
+                undone: false,
+                recovery_deadline_ms: None,
+                from_ids: Vec::new(),
+                to_ids: Vec::new(),
+            })
+            .unwrap();
+        }
+        let hist = list_history(2);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].id, "h3");
+        assert_eq!(hist[1].id, "h2");
+        restore_journal(journal);
+    }
+
+    fn wait_terminal(id: &str) -> JobState {
+        for _ in 0..1000 {
+            {
+                let guard = jobs_map();
+                if let Some(j) = guard.as_ref().and_then(|m| m.get(id)) {
+                    let s = j.info.lock().unwrap().state.clone();
+                    if matches!(s, JobState::Finished | JobState::Failed | JobState::Cancelled) {
+                        return s;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        JobState::Failed
+    }
+
+    fn set_mtime(p: &Path, secs: u64) {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn queue_reorder_run_next_and_lane_wait() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("queue_order");
+        write(&root.join("src/a.txt"), "A");
+        write(&root.join("src/b.txt"), "B");
+        fs::create_dir_all(root.join("dest1")).unwrap();
+        fs::create_dir_all(root.join("dest2")).unwrap();
+        let key = lane_key_for(&root.join("dest1"));
+        assert_eq!(key, lane_key_for(&root.join("dest2")), "same volume shares one lane");
+        // Hold the disk lane so both jobs wait in the queue.
+        assert!(lane_try_reserve(&key, "test-holder"));
+        let j1 = enqueue(vec![root.join("src/a.txt").to_string_lossy().into_owned()], root.join("dest1").to_string_lossy().into_owned(), CopyMode::Copy, false).unwrap();
+        let j2 = enqueue(vec![root.join("src/b.txt").to_string_lossy().into_owned()], root.join("dest2").to_string_lossy().into_owned(), CopyMode::Copy, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let pos = |id: &str| -> usize {
+            let lg = lane_guard();
+            lg.as_ref().unwrap().priority.iter().position(|x| x == id).unwrap_or(usize::MAX)
+        };
+        // Per-disk lane: both jobs stay queued while the lane is busy.
+        assert_eq!(find_job(&j1.id).unwrap().info.lock().unwrap().state, JobState::Queued);
+        assert_eq!(find_job(&j2.id).unwrap().info.lock().unwrap().state, JobState::Queued);
+        assert!(pos(&j1.id) < pos(&j2.id), "first enqueued runs first");
+        // Run Next moves j2 ahead of j1.
+        reorder_job(&j2.id, "next").unwrap();
+        assert!(pos(&j2.id) < pos(&j1.id));
+        // Down / Up / Next move within the lane.
+        reorder_job(&j2.id, "down").unwrap();
+        assert!(pos(&j1.id) < pos(&j2.id));
+        reorder_job(&j2.id, "up").unwrap();
+        assert!(pos(&j2.id) < pos(&j1.id));
+        reorder_job(&j2.id, "next").unwrap();
+        assert!(pos(&j2.id) < pos(&j1.id));
+        assert!(reorder_job(&j1.id, "sideways").unwrap_err().contains("Unknown"));
+        // The list shows waiting jobs in priority order.
+        let listed = list_jobs();
+        let l1 = listed.iter().position(|j| j.id == j1.id).unwrap();
+        let l2 = listed.iter().position(|j| j.id == j2.id).unwrap();
+        assert!(l2 < l1, "Run Next shows first in the queue list");
+        // Release the lane: both jobs run and finish.
+        lane_release_key(&key, "test-holder");
+        dispatch_queued();
+        assert_eq!(wait_terminal(&j1.id), JobState::Finished);
+        assert_eq!(wait_terminal(&j2.id), JobState::Finished);
+        assert_eq!(fs::read_to_string(root.join("dest1/a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(root.join("dest2/b.txt")).unwrap(), "B");
+        // Finished jobs cannot be reordered.
+        assert!(reorder_job(&j1.id, "up").unwrap_err().contains("waiting"));
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn conflict_folder_merge_and_file_merge() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("merge");
+        // Folder merge: src/tree into existing dest/tree.
+        write(&root.join("src/tree/a.txt"), "new");
+        write(&root.join("src/tree/b.txt"), "incoming newer");
+        write(&root.join("src/tree/c.txt"), "incoming older");
+        write(&root.join("src/tree/d"), "incoming file");
+        write(&root.join("dest/tree/b.txt"), "old contents");
+        write(&root.join("dest/tree/c.txt"), "existing newer");
+        fs::create_dir_all(root.join("dest/tree/d")).unwrap();
+        write(&root.join("dest/tree/d/keep.txt"), "K");
+        set_mtime(&root.join("dest/tree/b.txt"), 1_000);
+        set_mtime(&root.join("src/tree/b.txt"), 2_000_000_000);
+        set_mtime(&root.join("src/tree/c.txt"), 1_000);
+        set_mtime(&root.join("dest/tree/c.txt"), 2_000_000_000);
+        let job = enqueue(
+            vec![root.join("src/tree").to_string_lossy().into_owned()],
+            root.join("dest").to_string_lossy().into_owned(),
+            CopyMode::Copy,
+            false,
+        )
+        .unwrap();
+        assert_eq!(job.state, JobState::AwaitingDecision);
+        assert_eq!(job.conflicts.len(), 1);
+        assert!(job.conflicts[0].incoming_is_dir && job.conflicts[0].existing_is_dir);
+        assert!(job.conflicts[0].can_merge, "copy of folder onto folder can merge");
+        // Reorder and pause are refused while a decision is pending.
+        assert!(reorder_job(&job.id, "next").is_err());
+        assert!(pause_job(&job.id).is_err());
+        decide_job(&job.id, vec![Resolution::Merge]).unwrap();
+        assert_eq!(wait_terminal(&job.id), JobState::Finished);
+        assert_eq!(fs::read_to_string(root.join("dest/tree/a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(root.join("dest/tree/b.txt")).unwrap(), "incoming newer");
+        assert_eq!(fs::read_to_string(root.join("dest/tree/c.txt")).unwrap(), "existing newer");
+        // File vs folder mismatch kept both.
+        assert_eq!(fs::read_to_string(root.join("dest/tree/d/keep.txt")).unwrap(), "K");
+        assert_eq!(fs::read_to_string(root.join("dest/tree/d 2")).unwrap(), "incoming file");
+        assert_eq!(fs::read_to_string(root.join("src/tree/a.txt")).unwrap(), "new", "copy keeps source");
+
+        // File merge: newer incoming replaces, older incoming is skipped.
+        write(&root.join("src2/f_new.txt"), "newer incoming");
+        write(&root.join("src2/f_old.txt"), "older incoming");
+        write(&root.join("dest2/f_new.txt"), "older existing");
+        write(&root.join("dest2/f_old.txt"), "newer existing");
+        set_mtime(&root.join("dest2/f_new.txt"), 1_000);
+        set_mtime(&root.join("src2/f_new.txt"), 2_000_000_000);
+        set_mtime(&root.join("src2/f_old.txt"), 1_000);
+        set_mtime(&root.join("dest2/f_old.txt"), 2_000_000_000);
+        let job2 = enqueue(
+            vec![
+                root.join("src2/f_new.txt").to_string_lossy().into_owned(),
+                root.join("src2/f_old.txt").to_string_lossy().into_owned(),
+            ],
+            root.join("dest2").to_string_lossy().into_owned(),
+            CopyMode::Copy,
+            false,
+        )
+        .unwrap();
+        assert_eq!(job2.conflicts.len(), 2);
+        assert!(job2.conflicts.iter().all(|c| !c.can_merge));
+        decide_job(&job2.id, vec![Resolution::Merge, Resolution::Merge]).unwrap();
+        assert_eq!(wait_terminal(&job2.id), JobState::Finished);
+        assert_eq!(fs::read_to_string(root.join("dest2/f_new.txt")).unwrap(), "newer incoming");
+        assert_eq!(fs::read_to_string(root.join("dest2/f_old.txt")).unwrap(), "newer existing");
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn conflict_diff_side_by_side() {
+        let root = temp_root("diff");
+        write(&root.join("src.txt"), "one\ntwo\nthree\n");
+        write(&root.join("dest.txt"), "one\nTWO\nthree\nfour\n");
+        let d = conflict_diff(
+            &root.join("src.txt").to_string_lossy(),
+            &root.join("dest.txt").to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(!d.identical && !d.is_binary && !d.too_large);
+        assert!(d.rows.iter().any(|r| r.tag == "del" && r.a.as_deref() == Some("two")));
+        assert!(d.rows.iter().any(|r| r.tag == "add" && r.b.as_deref() == Some("TWO")));
+        assert!(d.rows.iter().any(|r| r.tag == "add" && r.b.as_deref() == Some("four")));
+        assert_eq!(d.rows.iter().filter(|r| r.tag == "eq").count(), 2);
+        // Identical files report no diff rows.
+        let same = conflict_diff(
+            &root.join("src.txt").to_string_lossy(),
+            &root.join("src.txt").to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(same.identical && same.rows.is_empty());
+        // Binary bytes are flagged, not shown.
+        fs::write(root.join("bin.dat"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        let bin = conflict_diff(
+            &root.join("bin.dat").to_string_lossy(),
+            &root.join("src.txt").to_string_lossy(),
+            None,
+        )
+        .unwrap();
+        assert!(bin.is_binary);
+        // Folders cannot be diffed.
+        fs::create_dir_all(root.join("adir")).unwrap();
+        assert!(conflict_diff(
+            &root.join("adir").to_string_lossy(),
+            &root.join("src.txt").to_string_lossy(),
+            None,
+        )
+        .is_err());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn identity_checks_refuse_replaced_items() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("identity");
+        write(&root.join("src/a.txt"), "A");
+        batch_rename(&[(root.join("src/a.txt"), "b.txt".into())]).unwrap();
+        // Replace the renamed file with a different file at the same path.
+        fs::remove_file(root.join("src/b.txt")).unwrap();
+        write(&root.join("src/b.txt"), "DIFFERENT CONTENT");
+        let err = undo_last().unwrap_err();
+        assert!(err.contains("changed since it was recorded"), "{}", err);
+        assert_eq!(fs::read_to_string(root.join("src/b.txt")).unwrap(), "DIFFERENT CONTENT");
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn identity_checks_allow_untouched_and_old_entries() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("identity_ok");
+        write(&root.join("src/a.txt"), "A");
+        batch_rename(&[(root.join("src/a.txt"), "b.txt".into())]).unwrap();
+        undo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("src/a.txt")).unwrap(), "A");
+        // Old journal records without identities still undo.
+        write(&root.join("src/c.txt"), "C");
+        write(&root.join("dest/c.txt"), "old");
+        append_journal(&JournalEntry {
+            id: "legacy-no-ids".into(),
+            ts_ms: 1,
+            kind: "copy".into(),
+            from: vec![root.join("src/c.txt").to_string_lossy().into_owned()],
+            to: vec![root.join("dest/c.txt").to_string_lossy().into_owned()],
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: Vec::new(),
+        })
+        .unwrap();
+        undo_last().unwrap();
+        assert!(!root.join("dest/c.txt").exists());
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn identity_checks_on_redo_and_copy_recapture() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("identity_redo");
+        write(&root.join("src/a.txt"), "A");
+        batch_rename(&[(root.join("src/a.txt"), "b.txt".into())]).unwrap();
+        undo_last().unwrap();
+        // Replace the source at `a` before redo: redo refuses.
+        fs::remove_file(root.join("src/a.txt")).unwrap();
+        write(&root.join("src/a.txt"), "REPLACED");
+        let err = redo_last().unwrap_err();
+        assert!(err.contains("changed since it was recorded"), "{}", err);
+        assert!(!root.join("src/b.txt").exists());
+
+        // Copy entry: undo trashes the copy, redo recopies and recaptures the
+        // new copy identity, so a second undo still works.
+        write(&root.join("src2/one.txt"), "hello");
+        write(&root.join("dest2/one.txt"), "hello");
+        let froms = vec![root.join("src2/one.txt").to_string_lossy().into_owned()];
+        let tos = vec![root.join("dest2/one.txt").to_string_lossy().into_owned()];
+        append_journal(&JournalEntry {
+            id: "copy-ids".into(),
+            ts_ms: 2,
+            kind: "copy".into(),
+            from: froms.clone(),
+            to: tos.clone(),
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: capture_identities(&froms),
+            to_ids: capture_identities(&tos),
+        })
+        .unwrap();
+        undo_last().unwrap();
+        assert!(!root.join("dest2/one.txt").exists());
+        redo_last().unwrap();
+        assert_eq!(fs::read_to_string(root.join("dest2/one.txt")).unwrap(), "hello");
+        // Recaptured identity lets the second undo succeed.
+        undo_last().unwrap();
+        assert!(!root.join("dest2/one.txt").exists());
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn space_refusal_message() {
+        assert!(space_refusal(10, 10).is_none());
+        assert!(space_refusal(9, 10).is_none());
+        let m = space_refusal(11, 10).unwrap();
+        assert!(m.contains("Not enough free space"), "{}", m);
+        assert!(human_bytes(1536).contains("KB"));
+    }
+
+    #[test]
+    fn retry_reruns_only_failed_items() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("retry");
+        write(&root.join("src/a.txt"), "A");
+        write(&root.join("src/b.txt"), "B");
+        write(&root.join("dest/a.txt"), "A");
+        let src_a = root.join("src/a.txt").to_string_lossy().into_owned();
+        let src_b = root.join("src/b.txt").to_string_lossy().into_owned();
+        let dest_dir = root.join("dest").to_string_lossy().into_owned();
+        let id = format!("retry-test-{}", now_ms());
+        let info = JobInfo {
+            id: id.clone(),
+            seq: 999_999,
+            state: JobState::Finished,
+            mode: CopyMode::Copy,
+            dest_dir: dest_dir.clone(),
+            total_bytes: 0,
+            total_files: 0,
+            done_bytes: 0,
+            done_files: 0,
+            current_name: String::new(),
+            error: Some("1 item(s) could not be transferred.".into()),
+            conflicts: Vec::new(),
+            landed: vec![root.join("dest/a.txt").to_string_lossy().into_owned()],
+            sources: vec![src_a.clone(), src_b.clone()],
+            failed: vec![src_b.clone()],
+        };
+        let job = Arc::new(Job {
+            info: Mutex::new(info),
+            control: Arc::new(Control::new()),
+            decisions: Arc::new(Mutex::new(Some(Vec::new()))),
+            lane_key: lane_key_for(Path::new(&dest_dir)),
+            verify: false,
+            started: AtomicBool::new(false),
+            run_sources: Mutex::new(vec![src_b.clone()]),
+            failed_sources: Mutex::new(vec![src_b.clone()]),
+        });
+        {
+            let mut guard = jobs_map();
+            guard.get_or_insert_with(Default::default).insert(id.clone(), job);
+        }
+        // Retry runs only the failed item; the landed item is not copied again.
+        retry_job(&id).unwrap();
+        assert_eq!(wait_terminal(&id), JobState::Finished);
+        assert_eq!(fs::read_to_string(root.join("dest/b.txt")).unwrap(), "B");
+        assert!(find_job(&id).unwrap().info.lock().unwrap().error.is_none());
+        // Nothing failed now: retry refuses.
+        assert!(retry_job(&id).unwrap_err().contains("no failed items"));
+        cleanup(&root);
+        restore_journal(journal);
     }
 }

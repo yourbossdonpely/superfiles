@@ -54,6 +54,7 @@ const S = {
   alternateRows: false, showExtensions: true,
   columns: [], activeCol: 0, colSel: new Map(),
   galleryIdx: 0, gallerySeq: 0,
+  tagFilter: "",
   diskSeq: 0, diskData: null, diskState: null,
   paletteOpen: false, paletteIdx: 0, paletteItems: [],
   leadPath: null,
@@ -318,6 +319,39 @@ function addRecent(path) {
   let r = getRecents().filter((p) => p !== path);
   r.unshift(path); r = r.slice(0, 8);
   localStorage.setItem(LS_RECENTS, JSON.stringify(r));
+  bumpFreq(path);
+}
+const LS_FREQ = "sf-freq";
+function bumpFreq(path) {
+  const m = readLocalMap(LS_FREQ);
+  const cur = m[path] || { score: 0, last: 0 };
+  const now = Date.now();
+  const ageDays = Math.max(0, (now - (cur.last || now)) / 86400000);
+  cur.score = (cur.score || 0) * Math.pow(0.5, ageDays / 7) + 1;
+  cur.last = now;
+  m[path] = cur;
+  writeLocalMap(LS_FREQ, m);
+}
+function frequentPaths(limit) {
+  const m = readLocalMap(LS_FREQ);
+  const now = Date.now();
+  return Object.entries(m)
+    .map(([path, v]) => {
+      const ageDays = Math.max(0, (now - (v.last || now)) / 86400000);
+      return { path, rank: (v.score || 0) * Math.pow(0.5, ageDays / 7) };
+    })
+    .sort((a, b) => b.rank - a.rank)
+    .slice(0, limit || 5)
+    .map((x) => x.path);
+}
+function allTagNames() {
+  const values = Object.values(readLocalMap(LS_TAGS));
+  return [...new Set(values.flat().filter((t) => typeof t === "string" && t))].sort((a, b) => a.localeCompare(b));
+}
+function searchTag(tag) {
+  S.tagFilter = S.tagFilter === tag ? "" : tag;
+  renderAll(); renderInspector();
+  toast(S.tagFilter ? `Showing items tagged “${tag}”` : "Tag filter cleared");
 }
 function sideItem(name, path, kind) {
   const b = document.createElement("button");
@@ -368,8 +402,33 @@ function renderSidebar() {
   const placesBox = $("places-list"), favBox = $("fav-list"), locBox = $("loc-list"), recBox = $("recent-list");
   placesBox.innerHTML = ""; favBox.innerHTML = ""; locBox.innerHTML = ""; recBox.innerHTML = "";
   for (const p of S.places.filter((x) => x.kind === "place")) placesBox.appendChild(sideItem(p.name, p.path, p.kind));
-  for (const f of getFavs()) {
+  getFavs().forEach((f, fi) => {
     const item = sideItem(f.name, f.path, "fav");
+    item.draggable = true;
+    item.addEventListener("dragstart", (ev) => {
+      ev.dataTransfer.setData("application/x-sf-fav", String(fi));
+      ev.dataTransfer.effectAllowed = "move";
+      DD.paths = [];
+    });
+    item.addEventListener("dragover", (ev) => {
+      if (!(ev.dataTransfer?.types || []).includes("application/x-sf-fav")) return;
+      ev.preventDefault();
+      item.classList.add("fav-drag");
+    });
+    item.addEventListener("dragleave", () => item.classList.remove("fav-drag"));
+    item.addEventListener("drop", (ev) => {
+      const raw = ev.dataTransfer.getData("application/x-sf-fav");
+      item.classList.remove("fav-drag");
+      if (!raw) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const from = parseInt(raw, 10);
+      const favs = getFavs();
+      if (!Number.isFinite(from) || from === fi || !favs[from]) return;
+      const [moved] = favs.splice(from, 1);
+      favs.splice(fi, 0, moved);
+      localStorage.setItem(LS_FAVS, JSON.stringify(favs));
+      renderSidebar();
+    });
     item.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
       showContextMenu(ev.clientX, ev.clientY, [
@@ -379,7 +438,7 @@ function renderSidebar() {
       ]);
     });
     favBox.appendChild(item);
-  }
+  });
   const savedBox = $("saved-list");
   if (savedBox) {
     savedBox.innerHTML = "";
@@ -405,6 +464,30 @@ function renderSidebar() {
   const recents = getRecents();
   $("recent-section").style.display = recents.length ? "" : "none";
   for (const p of recents) recBox.appendChild(sideItem(baseName(p), p, "recent"));
+  const freqBox = $("frequent-list");
+  if (freqBox) {
+    freqBox.innerHTML = "";
+    const freq = frequentPaths(5).filter((p) => !recents.includes(p));
+    $("frequent-section").hidden = !freq.length;
+    for (const p of freq) freqBox.appendChild(sideItem(baseName(p), p, "frequent"));
+  }
+  const tagsBox = $("tags-list");
+  if (tagsBox) {
+    tagsBox.innerHTML = "";
+    const tagNames = allTagNames();
+    $("tags-section").hidden = !tagNames.length;
+    for (const t of tagNames) {
+      const b = document.createElement("button");
+      b.className = "side-item" + (S.tagFilter === t ? " active" : "");
+      b.title = `Show files tagged “${t}”`;
+      const ic = document.createElement("span"); ic.className = "side-ic";
+      const dot = document.createElement("span"); dot.className = "tag-dot"; dot.style.background = tagColor(t); ic.appendChild(dot);
+      const nm = document.createElement("span"); nm.className = "side-name"; nm.textContent = t;
+      b.append(ic, nm);
+      b.addEventListener("click", () => searchTag(t));
+      tagsBox.appendChild(b);
+    }
+  }
   for (const p of S.places.filter((x) => x.kind !== "place")) locBox.appendChild(sideItem(p.name, p.path, p.kind));
   const srvBox = $("servers-list");
   if (srvBox) {
@@ -468,12 +551,14 @@ function sortEntries(list) {
 }
 function baseEntries() {
   if (S.searchMode === "all" && S.searchResults) return S.searchResults;
-  if (S.filter) { const q = S.filter.toLowerCase(); return S.entries.filter((e) => e.name.toLowerCase().includes(q)); }
-  return S.entries;
+  let list = S.entries;
+  if (S.filter) { const q = S.filter.toLowerCase(); list = list.filter((e) => e.name.toLowerCase().includes(q)); }
+  if (S.tagFilter) list = list.filter((e) => getTags(e.path).includes(S.tagFilter));
+  return list;
 }
 function visibleRows() {
   const base = baseEntries();
-  if (S.searchMode === "all" || S.filter) return sortEntries(base).map((entry) => ({ entry, depth: 0 }));
+  if (S.searchMode === "all" || S.filter || S.tagFilter) return sortEntries(base).map((entry) => ({ entry, depth: 0 }));
   const rows = [];
   const walk = (list, depth) => {
     for (const entry of sortEntries(list)) {
@@ -560,6 +645,7 @@ async function navigate(path, record) {
   S.expanded.clear(); S.children.clear();
   S.searchResults = null;
   S.searchMode = "folder"; S.searchQuery = ""; ++searchSeq;
+  S.tagFilter = "";
   $("search").value = ""; S.filter = "";
   closeQuickLook();
   await loadCurrent();
@@ -777,10 +863,14 @@ function buildListRow(row, i) {
   const dateCell = document.createElement("div"); dateCell.className = "c-date fsecondary"; dateCell.textContent = formatDate(entry.modified_ms);
   const sizeCell = document.createElement("div"); sizeCell.className = "c-size fsecondary";
   sizeCell.textContent = entry.is_dir ? (S.sizes.has(entry.path) && S.sizes.get(entry.path) !== null ? formatSize(S.sizes.get(entry.path)) : "—") : formatSize(entry.size);
+  const tagsCell = document.createElement("div"); tagsCell.className = "c-tags fsecondary";
+  const etags = getTags(entry.path);
+  tagsCell.textContent = etags.join(", ");
+  tagsCell.title = etags.join(", ");
   const kindCell = document.createElement("div"); kindCell.className = "c-kind fsecondary";
   kindCell.textContent = S.searchMode === "all" ? kindLabel(entry) + " · " + baseName(parentPath(entry.path)) : kindLabel(entry);
   kindCell.title = S.searchMode === "all" ? entry.path : "";
-  div.append(nameCell, dateCell, sizeCell, kindCell);
+  div.append(nameCell, dateCell, sizeCell, tagsCell, kindCell);
   return div;
 }
 function displayName(e) {
@@ -1109,6 +1199,20 @@ async function measureTree(root, token) {
 async function startDisk() {
   if (isRemotePath(S.path)) { toast("Disk Usage isn’t available for servers.", true); S.diskState = "idle"; if (S.view === "disk") setView("list"); return; }
   const token = ++S.diskSeq;
+  S.diskState = "loading";
+  S.diskData = null;
+  renderDisk();
+  // Lazy flow: list the folder first (files show at once); folder sizes wait
+  // for the Calculate Sizes button.
+  let top = [];
+  try { top = await invoke("list_dir", { path: S.path, includeHidden: S.includeHidden }); } catch (e) { top = []; }
+  if (token !== S.diskSeq) return;
+  S.diskData = { items: top, sizes: new Map() };
+  S.diskState = "lazy";
+  renderDisk();
+}
+async function calculateDiskSizes() {
+  const token = ++S.diskSeq;
   S.diskState = "measuring";
   renderDisk();
   const data = await measureTree(S.path, token);
@@ -1195,7 +1299,14 @@ function renderDisk(skipStatus) {
   const total = vals.reduce((a, b) => a + b.size, 0);
   if (!total) {
     const d = document.createElement("div"); d.className = "disk-empty";
-    d.textContent = "Nothing here takes up space";
+    if (S.diskState === "lazy") {
+      d.textContent = "Folder sizes are not calculated yet. ";
+      const btn = document.createElement("button"); btn.className = "pill-btn"; btn.textContent = "Calculate Sizes";
+      btn.addEventListener("click", calculateDiskSizes);
+      d.appendChild(btn);
+    } else {
+      d.textContent = "Nothing here takes up space";
+    }
     map.appendChild(d);
     return;
   }
@@ -1267,9 +1378,15 @@ function renderDisk(skipStatus) {
     span.append(sw, document.createTextNode(`${name} ${formatSize(bytes)}`));
     legend.appendChild(span);
   }
+  if (S.diskState === "lazy") {
+    const btn = document.createElement("button"); btn.className = "pill-btn disk-calc"; btn.textContent = "Calculate Sizes";
+    btn.title = "Measure folder sizes on this disk";
+    btn.addEventListener("click", calculateDiskSizes);
+    legend.appendChild(btn);
+  }
   const tot = document.createElement("span"); tot.className = "total";
   const unmeasured = data.items.filter((e) => e.is_dir && data.sizes.get(e.path) == null).length;
-  tot.textContent = `${visibleCount} visible items · ${formatSize(total)} file size` + (unmeasured ? " + (some folders not yet measured)" : "");
+  tot.textContent = `${visibleCount} visible items · ${formatSize(total)} file size` + (S.diskState === "lazy" ? " (folder sizes not calculated yet)" : unmeasured ? " + (some folders not yet measured)" : "");
   legend.appendChild(tot);
   if (!skipStatus) renderStatus();
 }
@@ -1417,6 +1534,84 @@ function handleRowClick(entry, ev) {
   renderInspector();
 }
 async function toggleExpandAndRender(entry) { await toggleExpand(entry); }
+
+/* ---------------- tags, comments & code highlighting ---------------- */
+const LS_TAGS = "sf-tags", LS_COMMENTS = "sf-comments";
+const TAG_COLORS = ["#ff453a", "#ff9f0a", "#ffd60a", "#32d74b", "#64d2ff", "#0a84ff", "#bf5af2", "#ff375f"];
+function tagColor(name) { return TAG_COLORS[fnv1a(String(name)) % TAG_COLORS.length]; }
+function readLocalMap(key) { try { return JSON.parse(localStorage.getItem(key) || "{}") || {}; } catch (e) { return {}; } }
+function writeLocalMap(key, m) { try { localStorage.setItem(key, JSON.stringify(m)); } catch (e) { toast("Could not save: storage is full or unavailable.", true); } }
+let tagCache = null, commentCache = null;
+function getTags(path) {
+  if (!tagCache) tagCache = readLocalMap(LS_TAGS);
+  const t = tagCache[path];
+  return Array.isArray(t) ? t : [];
+}
+function setTags(path, tags) {
+  if (!tagCache) tagCache = readLocalMap(LS_TAGS);
+  const clean = [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))];
+  if (clean.length) tagCache[path] = clean; else delete tagCache[path];
+  writeLocalMap(LS_TAGS, tagCache);
+}
+function getComment(path) {
+  if (!commentCache) commentCache = readLocalMap(LS_COMMENTS);
+  return commentCache[path] || "";
+}
+function setComment(path, text) {
+  if (!commentCache) commentCache = readLocalMap(LS_COMMENTS);
+  const v = String(text || "");
+  if (v.trim()) commentCache[path] = v; else delete commentCache[path];
+  writeLocalMap(LS_COMMENTS, commentCache);
+}
+const HL_KEYWORDS = new Set("abstract as async await break case catch class const continue crate def default del delete do dyn elif else enum except export extends extern false final finally fn for from function global go if impl import in instanceof interface is lambda let loop match mod move mut new nil none None nonlocal not null of or package pass private protected pub public raise ref return self Self static struct super switch this throw throws trait true try type typeof undefined unsafe use var void where while with yield int float str bool string char long double boolean".split(" "));
+const HL_HASH_COMMENT = new Set(["py", "sh", "bash", "yml", "yaml", "toml", "ini", "cfg", "conf", "ps1", "rb", "r", "pl"]);
+const HL_DASH_COMMENT = new Set(["sql", "lua"]);
+function highlightCode(text, ext) {
+  const lines = String(text).split("\n");
+  const out = [];
+  for (const s of lines) {
+    let html = "", i = 0, buf = "";
+    const flush = () => { if (buf) { html += esc(buf); buf = ""; } };
+    while (i < s.length) {
+      const ch = s[i], nx = s[i + 1];
+      if ((ch === "/" && (nx === "/" || nx === "*")) || (ch === "#" && HL_HASH_COMMENT.has(ext)) || (ch === "-" && nx === "-" && HL_DASH_COMMENT.has(ext))) {
+        flush(); html += `<span class="hl-com">${esc(s.slice(i))}</span>`; break;
+      }
+      if (ch === '"' || ch === "'" || (ch === "`" && (ext === "js" || ext === "ts" || ext === "jsx" || ext === "tsx"))) {
+        flush();
+        let j = i + 1;
+        while (j < s.length) {
+          if (s[j] === "\\") { j += 2; continue; }
+          if (s[j] === ch) { j++; break; }
+          j++;
+        }
+        const end = Math.min(j, s.length);
+        html += `<span class="hl-str">${esc(s.slice(i, end))}</span>`;
+        i = end;
+        continue;
+      }
+      if (/\d/.test(ch) && !/[A-Za-z0-9_$]/.test(s[i - 1] || "")) {
+        let j = i;
+        while (j < s.length && /[0-9a-fA-FxXoObB._]/.test(s[j])) j++;
+        flush(); html += `<span class="hl-num">${esc(s.slice(i, j))}</span>`; i = j; continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i;
+        while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
+        const w = s.slice(i, j);
+        flush();
+        if (HL_KEYWORDS.has(w)) html += `<span class="hl-kw">${esc(w)}</span>`;
+        else if (/^\s*\(/.test(s.slice(j))) html += `<span class="hl-fn">${esc(w)}</span>`;
+        else html += esc(w);
+        i = j; continue;
+      }
+      buf += ch; i++;
+    }
+    flush();
+    out.push(html);
+  }
+  return out.join("\n");
+}
 
 /* ---------------- inspector & previews ---------------- */
 function renderMarkdown(src) {
@@ -1580,7 +1775,17 @@ function previewContent(entry, big) {
   if (cat === "text") {
     const pre = document.createElement("pre"); pre.textContent = "Loading preview…"; wrap.appendChild(pre);
     invoke("read_text", { path: entry.path, maxBytes: 262144 })
-      .then((t) => { pre.textContent = t || "(empty file)"; if (t.length >= 262144) pre.textContent += "\n\n… (preview truncated)"; })
+      .then((t) => {
+        const raw = t || "";
+        const ext = extOf(entry);
+        const tail = t.length >= 262144 ? "\n\n… (preview truncated)" : "";
+        if (raw && CODE_EXTS.has(ext) && raw.length <= 150000) {
+          pre.classList.add("hl");
+          pre.innerHTML = highlightCode(raw, ext) + esc(tail);
+        } else {
+          pre.textContent = (raw || "(empty file)") + tail;
+        }
+      })
       .catch((e) => { pre.textContent = "Preview unavailable: " + e; });
     return wrap;
   }
@@ -1669,6 +1874,153 @@ async function renderInspector() {
   mkBtn("Copy Path", "secondary", () => { navigator.clipboard.writeText(entry.path).then(() => toast("Path copied")).catch(() => toast("Could not copy path", true)); });
   mkBtn(remoteInsp ? "Delete…" : "Move to Trash", "secondary", () => trashEntries([entry]));
   body.append(pv, title, kind, rows, actions);
+  appendInspectorCards(body, entry, seq);
+}
+function inspCard(title) {
+  const card = document.createElement("div"); card.className = "insp-card";
+  const h = document.createElement("div"); h.className = "insp-card-head"; h.textContent = title;
+  card.appendChild(h);
+  return card;
+}
+function inspCardRow(card, k, v) {
+  const r = document.createElement("div"); r.className = "insp-row";
+  const kk = document.createElement("span"); kk.className = "k"; kk.textContent = k;
+  const vv = document.createElement("span"); vv.className = "v"; vv.textContent = v;
+  r.append(kk, vv); card.appendChild(r);
+  return vv;
+}
+function formatDuration(sec) {
+  if (!Number.isFinite(sec)) return "—";
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  return (h ? `${h}:${String(m).padStart(2, "0")}` : String(m)) + ":" + String(ss).padStart(2, "0");
+}
+async function detectProject(dir) {
+  const tryRead = async (rel, maxBytes) => { try { return await invoke("read_text", { path: joinPath(dir, rel), maxBytes: maxBytes || 8192 }); } catch (e) { return null; } };
+  let info = null;
+  const pkg = await tryRead("package.json", 65536);
+  if (pkg) {
+    info = { kind: "Node.js (package.json)" };
+    try {
+      const p = JSON.parse(pkg);
+      if (p.name) info.name = String(p.name);
+      if (p.version) info.version = String(p.version);
+    } catch (e) { /* unreadable manifest still marks a Node project */ }
+  }
+  if (!info) {
+    const cargo = await tryRead("Cargo.toml", 32768);
+    if (cargo) {
+      info = { kind: "Rust (Cargo.toml)" };
+      const n = cargo.match(/^\s*name\s*=\s*"([^"]+)"/m); if (n) info.name = n[1];
+      const v = cargo.match(/^\s*version\s*=\s*"([^"]+)"/m); if (v) info.version = v[1];
+    }
+  }
+  if (!info) {
+    const py = await tryRead("pyproject.toml", 32768);
+    if (py) {
+      info = { kind: "Python (pyproject.toml)" };
+      const n = py.match(/^\s*name\s*=\s*"([^"]+)"/m); if (n) info.name = n[1];
+      const v = py.match(/^\s*version\s*=\s*"([^"]+)"/m); if (v) info.version = v[1];
+    }
+  }
+  if (!info) {
+    const gomod = await tryRead("go.mod", 8192);
+    if (gomod) {
+      info = { kind: "Go (go.mod)" };
+      const m = gomod.match(/^module\s+(\S+)/m); if (m) info.name = m[1];
+    }
+  }
+  if (!info && (await tryRead("CMakeLists.txt", 8192))) info = { kind: "CMake (CMakeLists.txt)" };
+  if (!info && (await tryRead("Makefile", 8192))) info = { kind: "Make (Makefile)" };
+  const head = await tryRead(".git/HEAD", 128);
+  if (head) {
+    if (!info) info = { kind: "Git repository" };
+    const m = head.trim().match(/^ref:\s*refs\/heads\/(.+)$/);
+    info.git = m ? m[1] : "detached HEAD";
+  }
+  return info;
+}
+async function appendInspectorCards(body, entry, seq) {
+  if (isRemotePath(entry.path)) return;
+  const cat = category(entry);
+  if (cat === "image" || cat === "video" || cat === "audio") {
+    const card = inspCard("Media");
+    if (cat === "image") {
+      const dims = inspCardRow(card, "Dimensions", "Reading…");
+      inspCardRow(card, "Format", (extOf(entry) || "image").toUpperCase());
+      inspCardRow(card, "File size", formatSize(entry.size));
+      const img = new Image();
+      img.onload = () => { dims.textContent = `${img.naturalWidth} × ${img.naturalHeight}`; };
+      img.onerror = () => { dims.textContent = "—"; };
+      img.src = convertFileSrc(entry.path);
+    } else {
+      const dur = inspCardRow(card, "Duration", "Reading…");
+      inspCardRow(card, "Format", (extOf(entry) || cat).toUpperCase());
+      inspCardRow(card, "File size", formatSize(entry.size));
+      const el = document.createElement(cat === "video" ? "video" : "audio");
+      el.preload = "metadata";
+      el.onloadedmetadata = () => {
+        dur.textContent = formatDuration(el.duration);
+        if (cat === "video" && el.videoWidth) inspCardRow(card, "Dimensions", `${el.videoWidth} × ${el.videoHeight}`);
+      };
+      el.onerror = () => { dur.textContent = "—"; };
+      el.src = convertFileSrc(entry.path);
+    }
+    if (seq === S.inspSeq) body.appendChild(card);
+  }
+  if (entry.is_dir) {
+    const info = await detectProject(entry.path);
+    if (info && seq === S.inspSeq) {
+      const card = inspCard("Project");
+      inspCardRow(card, "Kind", info.kind);
+      if (info.name) inspCardRow(card, "Name", info.name);
+      if (info.version) inspCardRow(card, "Version", info.version);
+      if (info.git) inspCardRow(card, "Git", info.git);
+      body.appendChild(card);
+    }
+  }
+  {
+    const card = inspCard("Tags");
+    const chips = document.createElement("div"); chips.className = "tag-chips";
+    card.appendChild(chips);
+    const paint = () => {
+      chips.innerHTML = "";
+      const tags = getTags(entry.path);
+      if (!tags.length) { const none = document.createElement("span"); none.className = "tag-none"; none.textContent = "No tags"; chips.appendChild(none); return; }
+      for (const t of tags) {
+        const chip = document.createElement("span"); chip.className = "tag-chip";
+        const dot = document.createElement("span"); dot.className = "tag-dot"; dot.style.background = tagColor(t);
+        const tx = document.createElement("span"); tx.textContent = t;
+        const x = document.createElement("button"); x.type = "button"; x.className = "tag-remove"; x.textContent = "×"; x.title = "Remove tag";
+        x.addEventListener("click", () => { setTags(entry.path, getTags(entry.path).filter((v) => v !== t)); paint(); renderAll(); });
+        chip.append(dot, tx, x);
+        chips.appendChild(chip);
+      }
+    };
+    paint();
+    const form = document.createElement("form"); form.className = "tag-add";
+    const input = document.createElement("input"); input.className = "modal-input tag-input"; input.placeholder = "Add a tag…"; input.spellcheck = false;
+    const add = document.createElement("button"); add.type = "submit"; add.className = "pill-btn"; add.textContent = "Add";
+    form.append(input, add);
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const parts = input.value.split(",").map((s) => s.trim()).filter(Boolean);
+      if (!parts.length) return;
+      setTags(entry.path, [...getTags(entry.path), ...parts]);
+      input.value = ""; paint(); renderAll();
+    });
+    card.appendChild(form);
+    if (seq === S.inspSeq) body.appendChild(card);
+  }
+  {
+    const card = inspCard("Comments");
+    const ta = document.createElement("textarea"); ta.className = "insp-textarea"; ta.rows = 3; ta.placeholder = "Add a comment…"; ta.value = getComment(entry.path);
+    const save = document.createElement("button"); save.type = "button"; save.className = "pill-btn"; save.textContent = "Save Comment";
+    save.addEventListener("click", () => { setComment(entry.path, ta.value); toast("Comment saved."); });
+    ta.addEventListener("blur", () => { if ((getComment(entry.path) || "") !== ta.value) setComment(entry.path, ta.value); });
+    card.append(ta, save);
+    if (seq === S.inspSeq) body.appendChild(card);
+  }
 }
 
 /* ---------------- quick look (Space) ---------------- */
@@ -1760,6 +2112,7 @@ function entryContextItems(entry) {
   items.push(
     { sep: true },
     { label: inMulti ? `Rename ${targets.length} Items…` : "Rename…", hint: inMulti ? "" : "F2", action: () => { if (inMulti) batchRenameModal(targets); else renameEntry(entry); } },
+    ...(remote ? [] : [{ label: inMulti ? `Compress ${targets.length} Items…` : "Compress…", action: () => compressEntries(targets) }]),
     remote
       ? { label: inMulti ? `Delete ${targets.length} Items…` : "Delete…", hint: "Delete", danger: true, action: () => trashEntries(targets) }
       : { label: inMulti ? `Move ${targets.length} Items to Trash` : "Move to Trash", hint: "Delete", danger: true, action: () => trashEntries(targets) },
@@ -1875,6 +2228,9 @@ function shortcutsModal() {
       ["Type letters", "Jump to the first matching name"],
       [`${MOD}+A`, "Select all"],
       ["F2", "Rename selected item"],
+      [`${MOD}+Z`, "Undo last file operation"],
+      [`${MOD}+Shift+Z`, "Redo last undone operation"],
+      [`${MOD}+Alt+Z`, "Open History window"],
       [`${MOD}+Shift+N`, "New Folder"],
       ["Delete / ⌫", `Move selected item(s) to ${IS_MAC ? "Trash" : "Recycle Bin"}`],
       ["F5", "Copy selection to other pane (Dual Pane) · Refresh folder otherwise"],
@@ -1910,6 +2266,30 @@ async function refreshKeepingSelection(selectPath) {
     if (idx >= 0) { S.focusIndex = idx; ensureVisible(idx); }
     renderAll(); renderInspector();
   }
+}
+function defaultArchiveName(targets) {
+  if (targets.length === 1) return baseName(targets[0].path.replace(/[\\/]+$/, "")) + ".zip";
+  return (baseName(S.path) || "Archive") + ".zip";
+}
+async function compressEntries(targets) {
+  const list = (targets && targets.length ? targets : selectedEntries()).filter((e) => !isRemotePath(e.path));
+  if (!list.length) { toast("Select local files or folders to compress first."); return; }
+  if (list.some((e) => isInTrashPath(e.path))) { toast("Items in Trash can't be compressed here.", true); return; }
+  if (isRemotePath(S.path)) { toast("Compress works in local folders.", true); return; }
+  const name = await promptModal({
+    title: list.length === 1 ? `Compress “${list[0].name}”` : `Compress ${list.length} Items`,
+    label: "Archive name in this folder (.zip, .tar, or .tar.gz)",
+    value: defaultArchiveName(list),
+    confirmLabel: "Compress",
+  });
+  if (!name) return;
+  const trimmed = name.trim();
+  if (!trimmed || /[\\/]/.test(trimmed)) { toast("Enter a file name (no folders).", true); return; }
+  try {
+    const rep = await invoke("compress_archive", { sources: list.map((e) => e.path), destPath: joinPath(S.path, trimmed), format: null });
+    toast(`Created ${baseName(rep.path)} (${rep.entries} item${rep.entries === 1 ? "" : "s"}).`);
+    await refreshKeepingSelection(rep.path);
+  } catch (e) { toast(String(e), true); }
 }
 async function newItem(kind) {
   const isDir = kind === "dir";
@@ -2077,7 +2457,7 @@ function onSearchInput() {
 }
 function clearSearch() {
   $("search").value = "";
-  S.filter = ""; S.searchQuery = ""; S.searchResults = null;
+  S.filter = ""; S.tagFilter = ""; S.searchQuery = ""; S.searchResults = null;
   if (S.searchMode === "all") { S.searchMode = "folder"; }
   ++searchSeq;
   renderAll();
@@ -2191,6 +2571,43 @@ $("columns-scroll")?.addEventListener("mousedown", (ev) => {
   document.addEventListener("mousemove", move);
   document.addEventListener("mouseup", up);
 });
+let ssList = [], ssIdx = 0, ssTimer = null, ssPaused = false;
+function startSlideshowTimer() {
+  clearInterval(ssTimer);
+  ssTimer = setInterval(() => { if (!ssPaused && $("slideshow") && !$("slideshow").hidden) stepSlideshow(1); }, 4000);
+}
+function openSlideshow(entries, idx) {
+  const imgs = (entries || []).filter((e) => !e.is_dir && category(e) === "image" && !isRemotePath(e.path));
+  if (!imgs.length) { toast("No local images in this folder to show.", true); return; }
+  const cur = (entries || [])[idx];
+  let start = cur ? imgs.findIndex((e) => e.path === cur.path) : 0;
+  if (start < 0) start = 0;
+  ssList = imgs; ssIdx = start; ssPaused = false;
+  $("slideshow").hidden = false;
+  renderSlideshow(); renderAll();
+  startSlideshowTimer();
+}
+function closeSlideshow() {
+  clearInterval(ssTimer); ssTimer = null;
+  $("slideshow").hidden = true;
+  const img = $("ss-img"); if (img) img.removeAttribute("src");
+}
+function renderSlideshow() {
+  if (!ssList.length) { closeSlideshow(); return; }
+  ssIdx = (ssIdx + ssList.length) % ssList.length;
+  const e = ssList[ssIdx];
+  const img = $("ss-img"); img.src = convertFileSrc(e.path); img.alt = e.name;
+  $("ss-caption").textContent = `${e.name} · ${ssIdx + 1} of ${ssList.length}` + (ssPaused ? " · paused (Space to resume)" : " · Space pauses, Esc closes");
+  S.selection = new Set([e.path]); S.leadPath = e.path;
+  const idx = (S.rows || []).findIndex((r) => r.entry && r.entry.path === e.path);
+  if (idx >= 0) { S.focusIndex = idx; S.galleryIdx = idx; ensureVisible(idx); }
+  renderInspector();
+}
+function stepSlideshow(d) { ssIdx += d; renderSlideshow(); renderAll(); }
+$("gal-play")?.addEventListener("click", () => openSlideshow(paneFiles(), S.galleryIdx));
+$("ss-close")?.addEventListener("click", closeSlideshow);
+$("ss-prev")?.addEventListener("click", () => stepSlideshow(-1));
+$("ss-next")?.addEventListener("click", () => stepSlideshow(1));
 $("gal-strip")?.addEventListener("click", (ev) => {
   const tile = ev.target.closest(".gal-tile");
   if (!tile) return;
@@ -2245,30 +2662,129 @@ function renderTransfers(jobs) {
     if (job.state === "Running" || job.state === "Scanning" || job.state === "Queued") mk("Pause", () => invoke("pause_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
     if (job.state === "Paused") mk("Resume", () => invoke("resume_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
     if (["Running", "Paused", "Queued", "Scanning"].includes(job.state)) mk("Cancel", () => invoke("cancel_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
+    if (job.state === "Queued") {
+      mk("Run Next", () => reorderJob(job.id, "next"));
+      mk("Up", () => reorderJob(job.id, "up"));
+      mk("Down", () => reorderJob(job.id, "down"));
+    }
     if (job.state === "AwaitingDecision") mk("Resolve…", () => resolveConflicts(job));
+    if ((job.state === "Finished" || job.state === "Failed") && job.error && job.failed && job.failed.length) mk("Retry Failed", () => invoke("retry_transfer_job", { id: job.id }).then(pollTransfers).catch((e) => toast(String(e), true)));
     if (btns.children.length) row.appendChild(btns);
     list.appendChild(row);
   }
 }
+function reorderJob(id, action) {
+  return invoke("reorder_transfer_job", { id, action }).then(pollTransfers).catch((e) => toast(String(e), true));
+}
+function conflictFact(label, value) {
+  const row = document.createElement("div"); row.className = "cf-fact";
+  const k = document.createElement("span"); k.className = "cf-key"; k.textContent = label;
+  const v = document.createElement("span"); v.className = "cf-val"; v.textContent = value; v.title = value;
+  row.append(k, v);
+  return row;
+}
+function conflictTime(ms) { return ms ? new Date(ms).toLocaleString() : "—"; }
+function conflictNote(box, text) {
+  const d = document.createElement("div"); d.className = "cf-note"; d.textContent = text;
+  box.appendChild(d);
+}
+function conflictChoice(job, index) {
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const c = job.conflicts[index];
+    const card = modalShell(`Name conflict (${index + 1} of ${job.conflicts.length})`);
+    card.classList.add("cf-card");
+    const cols = document.createElement("div"); cols.className = "cf-cols";
+    const mkCol = (head, name, isDir, size, mtime) => {
+      const col = document.createElement("div"); col.className = "cf-col";
+      const h = document.createElement("div"); h.className = "cf-col-head"; h.textContent = head;
+      col.append(
+        h,
+        conflictFact("Name", name),
+        conflictFact("Kind", isDir ? "Folder" : "File"),
+        conflictFact("Size", formatSize(size)),
+        conflictFact("Modified", conflictTime(mtime)),
+      );
+      return col;
+    };
+    cols.append(
+      mkCol("Incoming", baseName(c.source), c.incoming_is_dir, c.incoming_size, c.incoming_mtime_ms),
+      mkCol("Existing", baseName(c.dest), c.existing_is_dir, c.existing_size, c.existing_mtime_ms),
+    );
+    card.appendChild(cols);
+    const diffBox = document.createElement("div"); diffBox.className = "cf-diff";
+    card.appendChild(diffBox);
+    if (!c.incoming_is_dir && !c.existing_is_dir) {
+      conflictNote(diffBox, "Comparing file text…");
+      invoke("conflict_diff", { source: c.source, dest: c.dest, maxLines: 200 }).then((d) => {
+        diffBox.innerHTML = "";
+        if (d.identical) { conflictNote(diffBox, "The files have the same contents."); return; }
+        if (d.is_binary) { conflictNote(diffBox, "Binary files — no text diff."); return; }
+        if (d.too_large && !d.rows.length) { conflictNote(diffBox, `Too large to compare. Sizes: ${formatSize(d.a_size)} vs ${formatSize(d.b_size)}.`); return; }
+        const table = document.createElement("div"); table.className = "cf-rows";
+        const headRow = document.createElement("div"); headRow.className = "cf-row cf-row-head";
+        const h1 = document.createElement("span"); h1.textContent = "Incoming";
+        const h2 = document.createElement("span"); h2.textContent = "Existing";
+        headRow.append(h1, h2);
+        table.appendChild(headRow);
+        for (const r of d.rows) {
+          const row = document.createElement("div");
+          row.className = "cf-row " + (r.tag === "eq" ? "eq" : r.tag === "del" ? "del" : "add");
+          const a = document.createElement("span"); a.textContent = r.a ?? "";
+          const b = document.createElement("span"); b.textContent = r.b ?? "";
+          row.append(a, b);
+          table.appendChild(row);
+        }
+        diffBox.appendChild(table);
+        if (d.too_large) conflictNote(diffBox, "Diff shortened — files are large.");
+      }).catch((e) => { diffBox.innerHTML = ""; conflictNote(diffBox, String(e)); });
+    } else if (c.can_merge) {
+      conflictNote(diffBox, "Both are folders. Merge copies missing items, adds files with a newer modified time, and keeps both on a file/folder mismatch.");
+    } else {
+      conflictNote(diffBox, "One side is a folder and the other is a file. Merge is not offered.");
+    }
+    const opts = document.createElement("div"); opts.className = "cf-opts";
+    const addOpt = (value, label, cls) => {
+      const b = document.createElement("button"); b.type = "button";
+      b.className = "modal-btn " + (cls || ""); b.textContent = label;
+      b.addEventListener("click", () => closeModal({ decision: value, applyToAll: all.checked }));
+      opts.appendChild(b);
+    };
+    const foot = document.createElement("div"); foot.className = "modal-btns cf-foot";
+    const allLabel = document.createElement("label"); allLabel.className = "cf-applyall";
+    const all = document.createElement("input"); all.type = "checkbox";
+    const allTxt = document.createElement("span"); allTxt.textContent = "Apply to remaining conflicts";
+    allLabel.append(all, allTxt);
+    addOpt("replace", "Replace", "danger");
+    addOpt("keepboth", "Keep Both", "");
+    addOpt("skip", "Skip", "");
+    if (c.can_merge) addOpt("merge", "Merge Folders", "");
+    const stop = document.createElement("button"); stop.type = "button"; stop.className = "modal-btn"; stop.textContent = "Cancel Transfer";
+    stop.addEventListener("click", () => closeModal({ decision: "stop" }));
+    foot.append(allLabel, stop);
+    card.append(opts, foot);
+  });
+}
 async function resolveConflicts(job) {
-  for (let i = 0; i < job.conflicts.length; i++) {
-    const c = job.conflicts[i];
-    const choice = await promptModal({
-      title: "Name conflict",
-      label: `Replace “${baseName(c.dest)}”?\nSource size ${formatSize(c.incoming_size)} · existing ${formatSize(c.existing_size)}\nType: replace / skip / keepboth (keep both copies)`,
-      value: "keepboth",
-      confirmLabel: "Decide",
-    });
-    if (choice === null) {
-      await invoke("decide_transfer_job", { id: job.id, resolutions: job.conflicts.map(() => "skip") }).catch(() => {});
+  const res = job.conflicts.map(() => null);
+  let i = 0;
+  while (i < job.conflicts.length) {
+    if (res[i] !== null) { i++; continue; }
+    const pick = await conflictChoice(job, i);
+    if (!pick || !pick.decision || pick.decision === "stop") {
+      await invoke("cancel_transfer_job", { id: job.id }).catch(() => {});
       toast("Transfer cancelled — nothing was changed.", true);
+      pollTransfers();
       return;
     }
-    const v = (choice || "").trim().toLowerCase();
-    job.conflicts[i]._choice = v === "replace" ? "replace" : v === "skip" ? "skip" : "keepboth";
+    res[i] = pick.decision;
+    if (pick.applyToAll) {
+      for (let j = i + 1; j < res.length; j++) if (res[j] === null) res[j] = pick.decision;
+    }
+    i++;
   }
   try {
-    await invoke("decide_transfer_job", { id: job.id, resolutions: job.conflicts.map((c) => c._choice || "keepboth") });
+    await invoke("decide_transfer_job", { id: job.id, resolutions: res.map((r) => r || "keepboth") });
     toast("Transfer resumed.");
     pollTransfers();
   } catch (e) { toast(String(e), true); }
@@ -2288,7 +2804,67 @@ function toggleTransfersPanel() {
 }
 $("btn-transfers")?.addEventListener("click", toggleTransfersPanel);
 $("tp-clear")?.addEventListener("click", () => invoke("clear_finished_transfers").then(pollTransfers).catch(() => {}));
-$("tp-undo")?.addEventListener("click", () => invoke("undo_last_transfer").then((m) => { toast(m); loadCurrent(); }).catch((e) => toast(String(e), true)));
+$("tp-undo")?.addEventListener("click", runUndo);
+$("tp-redo")?.addEventListener("click", runRedo);
+async function runUndo() {
+  try { const m = await invoke("undo_last_transfer"); toast(m); await loadCurrent(); } catch (e) { toast(String(e), true); }
+}
+async function runRedo() {
+  try { const m = await invoke("redo_last_transfer"); toast(m); await loadCurrent(); } catch (e) { toast(String(e), true); }
+}
+async function reconcileIndexNow() {
+  toast("Reconciling search index…");
+  try {
+    const r = await invoke("reconcile_search_index", { exclusions: [] });
+    toast(`Index reconciled: +${r.added} added, ${r.updated} updated, ${r.removed} removed.`);
+  } catch (e) { toast(String(e), true); }
+}
+function historyKindLabel(kind) {
+  return kind === "rename" ? "Rename" : kind === "move" ? "Move" : kind === "copy" ? "Copy" : kind === "trash" ? "Trash" : String(kind || "");
+}
+function historyEntrySummary(e) {
+  const paths = (e.to && e.to.length ? e.to : e.from) || [];
+  const names = paths.map((p) => baseName(String(p).replace(/[\\/]+$/, ""))).filter(Boolean);
+  const shown = names.slice(0, 3).join(", ");
+  return { text: shown + (names.length > 3 ? ` +${names.length - 3} more` : ""), title: (e.from || []).concat(e.to || []).join("\n") };
+}
+async function historyModal() {
+  const card = modalShell("History");
+  const body = document.createElement("div");
+  body.className = "history-list";
+  card.appendChild(body);
+  const btns = document.createElement("div");
+  btns.className = "modal-btns";
+  const mk = (label, cls, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = "modal-btn " + (cls || ""); b.textContent = label; b.addEventListener("click", fn); btns.appendChild(b); return b; };
+  mk("Close", "", () => closeModal(null));
+  mk("Undo Last", "", async () => { try { const m = await invoke("undo_last_transfer"); toast(m); await loadCurrent(); await refreshHistory(); } catch (e) { toast(String(e), true); } });
+  const redoBtn = mk("Redo Last", "primary", async () => { try { const m = await invoke("redo_last_transfer"); toast(m); await loadCurrent(); await refreshHistory(); } catch (e) { toast(String(e), true); } });
+  card.appendChild(btns);
+  async function refreshHistory() {
+    body.innerHTML = "";
+    let entries = [];
+    try { entries = await invoke("list_history", { limit: 200 }); } catch (e) { body.textContent = String(e); return; }
+    if (!entries.length) {
+      const d = document.createElement("div"); d.className = "history-empty";
+      d.textContent = "No history yet. Copy, move, rename, or trash items to record them here.";
+      body.appendChild(d);
+      return;
+    }
+    for (const e of entries) {
+      const row = document.createElement("div");
+      row.className = "history-row" + (e.undone ? " undone" : "");
+      const k = document.createElement("span"); k.className = "history-kind"; k.textContent = historyKindLabel(e.kind);
+      const info = historyEntrySummary(e);
+      const w = document.createElement("span"); w.className = "history-desc"; w.textContent = info.text; w.title = info.title;
+      const st = document.createElement("span"); st.className = "history-state";
+      st.textContent = e.undone ? "Undone" : (e.ts_ms ? new Date(e.ts_ms).toLocaleString() : "");
+      row.append(k, w, st);
+      body.appendChild(row);
+    }
+  }
+  await refreshHistory();
+  setTimeout(() => redoBtn.focus(), 30);
+}
 $("btn-dual")?.addEventListener("click", () => toggleDualPane());
 $("content")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 0) activateSide(0); });
 $("content-2")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 1) activateSide(1); });
@@ -2473,6 +3049,13 @@ function paletteCommands() {
     go("Copy To…", "", () => copyMoveTo("copy")),
     go("Move To…", "", () => copyMoveTo("move")),
     go("Batch Rename…", "", () => batchRenameModal()),
+    go("Compress Selection…", "", () => compressEntries(selectedEntries())),
+    go("Undo Last", MOD + "+Z", () => runUndo()),
+    go("Redo Last", MOD + "+Shift+Z", () => runRedo()),
+    go("Show History…", MOD + "+Alt+Z", () => historyModal()),
+    go("Reconcile Search Index", "", () => reconcileIndexNow()),
+    go("Start Slideshow", "", () => openSlideshow(paneFiles(), S.galleryIdx)),
+    go("Calculate Folder Sizes", "", () => calculateDiskSizes()),
     go("Connect to Server…", MOD + "+Alt+K", () => connectServerModal()),
     ...(isRemotePath(S.path) && serverKind(parseRemoteUrl(S.path)?.id) === "sftp"
       ? [go("Open Remote Terminal", "", () => openTerminal(parseRemoteUrl(S.path).id))]
@@ -6040,6 +6623,13 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") { ev.preventDefault(); closeModal(null); }
     return;
   }
+  if ($("slideshow") && !$("slideshow").hidden) {
+    if (ev.key === "Escape") { ev.preventDefault(); closeSlideshow(); renderAll(); return; }
+    if (ev.key === " ") { ev.preventDefault(); ssPaused = !ssPaused; renderSlideshow(); return; }
+    if (ev.key === "ArrowRight") { ev.preventDefault(); stepSlideshow(1); return; }
+    if (ev.key === "ArrowLeft") { ev.preventDefault(); stepSlideshow(-1); return; }
+    return;
+  }
   if (ev.target && ev.target.closest && ev.target.closest("#term-panel")) return;
   const inSearch = ev.target === $("search");
   const inPal = ev.target === $("pal-input");
@@ -6079,10 +6669,11 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.key === "ArrowUp") { ev.preventDefault(); goParent(); return; }
   if (mod && ev.key === "[") { ev.preventDefault(); goBack(); return; }
   if (mod && ev.key === "]") { ev.preventDefault(); goForward(); return; }
+  if (mod && ev.altKey && ev.key.toLowerCase() === "z") { ev.preventDefault(); historyModal(); return; }
   if (mod && ev.key.toLowerCase() === "z") {
     ev.preventDefault();
-    if (ev.shiftKey) { toast("Redo arrives with the journal fold (Phase 3 remainder)."); return; }
-    invoke("undo_last_transfer").then((m) => { toast(m); loadCurrent(); }).catch((e) => toast(String(e), true));
+    if (ev.shiftKey) { runRedo(); return; }
+    runUndo();
     return;
   }
   if (mod && ev.key.toLowerCase() === "o") {

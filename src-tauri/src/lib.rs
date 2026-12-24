@@ -639,6 +639,13 @@ async fn build_search_index(exclusions: Vec<String>) -> Result<search_index::Ind
 }
 
 #[tauri::command]
+async fn reconcile_search_index(exclusions: Vec<String>) -> Result<search_index::ReconcileReport, String> {
+    tauri::async_runtime::spawn_blocking(move || search_index::reconcile_index(exclusions))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify: bool) -> Result<transfer::TransferPlan, String> {
     let mode_enum = if mode == "move" { transfer::CopyMode::Move } else { transfer::CopyMode::Copy };
     tauri::async_runtime::spawn_blocking(move || {
@@ -647,14 +654,20 @@ async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify
         let landed = transfer::execute_plan(&plan, verify)?;
         let _ = landed;
         let kind = if mode_enum == transfer::CopyMode::Move { "move" } else { "copy" };
+        let froms: Vec<String> = plan.items.iter().map(|i| i.source.clone()).collect();
+        let tos: Vec<String> = plan.items.iter().map(|i| i.dest.clone()).collect();
+        let to_ids = transfer::capture_identities(&tos);
+        let from_ids = if mode_enum == transfer::CopyMode::Move { to_ids.clone() } else { transfer::capture_identities(&froms) };
         let entry = transfer::JournalEntry {
             id: format!("tf-{}", transfer::now_ms()),
             ts_ms: transfer::now_ms(),
             kind: kind.to_string(),
-            from: plan.items.iter().map(|i| i.source.clone()).collect(),
-            to: plan.items.iter().map(|i| i.dest.clone()).collect(),
+            from: froms,
+            to: tos,
             undone: false,
             recovery_deadline_ms: None,
+            from_ids,
+            to_ids,
         };
         let _ = transfer::append_journal(&entry);
         Ok(plan)
@@ -690,6 +703,21 @@ fn decide_transfer_job(id: String, resolutions: Vec<String>) -> Result<(), Strin
 }
 
 #[tauri::command]
+fn reorder_transfer_job(id: String, action: String) -> Result<(), String> {
+    transfer::reorder_job(&id, &action)
+}
+
+#[tauri::command]
+fn conflict_diff(source: String, dest: String, max_lines: Option<usize>) -> Result<transfer::ConflictDiff, String> {
+    transfer::conflict_diff(&source, &dest, max_lines)
+}
+
+#[tauri::command]
+fn retry_transfer_job(id: String) -> Result<(), String> {
+    transfer::retry_job(&id)
+}
+
+#[tauri::command]
 fn pause_transfer_job(id: String) -> Result<(), String> {
     transfer::pause_job(&id)
 }
@@ -715,6 +743,16 @@ fn undo_last_transfer() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn redo_last_transfer() -> Result<String, String> {
+    transfer::redo_last()
+}
+
+#[tauri::command]
+fn list_history(limit: Option<usize>) -> Vec<transfer::JournalEntry> {
+    transfer::list_history(limit.unwrap_or(200))
+}
+
+#[tauri::command]
 async fn list_archive(path: String) -> Result<archive::ArchiveListing, String> {
     tauri::async_runtime::spawn_blocking(move || archive::list_archive(Path::new(&path)))
         .await
@@ -726,6 +764,16 @@ async fn extract_archive(path: String, dest_dir: String, members: Option<Vec<Str
     tauri::async_runtime::spawn_blocking(move || archive::extract_archive(Path::new(&path), Path::new(&dest_dir), members))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn compress_archive(sources: Vec<String>, dest_path: String, format: Option<String>) -> Result<archive::CompressReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bufs: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
+        archive::compress_archive(&bufs, Path::new(&dest_path), format.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -789,17 +837,24 @@ pub fn run() {
             search_index,
             search_index_status,
             build_search_index,
+            reconcile_search_index,
             copy_paths,
             enqueue_transfer,
             list_transfer_jobs,
             decide_transfer_job,
+            reorder_transfer_job,
+            conflict_diff,
+            retry_transfer_job,
             pause_transfer_job,
             resume_transfer_job,
             cancel_transfer_job,
             clear_finished_transfers,
             undo_last_transfer,
+            redo_last_transfer,
+            list_history,
             list_archive,
             extract_archive,
+            compress_archive,
             read_archive_member,
             large_files,
             find_duplicates,

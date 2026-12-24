@@ -43,6 +43,14 @@ pub struct ExtractReport {
     pub skipped: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressReport {
+    pub path: String,
+    pub format: String,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum ArchiveKind {
     Zip,
@@ -453,6 +461,219 @@ pub fn read_archive_member(path: &Path, member: &str, max_bytes: u64) -> Result<
     }
 }
 
+/* ---------------- compress (IMP-048) ---------------- */
+
+struct CompressItem {
+    rel: String,
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+}
+
+fn collect_compress_items(src: &Path, rel: String, out: &mut Vec<CompressItem>) -> Result<(), String> {
+    if out.len() >= MAX_ENTRIES {
+        return Err("Too many items to compress safely.".into());
+    }
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("Could not read '{}': {}", src.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("“{}” is a link; links are not added to archives.", src.display()));
+    }
+    let clean = validate_member_path(&rel)?;
+    if meta.is_dir() {
+        out.push(CompressItem { rel: clean.clone(), path: src.to_path_buf(), is_dir: true, size: 0 });
+        let mut kids: Vec<_> = fs::read_dir(src)
+            .map_err(|e| format!("Could not read folder '{}': {}", src.display(), e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        kids.sort_by_key(|e| e.file_name());
+        for kid in kids {
+            let name = kid.file_name().to_string_lossy().into_owned();
+            collect_compress_items(&kid.path(), format!("{}/{}", clean, name), out)?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        out.push(CompressItem { rel: clean, path: src.to_path_buf(), is_dir: false, size: meta.len() });
+        Ok(())
+    } else {
+        Err(format!("“{}” is not a regular file or folder.", src.display()))
+    }
+}
+
+fn compress_kind(dest: &Path, format: Option<&str>) -> Result<ArchiveKind, String> {
+    let lower = dest.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return Ok(ArchiveKind::TarGz);
+    }
+    if lower.ends_with(".tar") {
+        return Ok(ArchiveKind::Tar);
+    }
+    if lower.ends_with(".zip") {
+        return Ok(ArchiveKind::Zip);
+    }
+    match format.unwrap_or("").to_lowercase().as_str() {
+        "zip" => Ok(ArchiveKind::Zip),
+        "tar" => Ok(ArchiveKind::Tar),
+        "tar.gz" | "tgz" => Ok(ArchiveKind::TarGz),
+        "" => Err("Choose an archive name ending in .zip, .tar, or .tar.gz.".into()),
+        other => Err(format!("Unsupported archive format '{}'.", other)),
+    }
+}
+
+fn write_zip(dest: &Path, items: &[CompressItem]) -> Result<(), String> {
+    let f = fs::File::create(dest).map_err(|e| format!("Could not create archive: {}", e))?;
+    let mut z = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+    for it in items {
+        if it.is_dir {
+            z.add_directory(format!("{}/", it.rel), opts)
+                .map_err(|e| format!("Could not add folder '{}': {}", it.rel, e))?;
+        } else {
+            z.start_file(&it.rel, opts)
+                .map_err(|e| format!("Could not add '{}': {}", it.rel, e))?;
+            let mut f = fs::File::open(&it.path)
+                .map_err(|e| format!("Could not read '{}': {}", it.path.display(), e))?;
+            std::io::copy(&mut f, &mut z)
+                .map_err(|e| format!("Could not add '{}': {}", it.rel, e))?;
+        }
+    }
+    z.finish().map_err(|e| format!("Could not finish archive: {}", e))?;
+    Ok(())
+}
+
+fn write_tar_items<W: Write>(w: W, items: &[CompressItem], now: u64) -> Result<W, String> {
+    let mut b = tar::Builder::new(w);
+    for it in items {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(if it.is_dir { 0o755 } else { 0o644 });
+        header.set_mtime(now);
+        header.set_size(if it.is_dir { 0 } else { it.size });
+        header.set_entry_type(if it.is_dir { tar::EntryType::Directory } else { tar::EntryType::Regular });
+        if it.is_dir {
+            let mut empty = std::io::empty();
+            b.append_data(&mut header, format!("{}/", it.rel), &mut empty)
+                .map_err(|e| format!("Could not add folder '{}': {}", it.rel, e))?;
+        } else {
+            let mut f = fs::File::open(&it.path)
+                .map_err(|e| format!("Could not read '{}': {}", it.path.display(), e))?;
+            b.append_data(&mut header, &it.rel, &mut f)
+                .map_err(|e| format!("Could not add '{}': {}", it.rel, e))?;
+        }
+    }
+    b.into_inner().map_err(|e| format!("Could not finish archive: {}", e))
+}
+
+fn write_tar(dest: &Path, items: &[CompressItem], gz: bool) -> Result<(), String> {
+    let file = fs::File::create(dest).map_err(|e| format!("Could not create archive: {}", e))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if gz {
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let enc = write_tar_items(enc, items, now)?;
+        enc.finish().map_err(|e| format!("Could not finish archive: {}", e))?;
+    } else {
+        write_tar_items(file, items, now)?;
+    }
+    Ok(())
+}
+
+/// Create a .zip / .tar / .tar.gz from local files and folders. Never
+/// overwrites (dest must not exist), never writes inside a selected folder,
+/// refuses links, caps entries, validates every member path, and writes to a
+/// staging sibling that is renamed into place only after the archive closes.
+pub fn compress_archive(sources: &[PathBuf], dest_path: &Path, format: Option<&str>) -> Result<CompressReport, String> {
+    if sources.is_empty() {
+        return Err("No items were selected.".into());
+    }
+    let kind = compress_kind(dest_path, format)?;
+    if fs::symlink_metadata(dest_path).is_ok() {
+        return Err(format!("“{}” already exists. Choose a new name.", dest_path.display()));
+    }
+    let parent = dest_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|_| format!("Destination folder '{}' does not exist.", parent.display()))?;
+    if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
+        return Err(format!("'{}' is not a folder.", parent.display()));
+    }
+    let parent_canon = fs::canonicalize(parent)
+        .map_err(|e| format!("Could not access destination '{}': {}", parent.display(), e))?;
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut items: Vec<CompressItem> = Vec::new();
+    for src in sources {
+        let meta = fs::symlink_metadata(src).map_err(|_| format!("'{}' does not exist.", src.display()))?;
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("'{}' does not end with a usable name.", src.display()))?
+            .to_string();
+        if !seen_names.insert(name.to_lowercase()) {
+            return Err(format!("Two selected items would both be named '{}'.", name));
+        }
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+            if parent_canon == src_canon || parent_canon.starts_with(&src_canon) {
+                return Err(format!("Can't save the archive inside '{}'.", name));
+            }
+        }
+        collect_compress_items(src, name, &mut items)?;
+    }
+    // Preflight the whole member set before writing anything.
+    let entries: Vec<ArchiveEntry> = items
+        .iter()
+        .map(|it| ArchiveEntry {
+            path: it.rel.clone(),
+            name: it.rel.rsplit('/').next().unwrap_or(&it.rel).to_string(),
+            size: it.size,
+            is_dir: it.is_dir,
+            is_link: false,
+            mtime_ms: None,
+            encrypted: false,
+        })
+        .collect();
+    validate_set(&entries)?;
+    let base = dest_path.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut staging = parent.join(format!(".{}.superfiles-staging-{}", base, stamp));
+    let mut n = 0u32;
+    while fs::symlink_metadata(&staging).is_ok() {
+        n += 1;
+        staging = parent.join(format!(".{}.superfiles-staging-{}-{}", base, stamp, n));
+    }
+    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+    let write_res = match kind {
+        ArchiveKind::Zip => write_zip(&staging, &items),
+        ArchiveKind::Tar => write_tar(&staging, &items, false),
+        ArchiveKind::TarGz => write_tar(&staging, &items, true),
+        ArchiveKind::Unsupported => Err("Unsupported archive format.".into()),
+    };
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&staging);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&staging, dest_path) {
+        let _ = fs::remove_file(&staging);
+        return Err(format!("Could not create '{}': {}", dest_path.display(), e));
+    }
+    Ok(CompressReport {
+        path: dest_path.to_string_lossy().into_owned(),
+        format: match kind {
+            ArchiveKind::Zip => "zip",
+            ArchiveKind::Tar => "tar",
+            ArchiveKind::TarGz => "tar.gz",
+            ArchiveKind::Unsupported => "?",
+        }
+        .into(),
+        entries: entries.len(),
+        bytes: total_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +752,70 @@ mod tests {
         let report = extract_archive(&tar_path, &root.join("out"), None).unwrap();
         assert_eq!(report.landed.len(), 1);
         assert_eq!(fs::read_to_string(root.join("out/inside.txt")).unwrap(), "tar content");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_zip_and_tar_gz_roundtrip() {
+        let root = temp_root("compress");
+        fs::create_dir_all(root.join("src_tree/sub")).unwrap();
+        fs::write(root.join("src_tree/a.txt"), "A").unwrap();
+        fs::write(root.join("src_tree/sub/b.txt"), "B").unwrap();
+        let out_zip = root.join("out/bundle.zip");
+        let rep = compress_archive(&[root.join("src_tree")], &out_zip, None).unwrap();
+        assert_eq!(rep.format, "zip");
+        assert_eq!(rep.bytes, 2);
+        let listing = list_archive(&out_zip).unwrap();
+        assert!(listing.entries.iter().any(|e| e.path == "src_tree/a.txt"), "{:?}", listing.entries);
+        assert!(listing.entries.iter().any(|e| e.path == "src_tree/sub/b.txt"));
+        let ex = extract_archive(&out_zip, &root.join("out"), None).unwrap();
+        assert_eq!(ex.landed.len(), 2);
+        assert_eq!(fs::read_to_string(root.join("out/src_tree/sub/b.txt")).unwrap(), "B");
+        // tar.gz with a single file
+        let out_tgz = root.join("out/one.tar.gz");
+        let rep2 = compress_archive(&[root.join("src_tree/a.txt")], &out_tgz, None).unwrap();
+        assert_eq!(rep2.format, "tar.gz");
+        assert_eq!(rep2.entries, 1);
+        let listing2 = list_archive(&out_tgz).unwrap();
+        assert_eq!(listing2.entries.len(), 1);
+        assert_eq!(listing2.entries[0].path, "a.txt");
+        let ex2 = extract_archive(&out_tgz, &root.join("out"), None).unwrap();
+        assert_eq!(fs::read_to_string(root.join("out/a.txt")).unwrap(), "A");
+        assert_eq!(ex2.landed.len(), 1);
+        // plain tar
+        let out_tar = root.join("out/plain.tar");
+        let rep3 = compress_archive(&[root.join("src_tree/a.txt")], &out_tar, None).unwrap();
+        assert_eq!(rep3.format, "tar");
+        assert_eq!(list_archive(&out_tar).unwrap().entries.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_refusals_change_nothing() {
+        let root = temp_root("compress_refuse");
+        fs::create_dir_all(root.join("src_tree")).unwrap();
+        fs::write(root.join("src_tree/a.txt"), "A").unwrap();
+        // Existing destination is never overwritten.
+        let existing = root.join("out/taken.zip");
+        fs::write(&existing, "keep").unwrap();
+        let err = compress_archive(&[root.join("src_tree/a.txt")], &existing, None).unwrap_err();
+        assert!(err.contains("already exists"), "{}", err);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+        // Destination inside a selected folder is refused.
+        let inside = root.join("src_tree/self.zip");
+        let err = compress_archive(&[root.join("src_tree")], &inside, None).unwrap_err();
+        assert!(err.contains("inside"), "{}", err);
+        assert!(!inside.exists());
+        // Unknown extension / empty selection are refused.
+        assert!(compress_archive(&[root.join("src_tree/a.txt")], &root.join("out/a.rar"), None).is_err());
+        assert!(compress_archive(&[], &root.join("out/empty.zip"), None).is_err());
+        // Missing source is refused before anything is written.
+        let dest = root.join("out/missing.zip");
+        assert!(compress_archive(&[root.join("ghost.txt")], &dest, None).unwrap_err().contains("does not exist"));
+        assert!(!dest.exists());
+        // No staging leftovers in out/.
+        let leftovers: Vec<_> = fs::read_dir(root.join("out")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("staging")).collect();
+        assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -45,6 +45,10 @@ Before starting any job beyond a trivial one-line edit, classify it **Heavy** or
 
 **Rule (owner, 2026-12-23):** `docs/guide/implementation.md` is the curated implementation ledger. Every implementation change updates its row(s) in the same commit (status, upstream source, our code, evidence). `tools/verify-foundation.py` fails if the ledger or gate text disappears. Every unimplemented feature (Status = Not started/Partial) must have a GitHub issue once the remote exists (IMP-092): title `IMP-### — <feature>`, linking the ledger row; append the issue link to the row, never delete rows. Work proceeds one issue/row at a time through the 100x pipeline in ledger ID order within each phase. Until the remote exists, ledger rows are the issue record.
 
+## 1c. Commit and push gate (hardcoded)
+
+**Rule (owner, 2026-12-24):** every major change is committed and pushed to GitHub (`origin master`) immediately after it is verified — this is a gate, not an option. No finished batch waits in the worktree for a later request. Commit message states what changed and how it was verified; run the smallest checks that cover the change first (`cargo test --manifest-path src-tauri/Cargo.toml`, `node --check ui/app.js`, `python tools/verify-foundation.py`), then commit and push in the same turn. If the push fails (auth/network), report the failure and leave the commit local; never skip verification to push faster.
+
 ## 2. Standing project structure
 
 - `upstream/strata-files/` — cloned upstream macOS source (git-ignored reference; fetch with `tools/clone-upstream.ps1`). The port is one-to-one against it: same look, same features, tracked in `docs/PARITY_CHECKLIST.md` (158 features).
@@ -75,5 +79,5 @@ Release = CI on a `v*` tag (`.github/workflows/release.yml`): Windows/macOS/Ubun
 
 - Commit per coherent slice; plain message stating what changed and how it was verified.
 - Never commit `upstream/`, `node_modules/`, `src-tauri/target/`, `.100x/` (all git-ignored) or downloaded SDKs (those live in `tools/sdk/`, git-ignored).
-- Never push without the owner's instruction/remote. Git identity for this repo is set locally — replace the placeholder email with the real one before first push.
+- Standing owner instruction (2026-12-24, RUNBOOK §1c): commit and push every verified major change to `origin master` immediately. Git identity for this repo is set locally.
 - New tools go in `tools/` with a row in `tools/README.md` in the same commit. New docs specs go in `docs/` and are linked from `docs/PORTING_PLAN.md`.
