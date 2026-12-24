@@ -126,7 +126,12 @@ pub fn parse_porcelain(root: &Path, raw: &str) -> (Vec<GitChange>, usize, bool) 
             continue;
         }
         let staged = code != "??" && code.chars().next().map(|c| c != ' ').unwrap_or(false);
-        let abs = root.join(rel);
+        // Porcelain rel paths always use '/'; join component-wise so the absolute
+        // path uses the OS separator consistently (Windows join("src/a.rs") would
+        // otherwise mix '\' after the root with '/' inside, breaking compares).
+        let abs = rel
+            .split('/')
+            .fold(root.to_path_buf(), |acc, comp| acc.join(comp));
         out.push(GitChange {
             path: abs.to_string_lossy().into_owned(),
             rel: rel.to_string(),
@@ -269,7 +274,11 @@ mod tests {
         let a = by_rel("src/a.rs");
         assert_eq!(a.status, "M");
         assert!(!a.staged);
-        assert_eq!(a.path, root.join("src/a.rs").to_string_lossy());
+        assert_eq!(
+            a.path,
+            root.join("src").join("a.rs").to_string_lossy(),
+            "absolute path must use OS separators consistently"
+        );
         let notes = by_rel("notes.txt");
         assert_eq!(notes.status, "U");
         assert!(!notes.staged);
