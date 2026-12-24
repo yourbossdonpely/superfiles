@@ -212,6 +212,7 @@ body.maximized #sidebar, body.maximized #main { border-radius: 0; border-width: 
   font-size: 13px;
   border-radius: 6px;
 }
+body[data-alternate="1"] .frow:nth-child(even) { background: var(--row-alt); }
 .frow.selected { background: var(--selection); color: var(--selection-text, #fff); }
 .frow.selected .fsecondary { color: color-mix(in srgb, var(--selection-text, #fff) 82%, transparent); }
 .frow .c-name { display: flex; align-items: center; gap: 4px; min-width: 0; padding-right: 10px; }

@@ -3036,9 +3036,9 @@ function rowEntryFromEvent(ev) {
 }
 $("list-scroll").addEventListener("scroll", () => { if (S.view === "list") renderListWindow(); }, { passive: true });
 $("list-scroll").addEventListener("click", (ev) => { const e = rowEntryFromEvent(ev); if (e) handleRowClick(e, ev); });
-$("list-scroll").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true); });
+$("list-scroll").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true, ev); });
 $("grid-view").addEventListener("click", (ev) => { const e = rowEntryFromEvent(ev); if (e) handleRowClick(e, ev); });
-$("grid-view").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true); });
+$("grid-view").addEventListener("dblclick", (ev) => { const e = rowEntryFromEvent(ev); if (e) openEntry(e, true, ev); });
 document.addEventListener("contextmenu", (ev) => {
   if (ev.target.closest("#ctxmenu, #theme-menu, .modal-card")) return;
   const content = ev.target.closest("#content, #content-2");
@@ -3578,6 +3578,7 @@ function bumpSize(dir) {
   saveFolderPrefs();
   renderAll();
 }
+let galleryDebounce = null;
 function stepGallery(dir) {
   const items = paneFiles();
   if (!items.length) return;
@@ -3585,7 +3586,17 @@ function stepGallery(dir) {
   const entry = items[S.galleryIdx];
   selectOnly(entry.path);
   S.focusIndex = S.galleryIdx;
-  renderAll(); renderInspector();
+  // Upstream: preview follows the lead after a 120ms settle; rapid stepping
+  // updates selection/strip instantly but defers the heavy preview render.
+  const stripOnly = () => {
+    document.querySelectorAll(".gal-tile").forEach((t, i) => t.classList.toggle("selected", i === S.galleryIdx));
+    const selTile = document.querySelector(".gal-tile.selected");
+    if (selTile) selTile.scrollIntoView({ block: "nearest", inline: "center" });
+    $("gal-name").textContent = entry.name;
+  };
+  stripOnly();
+  clearTimeout(galleryDebounce);
+  galleryDebounce = setTimeout(() => { renderAll(); renderInspector(); }, 120);
 }
 function openPalette() {
   S.paletteOpen = true;
@@ -3695,6 +3706,38 @@ async function buildPaletteSlashListing(query) {
     });
   } catch (e) { /* folder doesn't exist — keep normal results */ }
 }
+function interpretPaletteQuery(query) {
+  // Client-side mirror of the Rust interpreter's happy paths (kind words +
+  // size/date relations), enough to surface indexed matches in the palette.
+  const lower = query.toLowerCase();
+  const kinds = [];
+  if (/\b(videos?|movies?|films?|clips?)\b/.test(lower)) kinds.push("video");
+  else if (/\b(photos?|pictures?|images?)\b/.test(lower)) kinds.push("image");
+  else if (/\bpdfs?\b/.test(lower)) kinds.push("pdf");
+  else if (/\b(music|songs?)\b/.test(lower)) kinds.push("audio");
+  else if (/\bfolders?\b/.test(lower)) kinds.push("folder");
+  const sizeM = lower.match(/(bigger|larger|over|above|at least|smaller|less|under|below|at most|up to)\s*(?:than\s*)?(\d+(?:\.\d+)?)\s*(tb|gb|mb|kb|tib|gib|mib|kib)?/);
+  let rewritten = kinds.map((k) => "kind:" + k).join(" ");
+  let chips = kinds.map((k) => ({ video: "Movies", image: "Pictures", pdf: "PDFs", audio: "Music", folder: "Folders" }[k]));
+  if (sizeM) {
+    const num = parseFloat(sizeM[2]);
+    const mult = { tb: 1e12, gb: 1e9, mb: 1e6, kb: 1e3, tib: 1 << 40, gib: 1 << 30, mib: 1 << 20, kib: 1 << 10 }[sizeM[3] || "mb"] || 1e6;
+    const bound = Math.round(num * mult);
+    const isSmall = /^(smaller|less|under|below|at most|up to)$/.test(sizeM[1]);
+    rewritten += (rewritten ? " " : "") + `size:${isSmall ? "<=" : ">="}${bound}`;
+    chips.push((isSmall ? "Under " : "Over ") + formatSize(bound));
+  }
+  if (/last week/.test(lower)) { rewritten += " modified:>14d"; chips.push("Last week"); }
+  else if (/this week/.test(lower)) { rewritten += " modified:>7d"; chips.push("This week"); }
+  else if (/today/.test(lower)) { rewritten += " modified:today"; chips.push("Today"); }
+  if (!rewritten.trim()) return null;
+  return [{
+    kind: "search",
+    label: `Search: ${query}`,
+    hint: chips.join(" · ") || rewritten,
+    query: rewritten,
+  }];
+}
 function buildPaletteItems(q) {
   const list = $("pal-list");
   const query = (q || "").trim();
@@ -3725,6 +3768,14 @@ function buildPaletteItems(q) {
   for (const e of S.entries) {
     if (!query || e.name.toLowerCase().includes(query.toLowerCase())) {
       results.push({ kind: "file", label: e.name, hint: e.is_dir ? "Folder" : kindLabel(e), path: e.path });
+    }
+  }
+  // Plain-English palette queries ("pdfs from last week"): when substring
+  // matching yields nothing useful, run the search-box interpreter path.
+  if (query && results.length <= 2 && !/[\\/]/.test(query)) {
+    const interpreted = interpretPaletteQuery(query);
+    if (interpreted) {
+      results = interpreted.concat(results);
     }
   }
   S.paletteItems = results.slice(0, 40);
@@ -3765,6 +3816,12 @@ async function runPaletteSelection() {
   closePalette();
   if (!it) return;
   if (it.kind === "cmd") { it.run(); return; }
+  if (it.kind === "search") {
+    S.searchMode = "all";
+    $("search").value = it.query;
+    onSearchInput();
+    return;
+  }
   if (it.kind === "folder") { await navigate(it.path); return; }
   if (it.path) {
     let entry = findEntry(it.path);
@@ -7228,6 +7285,7 @@ function viewOptionsModal() {
       S.iconSize = parseInt(iconSel.value, 10) || 72;
       S.density = parseInt(densSel.value, 10);
       S.alternateRows = altSel.value === "1";
+      document.body.dataset.alternate = S.alternateRows ? "1" : "0";
       S.groupBy = groupSel.value === "kind" ? "kind" : "none";
       S.showExtensions = extSel.value === "1";
       localStorage.setItem(LS_EXT, S.showExtensions ? "1" : "0");
@@ -8003,7 +8061,7 @@ function shownAfterClosing(shown, closed, newCount) {
 /* ---------------- init ---------------- */
 (async function init() {
   initPrefsLoad();
-  document.body.style.setProperty("--row-alt-alpha", S.alternateRows ? "1" : "0");
+  document.body.dataset.alternate = S.alternateRows ? "1" : "0";
   $("shortcuts-label").textContent = "Keyboard Shortcuts";
   if (innerWidth < 900) { document.body.classList.add("no-inspector"); $("btn-inspector").setAttribute("aria-pressed", "false"); }
   await loadThemes();
