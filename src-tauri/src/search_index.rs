@@ -137,14 +137,35 @@ pub struct IndexStatus {
     pub entries: i64,
     pub roots: Vec<String>,
     pub message: String,
+    #[serde(default)]
+    pub checkpoint: i64,
+    #[serde(default)]
+    pub watcher: String,
 }
 
 static STATUS: Mutex<Option<IndexStatus>> = Mutex::new(None);
 static BUILDING: Mutex<bool> = Mutex::new(false);
 
+static WATCHER_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn checkpoint_now() -> i64 {
+    open_db()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT CAST(COALESCE((SELECT value FROM meta WHERE key='checkpoint'), '0') AS INTEGER)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap_or(0)
+}
+
 pub fn status() -> IndexStatus {
     if let Ok(g) = STATUS.lock() {
-        if let Some(s) = g.clone() {
+        if let Some(mut s) = g.clone() {
+            s.checkpoint = checkpoint_now();
+            s.watcher = if WATCHER_OK.load(std::sync::atomic::Ordering::Relaxed) { "ok".into() } else { "off".into() };
             return s;
         }
     }
@@ -156,6 +177,8 @@ pub fn status() -> IndexStatus {
         entries: count,
         roots: default_roots(),
         message: String::new(),
+        checkpoint: checkpoint_now(),
+        watcher: if WATCHER_OK.load(std::sync::atomic::Ordering::Relaxed) { "ok".into() } else { "off".into() },
     }
 }
 
@@ -189,7 +212,7 @@ fn is_excluded(path: &Path, exclusions: &HashSet<String>) -> bool {
 pub fn build_index(exclusions: Vec<String>) -> Result<IndexStatus, String> {
     let mut guard = BUILDING.lock().map_err(|e| e.to_string())?;
     if *guard {
-        return Ok(IndexStatus { state: "building".into(), entries: 0, roots: default_roots(), message: "Index build already running.".into() });
+        return Ok(IndexStatus { state: "building".into(), entries: 0, roots: default_roots(), message: "Index build already running.".into(), checkpoint: 0, watcher: String::new() });
     }
     *guard = true;
     let result = build_index_inner(&exclusions);
@@ -210,7 +233,7 @@ fn collect_rows_for_roots(roots: &[String], exclusions: &[String]) -> Vec<IndexR
         if !root_path.exists() {
             continue;
         }
-        set_status(IndexStatus { state: "building".into(), entries: rows.len() as i64, roots: roots.to_vec(), message: format!("Indexing {root}…") });
+        set_status(IndexStatus { state: "building".into(), entries: rows.len() as i64, roots: roots.to_vec(), message: format!("Indexing {root}…"), checkpoint: 0, watcher: String::new() });
         scan_dir(&root_path, &root_path, 0, false, false, &excl, &noise_roots, &mut rows);
     }
 
@@ -278,6 +301,8 @@ fn build_index_inner(exclusions: &[String]) -> Result<IndexStatus, String> {
         entries: rows.len() as i64,
         roots,
         message: "Index ready.".into(),
+        checkpoint: 0,
+        watcher: String::new(),
     };
     set_status(st.clone());
     Ok(st)
@@ -368,6 +393,8 @@ pub fn reconcile_index(exclusions: Vec<String>) -> Result<ReconcileReport, Strin
             entries: rep.entries,
             roots,
             message: "Index reconciled.".into(),
+            checkpoint: 0,
+            watcher: String::new(),
         };
         set_status(st);
         Ok(rep)
@@ -1388,6 +1415,7 @@ pub fn start_watcher() -> Result<String, String> {
             watched += 1;
         }
     }
+    WATCHER_OK.store(true, std::sync::atomic::Ordering::Relaxed);
     std::mem::forget(watcher); // keep alive for process lifetime (leaked handle)
     std::thread::spawn(move || {
         // Startup catch-up: reconcile changes missed while the app was closed.
@@ -1441,6 +1469,12 @@ pub fn refresh_folder(dir: &Path) -> Result<usize, String> {
         scan_one_level(dir, depth, parent_hidden, false, &excl, &noise_roots, &mut rows);
         rows
     };
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('checkpoint', CAST(CAST(COALESCE((SELECT value FROM meta WHERE key='checkpoint'), '0') AS INTEGER) + 1 AS TEXT)) \
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(meta.value AS INTEGER) + 1 AS TEXT)",
+        [],
+    )
+    .ok();
     let mut stmt = conn.prepare("SELECT path FROM entries WHERE parent_folded = ?1").map_err(|e| e.to_string())?;
     let existing: Vec<String> = stmt.query_map(params![dir_folded], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?.flatten().collect();
     drop(stmt);

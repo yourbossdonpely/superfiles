@@ -3118,7 +3118,32 @@ function onSearchInput() {
     }
   }, 180);
 }
+let liveSearchTimer = null;
+let liveCheckpoint = null;
+async function pollLiveSearch() {
+  if (S.searchMode !== "all" || !S.searchQuery) return;
+  try {
+    const st = await invoke("search_index_status");
+    const cp = st.checkpoint ?? null;
+    if (liveCheckpoint === null) { liveCheckpoint = cp; return; }
+    if (cp !== null && cp !== liveCheckpoint) {
+      liveCheckpoint = cp;
+      const keepSel = new Set(S.selection);
+      onSearchInput();
+      // Restore selection by path after the re-run lands (one tick later).
+      setTimeout(() => {
+        const still = new Set([...keepSel].filter((p) => (S.rows || []).some((r) => r.entry && r.entry.path === p)));
+        if (still.size) { S.selection = still; renderAll(); renderInspector(); }
+      }, 350);
+    }
+  } catch (e) { /* index status unavailable — try again next tick */ }
+}
+function startLiveSearchPolling() {
+  if (liveSearchTimer) return;
+  liveSearchTimer = setInterval(pollLiveSearch, 2000);
+}
 function clearSearch() {
+  liveCheckpoint = null;
   $("search").value = "";
   S.filter = ""; S.tagFilter = ""; S.searchQuery = ""; S.searchResults = null;
   if (S.searchMode === "all") { S.searchMode = "folder"; }
@@ -4682,7 +4707,7 @@ function renderNameTemplate(template, item, index, width) {
     month: pad(d.getMonth() + 1, 2),
     monthname: d.toLocaleString("en-US", { month: "long" }),
     day: pad(d.getDate(), 2),
-    camera: "Unknown camera",
+    camera: item.camera || "Unknown camera",
     kind: item.kind || "",
     parent: item.parent || "",
   };
@@ -4774,8 +4799,26 @@ async function batchRenameModal(preset) {
   sel.sort((a, b) => (order.get(a.path) ?? 1e9) - (order.get(b.path) ?? 1e9));
   const items = sel.map((e) => {
     const { base, ext } = renameSplit(e.name);
-    return { path: e.path, name: e.name, parent: parentPath(e.path), base, ext, isDir: !!e.is_dir, modifiedMs: e.modified_ms || 0, createdMs: e.created_ms || 0, kind: kindLabel(e) };
+    return { path: e.path, name: e.name, parent: parentPath(e.path), base, ext, isDir: !!e.is_dir, modifiedMs: e.modified_ms || 0, createdMs: e.created_ms || 0, kind: kindLabel(e), camera: null };
   });
+  // EXIF {camera} tokens: resolve lazily in background (JPEG Make/Model via Rust),
+  // then refresh the preview so {camera} shows real values instead of the fallback.
+  const cameraCache = new Map();
+  async function resolveCameras() {
+    let anyNew = false;
+    for (const it of items) {
+      if (it.isDir || !/\.jpe?g$/i.test(it.name)) continue;
+      if (cameraCache.has(it.path)) { it.camera = cameraCache.get(it.path); continue; }
+      try {
+        const cam = await invoke("exif_camera", { path: it.path });
+        cameraCache.set(it.path, cam);
+        it.camera = cam;
+        anyNew = true;
+      } catch (e) { /* keep fallback */ }
+    }
+    return anyNew;
+  }
+  resolveCameras().then((changed) => { if (changed && document.body.contains(card)) schedule(); }).catch(() => {});
   const card = modalShell(`Rename ${items.length} Item${items.length === 1 ? "" : "s"}`);
   card.classList.add("wide");
   const mkLabel = (t) => { const l = document.createElement("label"); l.className = "modal-label"; l.textContent = t; return l; };
@@ -8327,7 +8370,10 @@ function shownAfterClosing(shown, closed, newCount) {
   S.trashPaths = S.places.filter((p) => p.kind === "trash").map((p) => p.path);
   renderSidebar();
   refreshServers().catch(() => {});
-  refreshIndexStatus().then((st) => { if (st === "ready") invoke("start_index_watcher").catch(() => {}); });
+  refreshIndexStatus().then((st) => {
+    if (st === "ready") invoke("start_index_watcher").catch(() => {});
+    startLiveSearchPolling();
+  });
   // Dual pane session restore (sf-session-v1): restore saved layout/paths if present.
   try { restoreSession(); } catch (e) { /* fresh session */ }
   // Windows drives arrive separately so a dead network drive can't stall first paint.

@@ -2,6 +2,7 @@
 // Every command that can walk a large tree runs in spawn_blocking so the UI never waits on disk.
 pub mod agent;
 pub mod archive;
+pub mod exif;
 pub mod book_preview;
 pub mod cert_preview;
 pub mod font_preview;
@@ -853,6 +854,11 @@ fn start_index_watcher() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn exif_camera(path: String) -> String {
+    exif::camera_name(Path::new(&path))
+}
+
+#[tauri::command]
 fn win_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
@@ -912,6 +918,7 @@ pub fn run() {
             large_files,
             find_duplicates,
             start_index_watcher,
+            exif_camera,
             list_dir,
             entry_info,
             same_volume,
