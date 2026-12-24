@@ -162,7 +162,7 @@ function category(e) {
 function kindLabel(e) {
   if (e.is_dir) return "Folder";
   const x = extOf(e);
-  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", ipynb: "Jupyter Notebook", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", jar: "JAR Archive", apk: "Android Package (APK)", ipa: "iOS App Archive (IPA)", whl: "Python Wheel (WHL)", nupkg: "NuGet Package", vsix: "VS Code Extension", xpi: "Firefox Add-on", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", tsv: "TSV Document", psv: "PSV Document", db: "SQLite Database", sqlite: "SQLite Database", sqlite3: "SQLite Database", db3: "SQLite Database", ods: "ODS Spreadsheet", xlsm: "Excel Macro Workbook", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation", ttf: "Font", otf: "Font", ttc: "Font Collection", woff: "Web Font", woff2: "Web Font", epub: "EPUB Book", cbz: "Comic Book", cbt: "Comic Book", cbr: "Comic Book", srt: "Subtitles", vtt: "Subtitles", jsonl: "JSON Lines", ndjson: "JSON Lines", har: "HTTP Archive", xcstrings: "Strings Catalog", gpx: "GPX Track", kml: "KML Map", geojson: "GeoJSON Map", stl: "STL 3D Model", "3mf": "3MF 3D Model", kra: "Krita Document", ora: "OpenRaster Image" };
+  const map = { md: "Markdown Document", markdown: "Markdown Document", txt: "Plain Text Document", log: "Log File", json: "JSON File", ipynb: "Jupyter Notebook", pdf: "PDF Document", zip: "ZIP archive", tar: "TAR archive", gz: "Gzip archive", "7z": "7z Archive", rar: "RAR Archive", jar: "JAR Archive", apk: "Android Package (APK)", ipa: "iOS App Archive (IPA)", whl: "Python Wheel (WHL)", nupkg: "NuGet Package", vsix: "VS Code Extension", xpi: "Firefox Add-on", png: "PNG Image", jpg: "JPEG Image", jpeg: "JPEG Image", gif: "GIF Image", webp: "WebP Image", svg: "SVG Image", mp4: "MP4 Video", mov: "QuickTime Movie", m4v: "Video", webm: "WebM Video", mp3: "MP3 Audio", wav: "WAV Audio", flac: "FLAC Audio", html: "HTML Document", htm: "HTML Document", csv: "CSV Document", tsv: "TSV Document", psv: "PSV Document", db: "SQLite Database", sqlite: "SQLite Database", sqlite3: "SQLite Database", db3: "SQLite Database", ods: "ODS Spreadsheet", xlsm: "Excel Macro Workbook", rs: "Rust Source", py: "Python Script", js: "JavaScript", ts: "TypeScript", swift: "Swift Source", docx: "Word Document", xlsx: "Excel Spreadsheet", pptx: "PowerPoint Presentation", ttf: "Font", otf: "Font", ttc: "Font Collection", woff: "Web Font", woff2: "Web Font", epub: "EPUB Book", cbz: "Comic Book", cbt: "Comic Book", cbr: "Comic Book", srt: "Subtitles", vtt: "Subtitles", jsonl: "JSON Lines", ndjson: "JSON Lines", har: "HTTP Archive", xcstrings: "Strings Catalog", gpx: "GPX Track", kml: "KML Map", geojson: "GeoJSON Map", stl: "STL 3D Model", "3mf": "3MF 3D Model", kra: "Krita Document", ora: "OpenRaster Image", cer: "Certificate", crt: "Certificate", der: "Certificate", pem: "Certificate" };
   return map[x] || (x ? x.toUpperCase() + " File" : "File");
 }
 
@@ -204,6 +204,7 @@ function svgKind(e, size) {
   if (["gpx", "kml", "geojson"].includes(fx)) return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#30a46c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18c3-6 5-3 8-8s5-4 8-6"/><circle cx="4" cy="18" r="1.8" fill="#30a46c" stroke="none"/><circle cx="20" cy="4" r="1.8" fill="#e0322a" stroke="none"/></svg>`;
   if (fx === "stl" || fx === "3mf") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#7c5cf0" stroke-width="1.6" stroke-linejoin="round"><path d="M12 3.5 20 8v8l-8 4.5L4 16V8Z"/><path d="M12 3.5V12m0 0 8-4m-8 4L4 8"/></svg>`;
   if (fx === "ipynb") return svgDoc(size, "#f37626");
+  if (["cer", "crt", "der", "pem"].includes(fx)) return `<svg width="${size}" height="${size}" viewBox="0 0 24 24"><path d="M12 2.8 19 5.8v5.4c0 4.8-3.2 7.9-7 9.6-3.8-1.7-7-4.8-7-9.6V5.8Z" fill="#e6f6ec" stroke="#30a46c" stroke-width="1.6" stroke-linejoin="round"/><path d="M8.8 12.1l2.3 2.3 4.3-4.6" fill="none" stroke="#30a46c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   return svgDoc(size, "#0a84ff");
 }
 function sideIcon(name) {
@@ -2220,6 +2221,11 @@ function previewContent(entry, big) {
   note("No built-in preview for this file type yet.\nPress Enter to open it with its default app.");
   return wrap;
 }
+function formatCertValidity(c) {
+  const span = formatDate(c.not_before_ms) + " → " + formatDate(c.not_after_ms);
+  if (c.is_expired) return span + "  ·  EXPIRED";
+  return span;
+}
 function previewCert(entry, wrap, note) {
   const d = document.createElement("div");
   d.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.55";
@@ -2239,7 +2245,7 @@ function previewCert(entry, wrap, note) {
           ["Subject", c.subject],
           ["Issuer", c.issuer],
           ["Serial", c.serial_hex],
-          ["Valid", formatDate(c.not_before_ms) + " → " + formatDate(c.not_after_ms) + (c.is_expired ? "  ·  EXPIRED" : "")],
+          ["Valid", formatCertValidity(c)],
           ["Signature", c.sig_alg],
           ["Key", c.key_alg],
           ["Self-signed", c.is_self_signed ? "yes" : "no"],
