@@ -16,7 +16,7 @@
 
 Super Files by Don PELY aims to bring the experience of a native macOS file manager to all three desktop platforms: the same rounded window corners, the same traffic-light window controls, the same sidebar, views, and keyboard workflow — drawn identically on Windows, macOS, and Linux, instead of three different-looking apps.
 
-> **Status: v0.1.0 in progress — Phase 1 core plus large Phase 2/3 slices** (all five views, search index, dual pane/tabs, transfers+undo, archives, broad previews, FTP/SFTP servers; see [docs/guide/implementation.md](docs/guide/implementation.md)). Live status: Rust suite 151/151 green (verified 2026-12-24), parity 2 done / 99 partial / 57 not started of 158 rows (recounted from [docs/PARITY_CHECKLIST.md](docs/PARITY_CHECKLIST.md)). Windows build/smoke verification and the QA gates in [docs/QA_GATES.md](docs/QA_GATES.md) are the release blockers. There is no public download yet; the first tagged release ships Windows, macOS, and Linux installers together from CI.
+> **Status: v0.1.0 in progress — Phase 1 core plus large Phase 2/3 slices** (all five views, search index, dual pane/tabs, transfers+undo, archives, broad previews, FTP/SFTP servers; see [docs/guide/implementation.md](docs/guide/implementation.md)). Live status: Rust suite 160/160 green (verified 2026-12-24; re-run `cargo test --manifest-path src-tauri/Cargo.toml --lib`)
 
 - License: **GNU GPL-3.0** — © 2026 Don PELY (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md))
 - Platforms: **Windows · macOS · Linux**

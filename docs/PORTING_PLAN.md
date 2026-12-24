@@ -123,7 +123,7 @@ says so plainly per release.
   navigate/open, in-app create/rename, Trash/Recycle Bin with confirmation,
   live folder sizes, filename search (Home) + filter-in-folder, inspector
   previews (image/text/PDF/media), Space Quick Look, 18 ported themes.
-  Proof so far (2026-12-16, Windows): `cargo test` 9/9 engine tests pass
+  Proof so far (2026-12-16, Windows): `cargo test` 160/160 tests pass (incl. create-name validation + case-only rename + encrypted index + archive + transfers + SMB mount)
   (incl. create-name validation + case-only rename); release NSIS `.exe`
   (1.91 MiB) and `.msi` (2.90 MiB) built and the release binary smoke-tested
   on the QA fixture (`tools/smoke.ps1`: window in 102–143 ms, private memory

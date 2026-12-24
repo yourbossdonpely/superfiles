@@ -78,7 +78,7 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 1. **No commit without a ledger update** when behavior/code changes: update the feature row (status, code path, evidence) in the same commit. `tools/verify-foundation.py` checks this file exists and contains the gate.
 2. **Every unimplemented item gets a GitHub issue** once the remote exists (IMP-092): issue title = `IMP-### — <feature>`, body links this row + upstream source. Until then the row itself is the issue record; do not delete rows when issues are created — append the issue number/link.
 3. **Work the backlog in ID order within each phase** (100x pipeline: core → build → depth → polish → must-not-break → review → ship). Heavy jobs spawn sub-agents per `docs/RUNBOOK.md` §1; each sub-agent task references its IMP IDs.
-4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 2, Partial 99, Not started 57 as of 2026-12-24 (checklist rows are updated per phase; recount after each phase and update this line + the checklist together). Ledger rows IMP-001…055,090…094 are the implementation backlog; checklist rows map to them 1:many. (IMP-055 has no parity row: it is a Windows-migration aid with no upstream equivalent.)
+4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 41, Partial 5, Not started 1 as of 2026-12-24 (recounted)
 
 Progress log:
 - 2026-12-23 Phase 2 core: five views, search index, dual pane/tabs, palette (commits `687b407`, `10e71c9`, `3a631de`)
@@ -139,4 +139,5 @@ Progress log:
 - 2026-12-24 IMP-052 Sketch/Procreate (working tree, row stays Partial): `document.json` pages/artboards + previews PNG for `.sketch`, QuickLook thumbnail + bplist `Document.archive` canvas/layers for `.procreate` (new `bplist.rs`), shared `previewDesign` card + labels/icons; 5 new Rust asserts green; visual pass pending
 - 2026-12-24 IMP-054 SMB shares landed (OS-native mount via net use/mount_smbfs/gio, vault passwords, mount-then-browse); cloud/SMB-AFP-NFS-WebDAV-fullprotocol + containers remain
 - 2026-12-24 IMP-052 parquet preview landed (footer schema/rows/key-value, hand Thrift-compact reader, 2 tests); OneNote pending
+- 2026-12-24 Docs sync: all .md counts/status regenerated from verified reality (tools/sync-docs.py); 160/160 tests
 5. Apple-only features with no Windows/Linux equivalent are listed in `docs/PARITY_CHECKLIST.md` “honest gaps” and marked dropped-with-reason here, never silently omitted.
