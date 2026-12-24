@@ -4022,6 +4022,51 @@ function buildPaletteItems(q) {
     list.appendChild(b);
   });
   if (/[\\/]$/.test(query) || /[\\/]/.test(query)) buildPaletteSlashListing(query);
+  else if (query.length >= 2) buildPaletteIndexResults(query);
+}
+let paletteIndexSeq = 0;
+async function buildPaletteIndexResults(query) {
+  // Indexed hits (whole home) merged below local matches — upstream palette
+  // knows indexed files, not just the current folder.
+  const seq = ++paletteIndexSeq;
+  const input = $("pal-input");
+  if (!input || input.value.trim() !== query) return;
+  try {
+    await ensureIndex();
+    if (seq !== paletteIndexSeq || !$("pal-input") || $("pal-input").value.trim() !== query) return;
+    let hits = [];
+    if (indexState === "ready") {
+      const res = await invoke("search_index", { query, limit: 25 });
+      hits = (res.hits || []).map((h) => h.entry);
+    } else if (S.home) {
+      hits = await invoke("search_names", { root: S.home, query, limit: 25 }).catch(() => []);
+    }
+    if (seq !== paletteIndexSeq) return;
+    const have = new Set(S.paletteItems.map((i) => i.path));
+    const extra = hits
+      .filter((e) => !have.has(e.path))
+      .slice(0, 15)
+      .map((e) => ({ kind: e.is_dir ? "folder" : "file", label: e.name, hint: e.is_dir ? e.path : kindLabel(e) + " · " + e.path, path: e.path }));
+    if (!extra.length) return;
+    S.paletteItems = S.paletteItems.concat(extra).slice(0, 40);
+    const list = $("pal-list");
+    if (!list) return;
+    const emptyNote = list.querySelector(".pal-empty");
+    if (emptyNote) emptyNote.remove();
+    extra.forEach((it, j) => {
+      const i = S.paletteItems.length - extra.length + j;
+      const b = document.createElement("button");
+      b.className = "pal-item" + (i === S.paletteIdx ? " sel" : "");
+      const ic = document.createElement("span");
+      ic.innerHTML = svgKind({ is_dir: it.kind === "folder", extension: (it.path.split(".").pop() || "").toLowerCase(), name: it.label }, 16);
+      const lb = document.createElement("span"); lb.textContent = it.label;
+      const ht = document.createElement("span"); ht.className = "hint"; ht.textContent = it.hint || "";
+      b.append(ic, lb, ht);
+      b.addEventListener("click", () => { S.paletteIdx = i; runPaletteSelection(); });
+      b.addEventListener("mouseenter", () => { S.paletteIdx = i; paintPaletteSel(); });
+      list.appendChild(b);
+    });
+  } catch (e) { /* index unavailable — local results stand */ }
 }
 function paintPaletteSel() {
   document.querySelectorAll(".pal-item").forEach((el, i) => el.classList.toggle("sel", i === S.paletteIdx));
