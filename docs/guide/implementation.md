@@ -26,7 +26,7 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 
 | ID | Feature | Status | Upstream source | Our code | Evidence / notes |
 |---|---|---|---|---|---|
-| IMP-020 | List view (virtualised, expandable, sortable) | Partial | `Browser/FileOutlineView`, `BrowserOrdering` | `ui/app.js` renderListWindow | Density 22/26/32, header sort; ⌘[/] + mouse 3/4; Tags column shows viewer-local tags (`sf-tags`, Inspector Tags card), sidebar Tags section filters by tag; OS tag storage pending |
+| IMP-020 | List view (virtualised, expandable, sortable) | Partial | `Browser/FileOutlineView`, `BrowserOrdering` | `ui/app.js` renderListWindow | Density 22/26/32, header sort + Created/Tags sortable columns + Ctrl+Alt+Mod sort shortcuts; ⌘[/] + mouse 3/4; Tags column shows viewer-local tags (`sf-tags`, Inspector Tags card), sidebar Tags section filters by tag; OS tag storage pending |
 | IMP-021 | Icons/Grid view | Partial | `Views/GridLayout`, `GridViewController` | `ui/app.js` renderGrid | GridLayout metrics (72 default, pad/label formulas); item-count detail; 1500 cap (windowing pending) |
 | IMP-022 | Columns view + preview pane | Partial | `Views/ColumnBrowserViewController`, `ColumnPreviewPane` | `ui/app.js` initColumns/renderColumns | 230/290px, deeper-selection rule, divider drag; fit-to-names: auto column width from longest visible name (170–460px, scales with text size), double-click divider resets to fit; preview pane rows include Created/Modified/Dimensions |
 | IMP-023 | Gallery view + filmstrip | Partial | `Views/GalleryViewController` | `ui/app.js` renderGallery | 76px strip, lead+debounce approximation; full-screen slideshow overlay (`#slideshow`: 4s auto-advance, Space pause, ←/→, Esc, caption) via gallery Play button + palette; index sheet (`#index-sheet`: Index Sheet button, ⌘Return in gallery, palette; thumbnail grid with names, click jumps selection, Esc closes) |
@@ -118,4 +118,5 @@ Progress log:
 - 2026-12-24 IMP-049 preview tools + IMP-022 fit-to-names + IMP-023 index sheet + IMP-031 tab drag → Partial: code/text preview toolbar (Wrap, line numbers, Find with count + Enter stepping), columns auto-size to longest name (double-click divider resets), gallery Index Sheet overlay (⌘Return/button/palette), tabs drag-reorder and drag-to-other-pane; `node --check ui/app.js` clean; visual pass pending
 - 2026-12-24 IMP-051 PDF.js preview landed (vendored 3.11.174 UMD + text layer + media errors; claim released)
 - 2026-12-24 IMP-051 PDF.js+media errors done-claim released; IMP-044 palette slash-listing (acme-web/ children); IMP-030 pane2 honors Icons/Gallery/List views
+- 2026-12-24 IMP-020 remainders: Date Created column+sort, sortable Tags column, Ctrl+Alt+Mod sort shortcuts (1 Name/2 Kind/5 Modified/6 Created/7 Size)
 5. Apple-only features with no Windows/Linux equivalent are listed in `docs/PARITY_CHECKLIST.md` “honest gaps” and marked dropped-with-reason here, never silently omitted.

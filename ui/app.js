@@ -538,8 +538,10 @@ function sortEntries(list) {
   const dirMul = S.sortDir;
   const val = (e) => {
     if (S.sortKey === "date") return e.modified_ms || 0;
+    if (S.sortKey === "created") return e.created_ms || 0;
     if (S.sortKey === "size") { const s = entrySize(e); return s === null ? -1 : s; }
     if (S.sortKey === "kind") return kindLabel(e).toLowerCase();
+    if (S.sortKey === "tags") return getTags(e.path).join(", ").toLowerCase();
     return e.name.toLowerCase();
   };
   return [...list].sort((a, b) => {
@@ -709,7 +711,7 @@ function writeFolderSettings(all) {
 function applyFolderPrefs() {
   const rec = readFolderSettings()[folderKey(S.path)];
   if (rec && VIEW_KEYS.includes(rec.mode)) S.view = rec.mode;
-  if (rec && rec.sort && ["name", "date", "size", "kind"].includes(rec.sort)) S.sortKey = rec.sort;
+  if (rec && rec.sort && ["name", "date", "created", "size", "kind", "tags"].includes(rec.sort)) S.sortKey = rec.sort;
   if (rec) S.sortDir = rec.ascending === false ? -1 : 1;
   S.groupBy = rec && rec.grouping === "kind" ? "kind" : "none";
 }
@@ -863,6 +865,7 @@ function buildListRow(row, i) {
   const dateCell = document.createElement("div"); dateCell.className = "c-date fsecondary"; dateCell.textContent = formatDate(entry.modified_ms);
   const sizeCell = document.createElement("div"); sizeCell.className = "c-size fsecondary";
   sizeCell.textContent = entry.is_dir ? (S.sizes.has(entry.path) && S.sizes.get(entry.path) !== null ? formatSize(S.sizes.get(entry.path)) : "—") : formatSize(entry.size);
+  const createdCell = document.createElement("div"); createdCell.className = "c-created fsecondary"; createdCell.textContent = formatDate(entry.created_ms);
   const tagsCell = document.createElement("div"); tagsCell.className = "c-tags fsecondary";
   const etags = getTags(entry.path);
   tagsCell.textContent = etags.join(", ");
@@ -870,7 +873,7 @@ function buildListRow(row, i) {
   const kindCell = document.createElement("div"); kindCell.className = "c-kind fsecondary";
   kindCell.textContent = S.searchMode === "all" ? kindLabel(entry) + " · " + baseName(parentPath(entry.path)) : kindLabel(entry);
   kindCell.title = S.searchMode === "all" ? entry.path : "";
-  div.append(nameCell, dateCell, sizeCell, tagsCell, kindCell);
+  div.append(nameCell, dateCell, sizeCell, createdCell, tagsCell, kindCell);
   return div;
 }
 function displayName(e) {
@@ -6849,7 +6852,7 @@ function viewOptionsModal() {
       return s;
     };
     const viewSel = mkSelect(VIEW_KEYS.map((v) => [v, v[0].toUpperCase() + v.slice(1)]), S.view);
-    const sortSel = mkSelect([["name", "Name"], ["date", "Date Modified"], ["size", "Size"], ["kind", "Kind"]], S.sortKey);
+    const sortSel = mkSelect([["name", "Name"], ["kind", "Kind"], ["date", "Date Modified"], ["created", "Date Created"], ["size", "Size"], ["tags", "Tags"]], S.sortKey);
     const ascSel = mkSelect([["1", "Ascending"], ["0", "Descending"]], S.sortDir > 0 ? "1" : "0");
     const iconSel = mkSelect([[32, "32"], [48, "48"], [64, "64"], [72, "72"], [96, "96"], [128, "128"], [192, "192"], [256, "256"]].map((p) => [String(p[0]), p[0] + " px"]), String(S.iconSize));
     const densSel = mkSelect([["0", "Compact (22)"], ["1", "Regular (26)"], ["2", "Roomy (32)"]], String(S.density));
@@ -6971,7 +6974,19 @@ document.addEventListener("keydown", (ev) => {
   if (inSearch) return;
   if (inPal) return;
   if (inInput) return;
-  if (mod && !ev.shiftKey && !ev.altKey && VIEW_KEYS.includes("x")) { /* placeholder no-op */ }
+  // Sort shortcuts (upstream): Ctrl+Alt+Cmd(⌘)+1 Name, 2 Kind, 5 Date Modified, 6 Date Created, 7 Size.
+  if (mod && ev.ctrlKey && ev.altKey) {
+    const sortMap = { "1": "name", "2": "kind", "5": "date", "6": "created", "7": "size" };
+    const k = sortMap[ev.key];
+    if (k) {
+      ev.preventDefault();
+      if (S.sortKey === k) S.sortDir = S.sortDir > 0 ? -1 : 1;
+      else { S.sortKey = k; S.sortDir = 1; }
+      saveFolderPrefs();
+      renderAll();
+      return;
+    }
+  }
   if (mod && !ev.shiftKey && !ev.altKey) {
     const vi = VIEW_KEYS.indexOf({ "1": "icons", "2": "list", "3": "columns", "4": "gallery", "5": "disk" }[ev.key] || "");
     if (vi >= 0) { ev.preventDefault(); setView(VIEW_KEYS[vi]); return; }

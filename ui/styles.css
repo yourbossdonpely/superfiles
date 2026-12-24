@@ -190,7 +190,7 @@ body.maximized #sidebar, body.maximized #main { border-radius: 0; border-width: 
 #grid-view { overflow-y: auto; padding: 14px; }
 .list-head {
   flex: 0 0 26px;
-  display: grid; grid-template-columns: minmax(150px, 1fr) 126px 96px 104px 108px;
+  display: grid; grid-template-columns: minmax(150px, 1fr) 126px 96px 126px 104px 108px;
   align-items: center;
   padding: 0 12px 0 34px;
   font-size: 11px; font-weight: 600; color: color-mix(in srgb, var(--text) 78%, transparent);
@@ -206,7 +206,7 @@ body.maximized #sidebar, body.maximized #main { border-radius: 0; border-width: 
 #list-spacer { position: relative; width: 100%; }
 .frow {
   position: absolute; left: 6px; right: 14px; height: 26px;
-  display: grid; grid-template-columns: minmax(150px, 1fr) 126px 96px 104px 108px;
+  display: grid; grid-template-columns: minmax(150px, 1fr) 126px 96px 126px 104px 108px;
   align-items: center;
   padding: 0 12px 0 6px;
   font-size: 13px;
@@ -908,7 +908,14 @@ body.dual-on #statusbar { display: none; }
 @media (max-width: 1180px) {
   #scope-label { display: none; }
 }
+@media (max-width: 1180px) {
+  .list-head, .frow { grid-template-columns: minmax(150px, 1fr) 126px 96px 104px 108px; }
+  .list-head .col-created, .frow .c-created { display: none; }
+}
 @media (max-width: 1060px) {
+  .list-head .col-tags, .frow .c-tags { display: none; }
+}
+@media (max-width: 860px) {
   .list-head, .frow { grid-template-columns: minmax(150px, 1fr) 146px 104px; }
   .list-head .col-kind, .frow .c-kind { display: none; }
 }

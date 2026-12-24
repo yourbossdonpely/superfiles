@@ -6,6 +6,7 @@ pub mod book_preview;
 pub mod cert_preview;
 pub mod font_preview;
 pub mod fs_engine;
+pub mod git;
 pub mod grid_preview;
 pub mod quickaccess;
 pub mod remote;
@@ -157,6 +158,23 @@ async fn get_drives() -> Vec<Place> {
     })
     .await
     .unwrap_or_default()
+}
+
+/// Read-only Git info for the inspector and file badges (IMP-053).
+#[tauri::command]
+async fn git_info(path: String) -> Option<git::GitInfo> {
+    tauri::async_runtime::spawn_blocking(move || git::git_info(Path::new(&path)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Unified text diff for one file inside its repository (IMP-053).
+#[tauri::command]
+async fn git_diff(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git::git_diff(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Best-effort import of pinned Windows Quick Access folders on startup.
@@ -831,6 +849,8 @@ pub fn run() {
             get_places,
             get_drives,
             import_quick_access,
+            git_info,
+            git_diff,
             win_close,
             win_minimize,
             win_toggle_maximize,
