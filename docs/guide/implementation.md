@@ -78,7 +78,7 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 1. **No commit without a ledger update** when behavior/code changes: update the feature row (status, code path, evidence) in the same commit. `tools/verify-foundation.py` checks this file exists and contains the gate.
 2. **Every unimplemented item gets a GitHub issue** once the remote exists (IMP-092): issue title = `IMP-### — <feature>`, body links this row + upstream source. Until then the row itself is the issue record; do not delete rows when issues are created — append the issue number/link.
 3. **Work the backlog in ID order within each phase** (100x pipeline: core → build → depth → polish → must-not-break → review → ship). Heavy jobs spawn sub-agents per `docs/RUNBOOK.md` §1; each sub-agent task references its IMP IDs.
-4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 41, Partial 5, Not started 1 as of 2026-12-24 (recounted)
+4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 42, Partial 5, Not started 0 as of 2026-12-24 (recounted)
 
 Progress log:
 - 2026-12-23 Phase 2 core: five views, search index, dual pane/tabs, palette (commits `687b407`, `10e71c9`, `3a631de`)
@@ -144,4 +144,5 @@ Progress log:
 - 2026-12-24 Judge Phase 2 landed (docs/JUDGE_PHASE2.md): NB1/NB2/NB3 fixed same day; B1 release proof remains (IMP-090)
 - 2026-12-24 IMP-054 S3-compatible storage landed (SigV4 signed HTTP, bucket/prefix browse, upload/download/delete, vault secret); Azure/GCS/containers remain
 - 2026-12-24 IMP-090 Done: v0.1.3 published (Win .exe/.msi, macOS .dmg, Linux AppImage/.deb + SHA256SUMS; all 3 jobs success)
+- 2026-12-24 IMP-093: PG-2/3/4 re-measured 2026-12-24 (list 189ms, size 223ms exact, search 274-466ms); UI/manual campaigns + PG-5 remain
 5. Apple-only features with no Windows/Linux equivalent are listed in `docs/PARITY_CHECKLIST.md` “honest gaps” and marked dropped-with-reason here, never silently omitted.

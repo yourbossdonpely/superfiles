@@ -351,6 +351,7 @@ outside `.100x/`):
 | 2026-12-16 | PG-3 (engine component only) | Windows, debug engine | same | same | bench median-of-3 + asserts | Component pass — exact 294,183 bytes / 2,623 files, median 240 ms (debug); shipped per-folder UI path unmeasured; gate applies Phase 2+ | bench output (asserts exit non-zero on mismatch) | |
 | 2026-12-16 | PG-4 (engine component only) | Windows, debug engine | same | same | bench median-of-3 + asserts | Partial — fixture-root search medians 221–235 ms incl. `café` accuracy probe (1 hit); shipped Home scope + debounce/IPC/render unmeasured; index is Phase 2 | bench output | |
 | 2026-12-16 | TW-01 / TX-04 (engine) | Windows, debug+release engine | same | same | `cargo test` 9/9 | Engine pass — create/rename refuse reserved names, trailing dot/space, separators; case-only rename preserves content (new tests). Manual UI TCs pending | test output | Run TC-01…09/TW/TX manually on candidates per OS |
+| 2026-12-24 | PG-2/3/4 (engine components, re-run) | Windows, debug engine (`tools/bench.ps1`, median-of-3) | `470d118` | 24-core Windows dev machine | automated bench | PG-2 list 2,000 files median 189.5 ms; PG-3 exact fixture walk median 222.7 ms (294,183 bytes asserted); PG-4 search medians 274–466 ms incl. `café` probe (1 hit). UI first-paint + PG-5 500MB copy still unmeasured | bench output | PG-5 gate (copy pause/resume + SHA-256) still to run once queue ships publicly |
 
 Release sign-off checklist (all boxes for the release's phase scope):
 
