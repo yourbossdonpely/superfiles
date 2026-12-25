@@ -88,5 +88,5 @@ Release = CI on a `v*` tag (`.github/workflows/release.yml`): Windows/macOS/Ubun
 
 - Commit per coherent slice; plain message stating what changed and how it was verified.
 - Never commit `upstream/`, `node_modules/`, `src-tauri/target/`, `.100x/` (all git-ignored) or downloaded SDKs (those live in `tools/sdk/`, git-ignored).
-- Standing owner instruction (2026-12-24, RUNBOOK §1c): commit and push every verified major change to `origin master` immediately. Git identity for this repo is set locally.
+- Standing owner instruction (2026-12-24, RUNBOOK §1c): commit and push every verified major change to `origin master` immediately. **Git identity (owner-confirmed 2026-12-25): `Don PELY <47954072+yourbossdonpely@users.noreply.github.com>`** — the account-linked noreply email; never commit with `@localhost`/placeholder/Gmail addresses or GitHub Contributors shows nobody. History rewritten to this identity 2026-12-25; verified via stats/contributors (52 commits, yourbossdonpely).
 - New tools go in `tools/` with a row in `tools/README.md` in the same commit. New docs specs go in `docs/` and are linked from `docs/PORTING_PLAN.md`.
