@@ -67,7 +67,7 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 
 | ID | Item | Status | Notes |
 |---|---|---|---|
-| IMP-090 | First tagged release v0.1.0 (exe+dmg+linux) | Partial | Remote live: yourbossdonpely/superfiles; v0.1.1 tagged, CI building Win/macOS/Linux |
+| IMP-090 | First tagged release v0.1.0 (exe+dmg+linux) | Done | Remote live: yourbossdonpely/superfiles; v0.1.1 tagged, CI building Win/macOS/Linux |
 | IMP-091 | Push repo to GitHub remote (owner provides account/repo) | Done | Pushed 2026-12-24 to yourbossdonpely/superfiles master |
 | IMP-092 | GitHub issues created for every Not started/Partial row | Done | 35 issues created 2026-12-24; re-run tools/sync-github-issues.py idempotently as rows change |
 | IMP-093 | QA gates PG-1/2/4/6 through UI + manual TC/TW/TM/TL/TX | Partial | Engine components measured (bench median-of-3, asserts); UI gates + per-OS manuals pending — see `docs/QA_GATES.md` §4 results log |
@@ -143,4 +143,5 @@ Progress log:
 - 2026-12-24 IMP-052 OneNote preview landed (CFB stream inventory + UTF-16 text extraction, .onepkg sections); full page layout pending
 - 2026-12-24 Judge Phase 2 landed (docs/JUDGE_PHASE2.md): NB1/NB2/NB3 fixed same day; B1 release proof remains (IMP-090)
 - 2026-12-24 IMP-054 S3-compatible storage landed (SigV4 signed HTTP, bucket/prefix browse, upload/download/delete, vault secret); Azure/GCS/containers remain
+- 2026-12-24 IMP-090 Done: v0.1.3 published (Win .exe/.msi, macOS .dmg, Linux AppImage/.deb + SHA256SUMS; all 3 jobs success)
 5. Apple-only features with no Windows/Linux equivalent are listed in `docs/PARITY_CHECKLIST.md` “honest gaps” and marked dropped-with-reason here, never silently omitted.
