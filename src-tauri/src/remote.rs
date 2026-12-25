@@ -84,6 +84,50 @@ pub fn is_sftp(profile: &ServerProfile) -> bool {
     profile.kind == "sftp"
 }
 
+pub fn is_s3(profile: &ServerProfile) -> bool {
+    profile.kind == "s3"
+}
+
+/// Build an S3Config from a profile. Conventions:
+/// host = endpoint host[:port] (http only), user = access key id,
+/// password arg = secret key (vault), path = "bucket" or "bucket/prefix",
+/// port = unused. Region defaults to us-east-1 (profile has no region field;
+/// endpoint like "s3.eu-west-1.amazonaws.com" yields that region).
+pub fn s3_config(profile: &ServerProfile, secret: &str) -> crate::s3::S3Config {
+    let endpoint = profile.host.trim().trim_start_matches("http://").trim_start_matches("https://").trim_matches('/');
+    let region = if endpoint.contains("eu-west-1") {
+        "eu-west-1".to_string()
+    } else if endpoint.contains("eu-central-1") {
+        "eu-central-1".to_string()
+    } else if endpoint.contains("ap-southeast-2") {
+        "ap-southeast-2".to_string()
+    } else if endpoint.contains("ap-northeast-1") {
+        "ap-northeast-1".to_string()
+    } else if endpoint.contains("us-west-2") {
+        "us-west-2".to_string()
+    } else if endpoint.contains("us-east-1") || endpoint.contains("amazonaws.com") {
+        "us-east-1".to_string()
+    } else {
+        "us-east-1".to_string()
+    };
+    crate::s3::S3Config {
+        endpoint: endpoint.to_string(),
+        region,
+        access_key: profile.user.clone().unwrap_or_default(),
+        secret_key: secret.to_string(),
+        use_path_style: true,
+    }
+}
+
+/// Split an S3 remote path "bucket/prefix/" into (bucket, prefix).
+pub fn s3_bucket_prefix(remote_dir: &str) -> (String, String) {
+    let t = remote_dir.trim_start_matches('/');
+    match t.split_once('/') {
+        Some((bucket, rest)) => (bucket.to_string(), rest.to_string()),
+        None => (t.to_string(), String::new()),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteEntry {
     pub name: String,
@@ -180,12 +224,13 @@ pub fn validate_profile(p: &ServerProfile) -> Result<(), String> {
     if p.host.contains([' ', '\0', '/', '?', '#']) {
         return Err("That host name isn’t valid.".to_string());
     }
-    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb") {
+    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb" | "s3") {
         return Err("Unknown server kind.".to_string());
     }
     let protection_ok = (p.kind == "ftp" && matches!(p.protection.as_str(), "explicit" | "implicit" | "plain"))
         || (p.kind == "sftp" && p.protection == "sftp")
-        || (p.kind == "smb" && p.protection == "smb");
+        || (p.kind == "smb" && p.protection == "smb")
+        || (p.kind == "s3" && p.protection == "s3");
     if !protection_ok {
         return Err("Unknown protection mode.".to_string());
     }
@@ -600,6 +645,11 @@ pub fn test_connection(
     jump_key_passphrases: &[Option<String>],
 ) -> Result<String, String> {
     validate_profile(profile)?;
+    if is_s3(profile) {
+        let cfg = s3_config(profile, password);
+        let buckets = crate::s3::list_buckets(&cfg)?;
+        return Ok(format!("Connected to {} ({} bucket(s))", profile.host, buckets.len()));
+    }
     if profile.kind == "smb" {
         let share = profile.path.as_deref().unwrap_or("").trim().trim_matches('/');
         let mounted = crate::share_mount::mount_share(
@@ -618,6 +668,53 @@ pub fn test_connection(
     let welcome = ftp.get_welcome_msg().unwrap_or("Connected.").trim().to_string();
     let _ = ftp.quit();
     Ok(format!("{} (at {})", if welcome.is_empty() { "Connected.".to_string() } else { welcome }, pwd))
+}
+
+fn list_s3(profile: &ServerProfile, dir: &str, password: &str, server_id: &str) -> Result<Vec<RemoteEntry>, String> {
+    let cfg = s3_config(profile, password);
+    let (bucket, prefix) = s3_bucket_prefix(dir);
+    if bucket.is_empty() {
+        let buckets = crate::s3::list_buckets(&cfg)?;
+        return Ok(buckets
+            .into_iter()
+            .map(|b| RemoteEntry {
+                name: b.clone(),
+                path: format!("s3://{}/{}", server_id, b),
+                is_dir: true,
+                is_symlink: false,
+                size: None,
+                modified_ms: None,
+                extension: None,
+            })
+            .collect());
+    }
+    let entries = crate::s3::list_objects(&cfg, &bucket, &prefix)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| {
+            let extension = if e.is_dir {
+                None
+            } else {
+                e.name.rsplit('.').next().filter(|_| e.name.contains('.')).map(|s| s.to_lowercase())
+            };
+            RemoteEntry {
+                path: format!("s3://{}/{}", server_id, e.key.trim_start_matches('/')),
+                name: e.name,
+                is_dir: e.is_dir,
+                is_symlink: false,
+                size: e.size,
+                modified_ms: e.modified_ms.map(|v| v as i128),
+                extension,
+            }
+        })
+        .collect())
+}
+
+fn s3_download_one(profile: &ServerProfile, server_id: &str, remote_path: &str, dest: &Path) -> Result<(), String> {
+    let _ = server_id;
+    let cfg = s3_config(profile, &vault_get(&profile.id).unwrap_or_default());
+    let (bucket, key) = s3_bucket_prefix(remote_path);
+    crate::s3::download_object(&cfg, &bucket, &key, dest)
 }
 
 fn entry_from_name(server_id: &str, dir: &str, name: &str, is_dir: bool, is_symlink: bool, size: Option<u64>, modified_ms: Option<i128>) -> RemoteEntry {
@@ -644,6 +741,9 @@ fn system_time_ms(t: std::time::SystemTime) -> Option<i128> {
 pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<RemoteEntry>, String> {
     check_remote_path(dir)?;
     let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        return list_s3(&profile, dir, password, server_id);
+    }
     if is_sftp(&profile) {
         return crate::sftp::list_sftp(server_id, dir, password, vault_get(&key_vault_id(server_id)).as_deref());
     }
@@ -700,6 +800,13 @@ pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<Rem
 pub fn mkdir_remote(server_id: &str, path: &str, password: &str) -> Result<(), String> {
     check_remote_path(path)?;
     let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        // Folder = prefix marker object (zero-byte key ending '/').
+        let cfg = s3_config(&profile, password);
+        let (bucket, prefix) = s3_bucket_prefix(path);
+        let key = format!("{}/", prefix.trim_end_matches('/'));
+        return crate::s3::upload_object(&cfg, &bucket, &key, &[]);
+    }
     if is_sftp(&profile) {
         return crate::sftp::mkdir_sftp(server_id, path, password, vault_get(&key_vault_id(server_id)).as_deref());
     }
@@ -719,6 +826,11 @@ pub fn delete_remote(server_id: &str, path: &str, is_dir: bool, password: &str) 
         return Err("The server’s root folder can’t be deleted.".to_string());
     }
     let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        let cfg = s3_config(&profile, password);
+        let (bucket, key) = s3_bucket_prefix(path);
+        return crate::s3::delete_object(&cfg, &bucket, &key);
+    }
     if is_sftp(&profile) {
         return crate::sftp::delete_sftp(server_id, path, is_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
     }
@@ -837,8 +949,27 @@ pub fn download_into(server_id: &str, remote_paths: &[String], dest_dir: &Path, 
     if !meta.is_dir() {
         return Err(format!("'{}' is not a folder.", dest_dir.display()));
     }
-    if is_sftp(&find_server(server_id)?) {
-        return crate::sftp::download_into_sftp(server_id, remote_paths, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+    {
+        let profile = find_server(server_id)?;
+        if is_s3(&profile) {
+            let cfg = s3_config(&profile, password);
+            let mut landed = Vec::new();
+            for remote in remote_paths {
+                check_remote_path(remote)?;
+                let name = remote.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+                let dest = dest_dir.join(sanitize_local_name(name));
+                if dest.exists() {
+                    return Err(format!("“{}” already exists there. Nothing was overwritten.", name));
+                }
+                let (bucket, key) = s3_bucket_prefix(remote);
+                crate::s3::download_object(&cfg, &bucket, &key, &dest)?;
+                landed.push(dest.to_string_lossy().into_owned());
+            }
+            return Ok(landed);
+        }
+        if is_sftp(&profile) {
+            return crate::sftp::download_into_sftp(server_id, remote_paths, dest_dir, password, vault_get(&key_vault_id(server_id)).as_deref());
+        }
     }
     let mut landed = Vec::new();
     for remote in remote_paths {
@@ -935,6 +1066,33 @@ pub(crate) fn upload_into_force(server_id: &str, local_paths: &[PathBuf], dest_d
 fn upload_into_inner(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, password: &str, overwrite: bool) -> Result<Vec<String>, String> {
     check_remote_path(dest_dir)?;
     let probe = find_server(server_id)?;
+    if is_s3(&probe) {
+        if overwrite {
+            return Err("Save-back overwrite is not available for S3 servers.".to_string());
+        }
+        let cfg = s3_config(&probe, password);
+        let (bucket, prefix) = s3_bucket_prefix(dest_dir);
+        let mut landed = Vec::new();
+        for local in local_paths {
+            let meta = fs::symlink_metadata(local).map_err(|_| format!("'{}' does not exist.", local.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = local.file_name().and_then(|s| s.to_str()).ok_or_else(|| format!("'{}' has no usable name.", local.display()))?;
+            if meta.is_dir() {
+                // Recurse with prefix joins; upload_object refuses overwrites per-object.
+                let base = format!("{}/{}", prefix.trim_end_matches('/'), name);
+                upload_s3_tree(&cfg, &bucket, local, &base)?;
+                landed.push(format!("s3://{}/{}/", server_id, base));
+            } else if meta.is_file() {
+                let key = if prefix.is_empty() { name.to_string() } else { format!("{}/{}", prefix.trim_end_matches('/'), name) };
+                let data = fs::read(local).map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
+                crate::s3::upload_object(&cfg, &bucket, &key, &data)?;
+                landed.push(format!("s3://{}/{}", server_id, key));
+            }
+        }
+        return Ok(landed);
+    }
     if is_sftp(&probe) {
         let kp = vault_get(&key_vault_id(server_id));
         return if overwrite {
@@ -975,6 +1133,26 @@ fn upload_into_inner(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, p
         landed.push(format!("ftp://{}/{}", server_id, remote.trim_start_matches('/')));
     }
     Ok(landed)
+}
+
+fn upload_s3_tree(cfg: &crate::s3::S3Config, bucket: &str, local_dir: &Path, prefix: &str) -> Result<(), String> {
+    let read = fs::read_dir(local_dir).map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
+    for entry in read {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
+        let key = format!("{}/{}", prefix.trim_end_matches('/'), name);
+        if meta.is_dir() {
+            upload_s3_tree(cfg, bucket, &entry.path(), &key)?;
+        } else if meta.is_file() {
+            let data = fs::read(entry.path()).map_err(|e| format!("Could not read '{}': {}", entry.path().display(), e))?;
+            crate::s3::upload_object(cfg, bucket, &key, &data)?;
+        }
+    }
+    Ok(())
 }
 
 fn upload_tree(ftp: &mut Ftp, local_dir: &Path, remote_dir: &str, overwrite: bool) -> Result<(), String> {

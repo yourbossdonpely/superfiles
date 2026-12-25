@@ -6560,7 +6560,7 @@ async function connectServerModal(existing) {
   };
   const nameI = mkInput(ed.name || "", "Office server");
   const protoSel = document.createElement("select"); protoSel.className = "modal-input";
-  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"], ["smb", "SMB (network share)"]]) {
+  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"], ["smb", "SMB (network share)"], ["s3", "S3-compatible (cloud storage)"]]) {
     const o = document.createElement("option"); o.value = v; o.textContent = t;
     if ((ed.kind || "ftp") === v) o.selected = true;
     protoSel.appendChild(o);
@@ -6663,13 +6663,16 @@ async function connectServerModal(existing) {
   const shareLabel = mkLabel("Share name (SMB only)");
   const syncProto = () => {
     const isSmb = protoSel.value === "smb";
+    const isS3 = protoSel.value === "s3";
     const isSftp = protoSel.value === "sftp";
     shareLabel.style.display = isSmb ? "" : "none";
     shareI.style.display = isSmb ? "" : "none";
-    pathI.style.display = isSmb ? "none" : "";
-    protLabel.style.display = isSftp ? "none" : "";
-    protSel.style.display = isSftp ? "none" : "";
-    plainWarn.style.display = (!isSftp && protSel.value === "plain") ? "" : "none";
+    shareLabel.textContent = isS3 ? "Bucket / prefix (S3 only; blank = list buckets)" : "Share name (SMB only)";
+    if (isS3) shareI.placeholder = "my-bucket/photos (blank = list buckets)";
+    pathI.style.display = (isSmb || isS3) ? "none" : "";
+    protLabel.style.display = (isSftp || isS3) ? "none" : "";
+    protSel.style.display = (isSftp || isS3) ? "none" : "";
+    plainWarn.style.display = (!isSftp && !isS3 && protSel.value === "plain") ? "" : "none";
     keyLabel.style.display = isSftp ? "" : "none";
     keyI.style.display = isSftp ? "" : "none";
     keyPassLabel.style.display = isSftp ? "" : "none";
@@ -6681,8 +6684,9 @@ async function connectServerModal(existing) {
     fillB.style.display = isSftp ? "" : "none";
     if (isSftp) addrI.setAttribute("list", "ssh-alias-list");
     else addrI.removeAttribute("list");
-    userLabel.textContent = isSmb ? "Username (blank = Windows login, or guest)" : isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
-    addrI.placeholder = isSmb ? "nas.local or smb://user@host/Share" : isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
+    userLabel.textContent = isS3 ? "Access key ID" : isSmb ? "Username (blank = Windows login, or guest)" : isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
+    addrI.placeholder = isS3 ? "s3.amazonaws.com or minio.local:9000 (HTTP/custom endpoints)" : isSmb ? "nas.local or smb://user@host/Share" : isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
+    passI.placeholder = isS3 ? "Secret access key" : (ed.id ? "(unchanged — type to replace)" : "Password");
   };
   protoSel.addEventListener("change", syncProto);
   protSel.addEventListener("change", syncProto);
@@ -6699,7 +6703,7 @@ async function connectServerModal(existing) {
   function readProfile() {
     const addrText = addrI.value.trim();
     if (!addrText) { toast("Enter a host name or URL first.", true); return null; }
-    const kind = protoSel.value === "sftp" ? "sftp" : protoSel.value === "smb" ? "smb" : "ftp";
+    const kind = protoSel.value === "sftp" ? "sftp" : protoSel.value === "smb" ? "smb" : protoSel.value === "s3" ? "s3" : "ftp";
     return {
       id: ed.id || "",
       name: nameI.value.trim(),
@@ -6707,8 +6711,8 @@ async function connectServerModal(existing) {
       user: userI.value.trim() || null,
       port: null,
       kind,
-      protection: kind === "sftp" ? "sftp" : kind === "smb" ? "smb" : protSel.value,
-      path: kind === "smb" ? (shareI.value.trim().replace(/^\/+/, "") || null) : (pathI.value.trim() || null),
+      protection: kind === "sftp" ? "sftp" : kind === "smb" ? "smb" : kind === "s3" ? "s3" : protSel.value,
+      path: (kind === "smb" || kind === "s3") ? (shareI.value.trim().replace(/^\/+/, "") || null) : (pathI.value.trim() || null),
       key_path: kind === "sftp" ? (keyI.value.trim() || null) : null,
       agent: kind === "sftp" ? agentI.checked : true,
       jump_raw: kind === "sftp" ? jumpI.value.trim() : "",

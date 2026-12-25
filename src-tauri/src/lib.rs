@@ -28,6 +28,7 @@ pub mod git;
 pub mod grid_preview;
 pub mod quickaccess;
 pub mod remote;
+pub mod s3;
 pub mod share_mount;
 pub mod remote_edit;
 pub mod sftp;
