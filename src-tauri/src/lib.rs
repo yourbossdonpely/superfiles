@@ -1014,6 +1014,93 @@ fn win_minimize(window: tauri::Window) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
 }
 
+static NEW_WINDOW_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Start info for ⌘N windows, keyed by window label. The new window's init
+/// claims its entry once via `new_window_start` (caller window injected by
+/// Tauri), so no URL encoding is involved and paths with `?`/`#`/spaces/
+/// non-ASCII survive intact. The main window simply has no entry.
+#[derive(Clone, serde::Serialize)]
+struct NewWindowStart {
+    path: Option<String>,
+    dual: bool,
+}
+
+fn new_window_starts() -> &'static std::sync::Mutex<std::collections::HashMap<String, NewWindowStart>> {
+    static STARTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, NewWindowStart>>> =
+        std::sync::OnceLock::new();
+    STARTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn register_new_window_start(label: &str, start: NewWindowStart) {
+    if let Ok(mut map) = new_window_starts().lock() {
+        map.insert(label.to_string(), start);
+    }
+}
+
+fn take_new_window_start(label: &str) -> Option<NewWindowStart> {
+    match new_window_starts().lock() {
+        Ok(mut map) => map.remove(label),
+        Err(_) => None,
+    }
+}
+
+/// ⌘N: always a separate window (never joins the current window's tabs),
+/// mirroring the main window's chrome. Start path + dual-pane layout are
+/// handed to the new window's init via `new_window_start`.
+#[tauri::command]
+fn open_new_window(app: tauri::AppHandle, path: Option<String>, dual: bool) -> Result<String, String> {
+    let n = NEW_WINDOW_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let label = format!("win-{}", n);
+    register_new_window_start(
+        &label,
+        NewWindowStart {
+            path: path.filter(|p| !p.trim().is_empty()),
+            dual,
+        },
+    );
+    let window = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("Super Files by Don PELY")
+        .inner_size(1500.0, 920.0)
+        .min_inner_size(900.0, 560.0)
+        .center()
+        .resizable(true)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(label)
+}
+
+#[tauri::command]
+fn new_window_start(window: tauri::Window) -> Option<NewWindowStart> {
+    take_new_window_start(window.label())
+}
+
+#[cfg(test)]
+mod new_window_tests {
+    use super::{register_new_window_start, take_new_window_start, NewWindowStart};
+
+    #[test]
+    fn start_handoff_is_one_shot_per_label() {
+        register_new_window_start(
+            "win-test-1",
+            NewWindowStart {
+                path: Some("/Users/don/café?x&y".to_string()),
+                dual: true,
+            },
+        );
+        let got = take_new_window_start("win-test-1").expect("registered start");
+        assert_eq!(got.path.as_deref(), Some("/Users/don/café?x&y"));
+        assert!(got.dual);
+        assert!(take_new_window_start("win-test-1").is_none(), "second claim must be empty");
+        assert!(take_new_window_start("main").is_none(), "main window has no entry");
+    }
+}
+
 #[tauri::command]
 fn win_toggle_maximize(window: tauri::Window) -> Result<(), String> {
     if window.is_maximized().map_err(|e| e.to_string())? {
@@ -1040,6 +1127,8 @@ pub fn run() {
             win_close,
             win_minimize,
             win_toggle_maximize,
+            open_new_window,
+            new_window_start,
             search_index,
             search_index_status,
             build_search_index,

@@ -3009,6 +3009,8 @@ function shortcutsModal() {
       [`${MOD}+Shift+Z`, "Redo last undone operation"],
       [`${MOD}+Alt+Z`, "Open History window"],
       [`${MOD}+Shift+N`, "New Folder"],
+      [`${MOD}+N`, "New Window (starts where Settings ▸ New windows open says)"],
+      [`${MOD}+T`, "New Tab"],
       ["Delete / ⌫", `Move selected item(s) to ${IS_MAC ? "Trash" : "Recycle Bin"}`],
       ["F5", "Copy selection to other pane (Dual Pane) · Refresh folder otherwise"],
       ["F6", "Move selection to other pane (needs Dual Pane)"],
@@ -4136,6 +4138,9 @@ function paletteCommands() {
     go("Search All Files", MOD + "K", () => openPalette()),
     go("New Folder", MOD + "+Shift+N", () => newItem("dir")),
     go("New File", "", () => newItem("file")),
+    go("New Window", MOD + "+N", () => newWindowFlow()),
+    go("New Tab", MOD + "+T", () => newTab(W.activeSide)),
+    go("New Window Location…", "", () => newWindowLocationModal()),
     go("Keyboard Shortcuts", MOD + "/", () => shortcutsModal()),
     go("Toggle Inspector", MOD + "I", () => $("btn-inspector").click()),
     ...VIEW_KEYS.map((v, i) => go(`View: ${v[0].toUpperCase() + v.slice(1)}`, `${MOD}+${i + 1}`, () => setView(v))),
@@ -8073,6 +8078,7 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.altKey && (ev.code === "KeyS" || ev.key.toLowerCase() === "s" || ev.key === "ß")) { ev.preventDefault(); toggleShelf(); return; }
   if (mod && ev.altKey && ev.key === "\\") { ev.preventDefault(); if (W.dual) activateSide(1 - W.activeSide); return; }
   if (mod && ev.key === "Enter" && S.view === "gallery") { ev.preventDefault(); openIndexSheet(); return; }
+  if (mod && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "n") { ev.preventDefault(); newWindowFlow(); return; }
   if (mod && ev.key.toLowerCase() === "t") { ev.preventDefault(); newTab(W.activeSide); return; }
   if (mod && ev.key.toLowerCase() === "w") {
     ev.preventDefault();
@@ -8360,6 +8366,81 @@ function workspaceContextItems(ws) {
         toast(`Deleted workspace “${ws.name}”.`);
       } },
   ];
+}
+/* ---------------- new window (GitHub #37: ⌘N + start-folder setting) ----------------
+   Upstream (WindowStart/NewWindowLocation): ⌘N always opens a separate
+   window (never joins current tabs); a two-pane window begets a two-pane
+   window with both sides at the chosen start location; the location follows
+   Settings — "Where you left off" (front window's folder, else last saved),
+   "Your home folder", or a custom folder (unavailable → home). ⌘T New Tab
+   already exists (newTab). */
+const LS_NEWWIN_LOC = "sf-new-window-location";
+const LS_NEWWIN_FOLDER = "sf-new-window-folder";
+function newWindowLocationSetting() {
+  const v = localStorage.getItem(LS_NEWWIN_LOC);
+  return v === "home" || v === "custom" ? v : "lastVisited";
+}
+function newWindowCustomFolder() {
+  return (localStorage.getItem(LS_NEWWIN_FOLDER) || "").trim();
+}
+function resolveNewWindowStart(setting, custom, current, last, home) {
+  const homePath = (home || "").trim();
+  if (setting === "home") return homePath;
+  const candidate = (setting === "custom" ? custom : current || last || "").trim();
+  return candidate || homePath;
+}
+async function newWindowStartFolder() {
+  const home = S.home || "";
+  const candidate = resolveNewWindowStart(newWindowLocationSetting(), newWindowCustomFolder(), S.path, S._sessionPath, home);
+  if (!candidate || candidate === home) return home;
+  try {
+    await listDirAny(candidate, S.includeHidden);
+    return candidate;
+  } catch (e) {
+    return home;
+  }
+}
+async function newWindowFlow() {
+  const start = await newWindowStartFolder();
+  try {
+    await invoke("open_new_window", { path: start || null, dual: W.dual });
+  } catch (e) {
+    toast("Could not open a new window: " + e, true);
+  }
+}
+function newWindowLocationModal() {
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell("New Windows Open");
+    const mkLabel = (t) => { const l = document.createElement("label"); l.className = "modal-label"; l.textContent = t; return l; };
+    const sel = document.createElement("select"); sel.className = "modal-input";
+    for (const [v, t] of [["lastVisited", "Where you left off"], ["home", "Your home folder"], ["custom", "Custom folder"]]) {
+      const o = document.createElement("option"); o.value = v; o.textContent = t; if (v === newWindowLocationSetting()) o.selected = true; sel.appendChild(o);
+    }
+    const folderInput = document.createElement("input");
+    folderInput.className = "modal-input"; folderInput.value = newWindowCustomFolder(); folderInput.spellcheck = false;
+    folderInput.placeholder = "Custom folder path";
+    const hint = document.createElement("div");
+    hint.style.cssText = "font-size:12px;color:var(--secondary);margin-top:10px";
+    hint.textContent = "If the folder is unavailable, Super Files opens your home folder.";
+    const syncFolderEnabled = () => { folderInput.disabled = sel.value !== "custom"; };
+    sel.addEventListener("change", syncFolderEnabled);
+    syncFolderEnabled();
+    const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
+    const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "modal-btn"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => closeModal(false));
+    const ok = document.createElement("button"); ok.className = "modal-btn primary"; ok.textContent = "Save";
+    ok.addEventListener("click", () => {
+      localStorage.setItem(LS_NEWWIN_LOC, sel.value);
+      if (folderInput.value.trim()) localStorage.setItem(LS_NEWWIN_FOLDER, folderInput.value.trim());
+      else localStorage.removeItem(LS_NEWWIN_FOLDER);
+      closeModal(true);
+      toast("New windows will open: " + sel.options[sel.selectedIndex].textContent + ".");
+    });
+    btns.append(cancel, ok);
+    card.append(mkLabel("New windows open"), sel, mkLabel("Custom folder"), folderInput, hint, btns);
+    setTimeout(() => sel.focus(), 30);
+  });
 }
 function showsTabStrips() {
   return W.sides.some((s) => s.tabs.length > 1);
@@ -8957,19 +9038,44 @@ function shownAfterClosing(shown, closed, newCount) {
       renderSidebar();
     }
   }).catch(() => {});
+  // ⌘N secondary windows claim their start info from Rust (one-shot,
+  // keyed by window label): it wins over process argv (shared by every
+  // window) and the shared session restore.
+  let newWin = { path: null, dual: false, secondary: false };
+  try {
+    const claimed = await invoke("new_window_start");
+    if (claimed) newWin = { path: claimed.path || null, dual: !!claimed.dual, secondary: true };
+  } catch (e) { /* main window: no entry */ }
   let start = null;
-  try { start = await invoke("initial_folder"); } catch (e) { /* ignore */ }
-  if (!start) { try { start = await invoke("initial_path"); } catch (e) { /* ignore */ } }
+  if (!newWin.secondary) {
+    try { start = await invoke("initial_folder"); } catch (e) { /* ignore */ }
+    if (!start) { try { start = await invoke("initial_path"); } catch (e) { /* ignore */ } }
+  }
   let startView = null;
-  try { startView = await invoke("initial_view"); } catch (e) { /* ignore */ }
-  if (startView && VIEW_KEYS.includes(startView)) S.view = startView;
+  if (!newWin.secondary) {
+    try { startView = await invoke("initial_view"); } catch (e) { /* ignore */ }
+    if (startView && VIEW_KEYS.includes(startView)) S.view = startView;
+  }
   let workspaceName = null;
-  try { workspaceName = await invoke("initial_workspace"); } catch (e) { /* ignore */ }
+  if (!newWin.secondary) {
+    try { workspaceName = await invoke("initial_workspace"); } catch (e) { /* ignore */ }
+  }
+  if (newWin.secondary) start = newWin.path || S.home || null;
   updateMaximized();
   let workspaceApplied = false;
   if (workspaceName) {
     workspaceApplied = await restoreWorkspaceByName(workspaceName);
     if (!workspaceApplied) toast(`Workspace “${workspaceName}” not found.`, true);
+  }
+  if (newWin.secondary) {
+    W.dual = newWin.dual;
+    document.body.classList.toggle("dual-on", W.dual);
+    $("btn-dual")?.setAttribute("aria-pressed", String(W.dual));
+    if (start) S._sessionPath = start;
+    if (newWin.dual && start) {
+      W.sides[1].tabs = [{ path: start, view: S.view, sortKey: S.sortKey, sortDir: S.sortDir, past: [], future: [] }];
+      W.sides[1].shown = 0;
+    }
   }
   if (!workspaceApplied) {
     ensureTab(W.activeSide);
