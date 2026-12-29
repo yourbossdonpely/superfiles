@@ -556,6 +556,29 @@ function renderSidebar() {
       savedBox.appendChild(item);
     }
   }
+  const wsBox = $("workspaces-list");
+  if (wsBox) {
+    wsBox.innerHTML = "";
+    const section = $("workspaces-section");
+    if (section) section.hidden = false;
+    for (const ws of getWorkspaces()) {
+      const b = document.createElement("button");
+      b.className = "side-item";
+      const nTabs = workspaceTabCount(ws);
+      const when = ws.savedAt ? new Date(ws.savedAt).toLocaleDateString() : "";
+      b.title = `Open workspace “${ws.name}” (${nTabs} tab${nTabs === 1 ? "" : "s"}${ws.dual ? ", dual pane" : ""}${when ? ", saved " + when : ""})`;
+      const ic = document.createElement("span"); ic.className = "side-ic"; ic.innerHTML = sideIcon(ws.name);
+      const nm = document.createElement("span"); nm.className = "side-name"; nm.textContent = ws.name;
+      b.append(ic, nm);
+      b.addEventListener("click", () => openWorkspaceFlow(ws));
+      b.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showContextMenu(ev.clientX, ev.clientY, workspaceContextItems(ws));
+      });
+      wsBox.appendChild(b);
+    }
+  }
   const recents = getRecents();
   $("recent-section").style.display = recents.length ? "" : "none";
   for (const p of recents) recBox.appendChild(sideItem(baseName(p), p, "recent"));
@@ -3901,6 +3924,7 @@ $("btn-tree-off")?.addEventListener("click", () => {
   renderSidebar();
 });
 $("btn-dual")?.addEventListener("click", () => toggleDualPane());
+$("btn-ws-save")?.addEventListener("click", () => saveWorkspaceFlow());
 $("content")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 0) activateSide(0); });
 $("content-2")?.addEventListener("mousedown", () => { if (W.dual && W.activeSide !== 1) activateSide(1); });
 $("btn-back").addEventListener("click", goBack);
@@ -4105,6 +4129,8 @@ function paletteCommands() {
     go("Go to Documents", MOD + "+Shift+O", () => { const p = S.places.find((x) => x.name === "Documents"); if (p) navigate(p.path); }),
     go("Go to Downloads", MOD + "+Alt+L", () => { const p = S.places.find((x) => x.name === "Downloads"); if (p) navigate(p.path); }),
     go("Go to Parent Folder", MOD + "↑", () => goParent()),
+    go("Save Workspace…", "", () => saveWorkspaceFlow()),
+    ...getWorkspaces().map((ws) => go(`Open Workspace: ${ws.name}`, "Workspace", () => openWorkspaceFlow(ws))),
     go("Show View Options", MOD + "J", () => viewOptionsModal()),
     go("Toggle Hidden Files", MOD + "Shift+.", () => $("btn-hidden").click()),
     go("Search All Files", MOD + "K", () => openPalette()),
@@ -8227,6 +8253,114 @@ function restoreSession() {
   const active = W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown];
   if (active && active.path) { S._sessionPath = active.path; S.sessionTab = active; }
 }
+/* ---------------- workspaces (GitHub #36: save/restore named layouts) ----------------
+   A workspace = the whole session snapshot under a name (tabs, panes, views,
+   sort, histories). Saved in localStorage["sf-workspaces"]; reopened from the
+   sidebar Workspaces section, the palette (⌘K), or `superfiles -w <name>`
+   (also --workspace / workspace:<name>; argv parsed by initial_workspace in
+   lib.rs and applied in init). Opening starts fresh navigation to the saved
+   active tab; network/server folders reconnect on open because navigate()
+   re-lists through the remote engine. */
+const LS_WORKSPACES = "sf-workspaces";
+function getWorkspaces() {
+  try {
+    const v = JSON.parse(localStorage.getItem(LS_WORKSPACES) || "[]");
+    return Array.isArray(v) ? v.filter((w) => w && typeof w.name === "string" && Array.isArray(w.sides)) : [];
+  } catch (e) { return []; }
+}
+function setWorkspaces(list) {
+  try { localStorage.setItem(LS_WORKSPACES, JSON.stringify(list)); return true; }
+  catch (e) { toast("Could not save workspace: storage full.", true); return false; }
+}
+function workspaceTabCount(ws) {
+  const sides = Array.isArray(ws?.sides) ? ws.sides : [];
+  return sides.reduce((n, s) => n + (Array.isArray(s?.tabs) ? s.tabs.length : 0), 0);
+}
+function captureWorkspace(name) {
+  snapshotSide(W.activeSide);
+  return {
+    name,
+    savedAt: Date.now(),
+    dual: W.dual,
+    activeSide: W.activeSide,
+    sides: W.sides.map((s) => ({
+      shown: s.shown,
+      tabs: s.tabs.slice(0, 20).map((t) => ({
+        path: t.path, view: t.view || "list", sortKey: t.sortKey || "name", sortDir: t.sortDir || 1,
+        past: (t.past || []).slice(-100), future: (t.future || []).slice(-100),
+      })),
+    })),
+  };
+}
+async function applyWorkspaceSnapshot(data) {
+  if (!data || !Array.isArray(data.sides)) { toast("That workspace looks damaged.", true); return false; }
+  W.dual = !!data.dual;
+  W.activeSide = data.activeSide === 1 ? 1 : 0;
+  data.sides.forEach((s, i) => {
+    if (i > 1) return;
+    W.sides[i].tabs = (s.tabs || []).filter((t) => t && typeof t.path === "string" && t.path).slice(0, 20);
+    W.sides[i].shown = Math.max(0, Math.min(Math.max(0, W.sides[i].tabs.length - 1), s.shown || 0));
+  });
+  ensureTab(W.activeSide);
+  const active = W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown];
+  document.body.classList.toggle("dual-on", W.dual);
+  $("btn-dual")?.setAttribute("aria-pressed", String(W.dual));
+  if (active) {
+    S.past = [...(active.past || [])];
+    S.future = [...(active.future || [])];
+    if (active.sortKey) S.sortKey = active.sortKey;
+    if (active.sortDir === 1 || active.sortDir === -1) S.sortDir = active.sortDir;
+    if (active.path && active.path !== S.path) {
+      await navigate(active.path, false);
+    } else {
+      renderAll();
+    }
+  }
+  if (active?.view && active.view !== S.view) await setView(active.view, false);
+  renderTabStrips();
+  renderSecondPane();
+  scheduleSaveSession();
+  return true;
+}
+async function saveWorkspaceFlow() {
+  const fallback = `Workspace ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  const name = await promptModal({ title: "Save Workspace", label: "Workspace name", value: fallback, confirmLabel: "Save" });
+  if (!name || !name.trim()) return;
+  const ws = captureWorkspace(name.trim());
+  const list = getWorkspaces().filter((w) => w.name !== ws.name);
+  list.push(ws);
+  if (!setWorkspaces(list)) return;
+  renderSidebar();
+  toast(`Workspace “${ws.name}” saved.`);
+}
+async function openWorkspaceFlow(ws) {
+  if (!ws) return;
+  const ok = await applyWorkspaceSnapshot(ws);
+  if (ok) toast(`Opened workspace “${ws.name}”.`);
+}
+async function restoreWorkspaceByName(name) {
+  const ws = getWorkspaces().find((w) => w.name === name);
+  if (ws) await applyWorkspaceSnapshot(ws);
+  return !!ws;
+}
+function workspaceContextItems(ws) {
+  return [
+    { label: "Open Workspace", action: () => openWorkspaceFlow(ws) },
+    { sep: true },
+    { label: "Overwrite Workspace", action: async () => {
+        const list = getWorkspaces().filter((w) => w.name !== ws.name);
+        list.push(captureWorkspace(ws.name));
+        setWorkspaces(list);
+        renderSidebar();
+        toast(`Workspace “${ws.name}” updated.`);
+      } },
+    { label: "Delete Workspace", danger: true, action: () => {
+        setWorkspaces(getWorkspaces().filter((w) => w.name !== ws.name));
+        renderSidebar();
+        toast(`Deleted workspace “${ws.name}”.`);
+      } },
+  ];
+}
 function showsTabStrips() {
   return W.sides.some((s) => s.tabs.length > 1);
 }
@@ -8829,10 +8963,20 @@ function shownAfterClosing(shown, closed, newCount) {
   let startView = null;
   try { startView = await invoke("initial_view"); } catch (e) { /* ignore */ }
   if (startView && VIEW_KEYS.includes(startView)) S.view = startView;
+  let workspaceName = null;
+  try { workspaceName = await invoke("initial_workspace"); } catch (e) { /* ignore */ }
   updateMaximized();
-  ensureTab(W.activeSide);
-  W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown] = { path: (S._sessionPath || S.home || S.path || ""), view: S.view, sortKey: S.sortKey, sortDir: S.sortDir, past: [], future: [] };
-  if (start) await navigate(start, false);
+  let workspaceApplied = false;
+  if (workspaceName) {
+    workspaceApplied = await restoreWorkspaceByName(workspaceName);
+    if (!workspaceApplied) toast(`Workspace “${workspaceName}” not found.`, true);
+  }
+  if (!workspaceApplied) {
+    ensureTab(W.activeSide);
+    W.sides[W.activeSide].tabs[W.sides[W.activeSide].shown] = { path: (S._sessionPath || S.home || S.path || ""), view: S.view, sortKey: S.sortKey, sortDir: S.sortDir, past: [], future: [] };
+  }
+  if (workspaceApplied) { /* restoreWorkspaceByName already navigated fresh */ }
+  else if (start) await navigate(start, false);
   else if (S._sessionPath) await navigate(S._sessionPath, false);
   else if (S.home) await navigate(S.home, false);
   else showState("error", "No home folder found", "Super Files could not determine your home directory.", true);

@@ -1,4 +1,15 @@
 #!/usr/bin/env python3
+# Super Files by Don PELY
+# Copyright (C) 2026 Don PELY
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation, either version 3 of the License, or (at your
+# option) any later version, WITH the additional term in GPLv3 section
+# 7(b) requiring preservation of the author attribution
+# "Super Files by Don PELY — Copyright (C) 2026 Don PELY" in this material
+# and in Appropriate Legal Notices. See NOTICE.md.
+#
 """Map every open parity row to a GitHub issue (create IMP-PARITY issues for gaps).
 
 Parity rows with no IMP ledger mapping get an issue titled

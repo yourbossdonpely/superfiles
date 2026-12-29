@@ -128,8 +128,47 @@ fn get_places() -> Vec<Place> {
     places
 }
 
+fn parse_workspace_arg<I: AsRef<str>>(args: &[I]) -> Option<String> {
+    let mut iter = args.iter().map(|a| a.as_ref());
+    while let Some(a) = iter.next() {
+        if a == "-w" || a == "--workspace" {
+            if let Some(name) = iter.next() {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+            return None;
+        }
+        if let Some(rest) = a.strip_prefix("--workspace=") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        if let Some(rest) = a.strip_prefix("-w=") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        if let Some(rest) = a.strip_prefix("workspace:") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn clean_start_path(a: &str) -> Option<String> {
-    if a.starts_with("--") || a.starts_with("view:") || a.starts_with("folder:") {
+    if a.starts_with("--")
+        || a.starts_with("-w")
+        || a.starts_with("view:")
+        || a.starts_with("folder:")
+        || a.starts_with("workspace:")
+    {
         return None;
     }
     if !Path::new(a).exists() {
@@ -161,6 +200,34 @@ fn initial_folder() -> Option<String> {
     std::env::args()
         .skip(1)
         .find_map(|a| a.strip_prefix("folder:").and_then(clean_start_path))
+}
+
+#[tauri::command]
+fn initial_workspace() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_workspace_arg(&args)
+}
+
+#[cfg(test)]
+mod workspace_arg_tests {
+    use super::parse_workspace_arg;
+
+    fn v<'a>(xs: &'a [&'a str]) -> Vec<&'a str> {
+        xs.to_vec()
+    }
+
+    #[test]
+    fn parses_all_workspace_forms() {
+        assert_eq!(parse_workspace_arg(&v(&["-w", "My Work"])).as_deref(), Some("My Work"));
+        assert_eq!(parse_workspace_arg(&v(&["--workspace", "Dev"])).as_deref(), Some("Dev"));
+        assert_eq!(parse_workspace_arg(&v(&["--workspace=Dev"])).as_deref(), Some("Dev"));
+        assert_eq!(parse_workspace_arg(&v(&["workspace:Dev"])).as_deref(), Some("Dev"));
+        assert_eq!(parse_workspace_arg(&v(&["-w=Dev"])).as_deref(), Some("Dev"));
+        assert_eq!(parse_workspace_arg(&v(&["C:\\some\\path"])), None);
+        assert_eq!(parse_workspace_arg(&v(&["-w"])), None);
+        assert_eq!(parse_workspace_arg(&v(&["-w", "  "])), None);
+        assert_eq!(parse_workspace_arg(&v(&[])), None);
+    }
 }
 
 /// Windows drive letters, probed off the UI thread. Returns empty elsewhere
@@ -963,6 +1030,7 @@ pub fn run() {
             initial_path,
             initial_view,
             initial_folder,
+            initial_workspace,
             get_places,
             get_drives,
             eject_volume,
