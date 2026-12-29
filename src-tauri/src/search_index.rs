@@ -1500,7 +1500,7 @@ fn content_search(conn: &Connection, q: &ParsedQuery, now_ms: i64) -> Result<Vec
         return Ok(Vec::new());
     }
     let first = &folded[0];
-    let (mut sql, mut binds): (String, Vec<rusqlite::types::Value>) = if first.chars().count() >= 3 {
+    let (mut sql, binds): (String, Vec<rusqlite::types::Value>) = if first.chars().count() >= 3 {
         (
             String::from(
                 "SELECT e.path,e.name,e.ext,e.is_dir,e.is_package,e.is_symlink,e.size,e.mtime_ms,e.depth,e.body_folded \
@@ -1807,6 +1807,20 @@ pub fn interpret_plain_english(raw: &str) -> Option<(String, Vec<String>)> {
             consumed = consumed.replace(&text, " ");
         }
     }
+    // "downloaded from github.com" → source condition (#39; saved metadata
+    // only — this never contacts the site).
+    let re_source = regex::Regex::new(r"downloaded\s+from\s+([a-z0-9][a-z0-9.-]*)").ok();
+    if let Some(re) = &re_source {
+        if let Some(caps) = re.captures(&consumed) {
+            let text = caps.get(0).unwrap().as_str().to_string();
+            let token = caps.get(1).unwrap().as_str().trim_end_matches('.');
+            if !token.is_empty() {
+                parts.push(format!("source:{}", token));
+                chips.push(format!("From {}", token));
+            }
+            consumed = consumed.replace(&text, " ");
+        }
+    }
     // "photos taken with iPhone" → camera condition (upstream Spotlight form).
     let re_camera = regex::Regex::new(r"photos?\s+taken\s+with\s+([a-z0-9][a-z0-9 ._-]*)").ok();
     if let Some(re) = &re_camera {
@@ -1932,6 +1946,16 @@ fn search_in_conn(conn: &Connection, raw_query: &str, limit: usize) -> Result<Se
     }
     let q = parse_query(&effective);
     let _ = &natural_chips;
+    // Upstream editor refusal (#39): download-source search cannot combine
+    // with the index's regex, exclusions, or exact-case mode. Refuse loudly
+    // (explanatory chip) instead of silently broadening or dropping terms.
+    if !q.sources.is_empty() && (q.regex_raw.is_some() || q.case_sensitive || !q.excludes.is_empty()) {
+        return Ok(SearchResult {
+            hits: vec![],
+            total: 0,
+            chips: vec!["Source search can't combine with regex, exclusions or case:".into()],
+        });
+    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -2038,6 +2062,13 @@ fn search_in_conn(conn: &Connection, raw_query: &str, limit: usize) -> Result<Se
     if let Some(v) = q.max_duration_s {
         sql.push_str(&format!(" AND duration_s <= ?{}", binds.len() + 1));
         binds.push(rusqlite::types::Value::Real(v));
+    }
+    // Download-source conditions (#39): substring over the folded saved
+    // source (Windows Zone.Identifier / macOS quarantine URLs). Files with
+    // no saved source never match — the search contacts no network.
+    for src in &q.sources {
+        sql.push_str(&format!(" AND instr(source_folded, ?{}) > 0", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Text(src.clone()));
     }
 
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("Search failed: {e}"))?;
@@ -2237,6 +2268,9 @@ fn build_chips(q: &ParsedQuery) -> Vec<String> {
     }
     for e in &q.exts {
         chips.push(format!(".{}", e));
+    }
+    for s in &q.sources {
+        chips.push(format!("From {}", s));
     }
     if let Some(v) = q.min_size {
         if v > 0 {
@@ -2731,6 +2765,60 @@ mod tests {
         let (rewritten, _) = interpret_plain_english("videos longer than 10 minutes").unwrap();
         assert!(rewritten.contains("duration:>600s"), "{}", rewritten);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_source_search_end_to_end() {
+        // Parsing + gate.
+        let q = parse_query("source:github.com");
+        assert_eq!(q.sources, vec!["github.com".to_string()]);
+        assert!(!q.searches_content, "source: is an explicit condition");
+        assert_eq!(parse_query("from:example.com").sources, vec!["example.com".to_string()]);
+        let (rewritten, chips) = interpret_plain_english("downloaded from github.com").unwrap();
+        assert!(rewritten.contains("source:github.com"), "{}", rewritten);
+        assert!(chips.iter().any(|c| c.contains("github.com")), "{:?}", chips);
+
+        // Query path over inserted rows (cross-platform; capture itself is
+        // parser-tested in download_source.rs and ADS-tested below).
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO entries(path,name,name_folded,stem_folded,path_folded,source_folded) VALUES \
+             ('/t/from-github.zip','from-github.zip','from-github.zip','from-github','/t/from-github.zip','https://github.com/donpely/file.zip'), \
+             ('/t/local.txt','local.txt','local.txt','local','/t/local.txt','')",
+            [],
+        )
+        .unwrap();
+        let res = search_in_conn(&conn, "source:github.com", 50).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].entry.name, "from-github.zip");
+        assert!(res.chips.iter().any(|c| c.contains("github.com")), "{:?}", res.chips);
+        let res = search_in_conn(&conn, "from:example.com", 50).unwrap();
+        assert_eq!(res.hits.len(), 0);
+        // Upstream refusal: source search + regex/exclusion/case never runs.
+        for bad in ["source:github.com regex:foo", "source:github.com !file", "source:github.com case:"] {
+            let res = search_in_conn(&conn, bad, 50).unwrap();
+            assert_eq!(res.hits.len(), 0, "query {} must be refused", bad);
+            assert!(res.chips.iter().any(|c| c.contains("can't combine")), "{} -> {:?}", bad, res.chips);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_zone_identifier_is_captured_at_scan() {
+        let root = std::env::temp_dir().join(format!("superfiles-zoneid-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("payload.zip");
+        std::fs::write(&file, b"PK\x03\x04").unwrap();
+        std::fs::write(
+            format!("{}:Zone.Identifier", file.display()),
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://github.com/donpely/payload.zip\r\n",
+        )
+        .unwrap();
+        let rows = collect_rows_for_roots(&[root.to_string_lossy().into_owned()], &[]);
+        let row = rows.iter().find(|r| r.name == "payload.zip").expect("scanned row");
+        assert!(row.source_folded.contains("github.com"), "source_folded={}", row.source_folded);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
