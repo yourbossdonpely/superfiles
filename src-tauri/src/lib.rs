@@ -22,6 +22,7 @@ pub mod book_preview;
 pub mod bplist;
 pub mod cert_preview;
 pub mod design_preview;
+pub mod download_source;
 pub mod font_preview;
 pub mod fs_engine;
 pub mod git;

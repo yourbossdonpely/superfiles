@@ -57,6 +57,15 @@ pub struct IndexRow {
     pub mtime_ms: i64,
     pub depth: i32,
     pub parent_folded: String,
+    /// Folded extracted text (content search, #38); empty when not indexed.
+    pub body_folded: String,
+    /// Folded download source (source: search, #39); empty when none known.
+    pub source_folded: String,
+    /// Folded EXIF camera make/model; empty when unknown.
+    pub camera_folded: String,
+    pub width_px: Option<i64>,
+    pub height_px: Option<i64>,
+    pub duration_s: Option<f64>,
 }
 
 pub fn fold(s: &str) -> String {
@@ -67,6 +76,250 @@ pub fn fold(s: &str) -> String {
         .filter(|c| !(0x0300..=0x036F).contains(&(*c as u32)))
         .collect();
     stripped.to_lowercase().nfc().collect()
+}
+
+/* ---------------- content + media metadata extraction (#38/#39) ----------------
+   Bounded, header-only where possible: one head read (≤256 KiB) feeds the
+   text-body check, image dimensions, and MP3 duration; MP4/MOV additionally
+   scans the file tail for the `mvhd` box. Nothing here follows symlinks
+   (callers only enrich regular files) and every parser is total on junk. */
+
+const TEXT_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "log", "csv", "tsv", "json", "yml", "yaml", "toml", "xml", "ini", "cfg",
+    "html", "htm", "css", "js", "ts", "jsx", "tsx", "mjs", "py", "rs", "go", "java", "c", "h", "cpp",
+    "hpp", "cs", "rb", "php", "sh", "bash", "sql", "swift", "kt", "scala", "pl", "lua", "r", "jl",
+];
+const BODY_MAX_FILE_BYTES: u64 = 1_048_576;
+const BODY_MAX_CHARS: usize = 65_536;
+const HEAD_READ_BYTES: usize = 262_144;
+
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct EntryEnrichment {
+    pub body_folded: String,
+    pub source_folded: String,
+    pub camera_folded: String,
+    pub width_px: Option<i64>,
+    pub height_px: Option<i64>,
+    pub duration_s: Option<f64>,
+}
+
+/// Extract indexable body text from a head sample. Returns None for binary
+/// data (NUL in the first 4 KiB or >2% control bytes), so a renamed binary
+/// is never treated as text.
+pub fn extract_body_folded(head: &[u8]) -> Option<String> {
+    let sample = &head[..head.len().min(4096)];
+    if sample.contains(&0) {
+        return None;
+    }
+    let controls = sample
+        .iter()
+        .filter(|&&b| (b < 0x09) || (0x0E..0x20).contains(&b) || b == 0x7F)
+        .count();
+    if !sample.is_empty() && controls * 100 > sample.len() * 2 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(head);
+    Some(fold(&text.chars().take(BODY_MAX_CHARS).collect::<String>()))
+}
+
+fn be16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+fn be32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([*b.get(off)?, *b.get(off + 1)?, *b.get(off + 2)?, *b.get(off + 3)?]))
+}
+fn le16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+fn le32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([*b.get(off)?, *b.get(off + 1)?, *b.get(off + 2)?, *b.get(off + 3)?]))
+}
+
+/// Pixel dimensions from a header sample (PNG/JPEG/GIF/WebP/BMP). Pure and
+/// total: junk yields None.
+pub fn image_dimensions(ext: &str, b: &[u8]) -> Option<(i64, i64)> {
+    match ext {
+        "png" => {
+            if b.len() >= 24 && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
+                Some((be32(b, 16)? as i64, be32(b, 20)? as i64))
+            } else {
+                None
+            }
+        }
+        "gif" => {
+            if b.len() >= 10 && (&b[0..6] == b"GIF87a" || &b[0..6] == b"GIF89a") {
+                Some((le16(b, 6)? as i64, le16(b, 8)? as i64))
+            } else {
+                None
+            }
+        }
+        "bmp" => {
+            if b.len() >= 26 && &b[0..2] == b"BM" {
+                let w = le32(b, 18)? as i32;
+                let h = (le32(b, 22)? as i32).unsigned_abs() as i64;
+                if w > 0 && h > 0 { Some((w as i64, h)) } else { None }
+            } else {
+                None
+            }
+        }
+        "webp" => {
+            if b.len() < 30 || &b[0..4] != b"RIFF" || &b[8..12] != b"WEBP" {
+                return None;
+            }
+            match &b[12..16] {
+                b"VP8X" => {
+                    let w = 1 + (b[24] as i64 | (b[25] as i64) << 8 | (b[26] as i64) << 16);
+                    let h = 1 + (b[27] as i64 | (b[28] as i64) << 8 | (b[29] as i64) << 16);
+                    Some((w, h))
+                }
+                b"VP8 " => {
+                    let w = le16(b, 26)? as i64 & 0x3FFF;
+                    let h = le16(b, 28)? as i64 & 0x3FFF;
+                    Some((w, h))
+                }
+                b"VP8L" => {
+                    if b.len() < 25 { return None; }
+                    let v = le32(b, 21)?;
+                    Some((((v & 0x3FFF) + 1) as i64, (((v >> 14) & 0x3FFF) + 1) as i64))
+                }
+                _ => None,
+            }
+        }
+        "jpg" | "jpeg" => {
+            if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 {
+                return None;
+            }
+            let mut i = 2usize;
+            while i + 4 <= b.len() {
+                if b[i] != 0xFF {
+                    return None;
+                }
+                let marker = b[i + 1];
+                if marker == 0xDA || marker == 0xD9 {
+                    return None;
+                }
+                let len = be16(b, i + 2)? as usize;
+                let is_sof = matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF);
+                if is_sof {
+                    let h = be16(b, i + 5)?;
+                    let w = be16(b, i + 7)?;
+                    return Some((w as i64, h as i64));
+                }
+                if len < 2 || i + 2 + len > b.len() {
+                    return None;
+                }
+                i += 2 + len;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// MP4/MOV duration from an `mvhd` box found in the sample (v0/v1 layouts).
+pub fn mp4_duration_s(b: &[u8]) -> Option<f64> {
+    let at = find_subslice(b, b"mvhd")?;
+    let p = at + 4; // payload: version/flags(4), then times
+    let version = *b.get(p)?;
+    let (timescale, duration) = if version == 1 {
+        (be32(b, p + 4 + 16)? as f64, be32(b, p + 4 + 20)? as f64 * 4_294_967_296.0 + be32(b, p + 4 + 24)? as f64)
+    } else {
+        (be32(b, p + 4 + 8)? as f64, be32(b, p + 4 + 12)? as f64)
+    };
+    if timescale > 0.0 {
+        Some(duration / timescale)
+    } else {
+        None
+    }
+}
+
+/// MP3 duration from the ID3v2 TLEN frame (milliseconds), when present.
+pub fn mp3_duration_s(b: &[u8]) -> Option<f64> {
+    if b.len() < 10 || &b[0..3] != b"ID3" {
+        return None;
+    }
+    let size = ((b[6] as usize) << 21) | ((b[7] as usize) << 14) | ((b[8] as usize) << 7) | b[9] as usize;
+    let end = (10 + size).min(b.len());
+    let at = find_subslice(&b[10..end], b"TLEN")? + 10;
+    // Frame header: id(4) size(4) flags(2), then text encoding byte + text.
+    let frame_len = be32(b, at + 4)? as usize;
+    let text_start = at + 11;
+    let text_end = (at + 10 + frame_len).min(b.len());
+    if text_start >= text_end {
+        return None;
+    }
+    let raw = &b[text_start..text_end];
+    let text = String::from_utf8_lossy(raw).trim_matches('\0').trim().to_string();
+    text.parse::<f64>().ok().map(|ms| ms / 1000.0)
+}
+
+fn read_head(path: &Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+fn read_tail(path: &Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(max as u64);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Enrich one regular file for indexing. Hidden/noise files get metadata
+/// (dimensions/camera) but no body text, keeping scan cost bounded; the
+/// download source (#39) fills source_folded on every platform that has one.
+pub fn enrich_entry(path: &Path, ext: &str, is_dir: bool, is_symlink: bool, is_hidden: bool, is_noise: bool, size: Option<i64>) -> EntryEnrichment {
+    let mut out = EntryEnrichment::default();
+    if is_dir || is_symlink {
+        return out;
+    }
+    let head = read_head(path, HEAD_READ_BYTES).unwrap_or_default();
+    if !is_hidden && !is_noise && size.map(|s| s >= 0 && s <= BODY_MAX_FILE_BYTES as i64).unwrap_or(false) && TEXT_EXTS.contains(&ext) {
+        if let Some(body) = extract_body_folded(&head) {
+            out.body_folded = body;
+        }
+    }
+    if let Some((w, h)) = image_dimensions(ext, &head) {
+        if w > 0 && h > 0 {
+            out.width_px = Some(w);
+            out.height_px = Some(h);
+        }
+    }
+    if ext == "jpg" || ext == "jpeg" {
+        let cam = crate::exif::camera_name(path);
+        if cam != "Unknown camera" && !cam.trim().is_empty() {
+            out.camera_folded = fold(&cam);
+        }
+    }
+    match ext {
+        "mp4" | "mov" | "m4v" => {
+            out.duration_s = mp4_duration_s(&head).or_else(|| read_tail(path, 1_048_576).and_then(|t| mp4_duration_s(&t)));
+        }
+        "mp3" => {
+            out.duration_s = mp3_duration_s(&head);
+        }
+        _ => {}
+    }
+    out.source_folded = fold(&super::download_source::download_source(path));
+    out
 }
 
 fn kind_of(ext: &str) -> &'static str {
@@ -378,6 +631,36 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          END;",
     )
     .map_err(|e| format!("Could not initialize search index: {e}"))?;
+    // Content/metadata columns (#38/#39), added idempotently for existing
+    // index files. "duplicate column name" is the expected no-op error.
+    for (name, decl) in [
+        ("body_folded", "TEXT NOT NULL DEFAULT ''"),
+        ("source_folded", "TEXT NOT NULL DEFAULT ''"),
+        ("camera_folded", "TEXT NOT NULL DEFAULT ''"),
+        ("width_px", "INTEGER"),
+        ("height_px", "INTEGER"),
+        ("duration_s", "REAL"),
+    ] {
+        match conn.execute(&format!("ALTER TABLE entries ADD COLUMN {} {}", name, decl), []) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => return Err(format!("Could not migrate search index: {e}")),
+        }
+    }
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS body_fts USING fts5(body_folded, content='entries', content_rowid='id', tokenize='unicode61');
+         CREATE TRIGGER IF NOT EXISTS body_ai AFTER INSERT ON entries BEGIN
+           INSERT INTO body_fts(rowid, body_folded) VALUES (new.id, new.body_folded);
+         END;
+         CREATE TRIGGER IF NOT EXISTS body_ad AFTER DELETE ON entries BEGIN
+           INSERT INTO body_fts(body_fts, rowid, body_folded) VALUES('delete', old.id, old.body_folded);
+         END;
+         CREATE TRIGGER IF NOT EXISTS body_au AFTER UPDATE OF body_folded ON entries BEGIN
+           INSERT INTO body_fts(body_fts, rowid, body_folded) VALUES('delete', old.id, old.body_folded);
+           INSERT INTO body_fts(rowid, body_folded) VALUES (new.id, new.body_folded);
+         END;",
+    )
+    .map_err(|e| format!("Could not initialize content index: {e}"))?;
     Ok(())
 }
 
@@ -521,10 +804,10 @@ fn collect_rows_for_roots(roots: &[String], exclusions: &[String]) -> Vec<IndexR
 fn upsert_row(tx: &rusqlite::Transaction<'_>, r: &IndexRow) -> Result<(), String> {
     let stem = r.name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&r.name).to_string();
     tx.execute(
-        "INSERT INTO entries(path,name,name_folded,stem_folded,path_folded,parent_folded,ext,kind,is_dir,is_package,is_symlink,is_hidden,is_noise,size,mtime_ms,depth) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
-         ON CONFLICT(path) DO UPDATE SET name=excluded.name,name_folded=excluded.name_folded,stem_folded=excluded.stem_folded,path_folded=excluded.path_folded,parent_folded=excluded.parent_folded,ext=excluded.ext,kind=excluded.kind,is_dir=excluded.is_dir,is_package=excluded.is_package,is_symlink=excluded.is_symlink,is_hidden=excluded.is_hidden,is_noise=excluded.is_noise,size=excluded.size,mtime_ms=excluded.mtime_ms,depth=excluded.depth",
-        params![r.path, r.name, r.name_folded, fold(&stem), r.path_folded, r.parent_folded, r.ext, r.kind, r.is_dir as i32, r.is_package as i32, r.is_symlink as i32, r.is_hidden as i32, r.is_noise as i32, r.size, r.mtime_ms, r.depth],
+        "INSERT INTO entries(path,name,name_folded,stem_folded,path_folded,parent_folded,ext,kind,is_dir,is_package,is_symlink,is_hidden,is_noise,size,mtime_ms,depth,body_folded,source_folded,camera_folded,width_px,height_px,duration_s) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22) \
+         ON CONFLICT(path) DO UPDATE SET name=excluded.name,name_folded=excluded.name_folded,stem_folded=excluded.stem_folded,path_folded=excluded.path_folded,parent_folded=excluded.parent_folded,ext=excluded.ext,kind=excluded.kind,is_dir=excluded.is_dir,is_package=excluded.is_package,is_symlink=excluded.is_symlink,is_hidden=excluded.is_hidden,is_noise=excluded.is_noise,size=excluded.size,mtime_ms=excluded.mtime_ms,depth=excluded.depth,body_folded=excluded.body_folded,source_folded=excluded.source_folded,camera_folded=excluded.camera_folded,width_px=excluded.width_px,height_px=excluded.height_px,duration_s=excluded.duration_s",
+        params![r.path, r.name, r.name_folded, fold(&stem), r.path_folded, r.parent_folded, r.ext, r.kind, r.is_dir as i32, r.is_package as i32, r.is_symlink as i32, r.is_hidden as i32, r.is_noise as i32, r.size, r.mtime_ms, r.depth, r.body_folded, r.source_folded, r.camera_folded, r.width_px, r.height_px, r.duration_s],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -708,6 +991,7 @@ fn scan_dir(
         };
         let path_str = path.to_string_lossy().into_owned();
         let parent_str = dir.to_string_lossy().into_owned();
+        let enrich = enrich_entry(&path, &ext, is_dir, is_symlink, hidden, is_noise, size);
         rows.push(IndexRow {
             path: path_str.clone(),
             name: name.clone(),
@@ -724,6 +1008,12 @@ fn scan_dir(
             mtime_ms,
             depth: depth + 1,
             parent_folded: fold(&parent_str.replace('\\', "/")),
+            body_folded: enrich.body_folded,
+            source_folded: enrich.source_folded,
+            camera_folded: enrich.camera_folded,
+            width_px: enrich.width_px,
+            height_px: enrich.height_px,
+            duration_s: enrich.duration_s,
         });
         if is_dir {
             scan_dir(&path, root, depth + 1, hidden, is_noise, exclusions, noise_roots, rows);
@@ -747,6 +1037,20 @@ pub struct ParsedQuery {
     pub case_sensitive: bool,
     pub include_hidden: bool,
     pub include_noise: bool,
+    /// Folded camera substring conditions (`camera:`/`device:`).
+    pub cameras: Vec<String>,
+    pub min_width: Option<i64>,
+    pub max_width: Option<i64>,
+    pub min_height: Option<i64>,
+    pub max_height: Option<i64>,
+    pub min_duration_s: Option<f64>,
+    pub max_duration_s: Option<f64>,
+    /// Folded download-source substring conditions (`source:`/`from:`, #39).
+    pub sources: Vec<String>,
+    /// Plain-words-only query: name hits, then content hits merged after
+    /// (upstream `searchesContent`). False when any explicit filter, scope,
+    /// regex, case: mode, or leading-dot term is present.
+    pub searches_content: bool,
 }
 
 pub fn split_terms(q: &str) -> Vec<String> {
@@ -887,6 +1191,72 @@ fn size_word_range(w: &str) -> Option<(Option<i64>, Option<i64>)> {
     }
 }
 
+/// `width:`/`height:` bound: optional comparator + integer (optional `px`).
+/// Plain value means exact. Returns (min, max).
+fn parse_dimension_bound(spec: &str) -> (Option<i64>, Option<i64>) {
+    let s = spec.trim().to_lowercase();
+    let s = s.strip_suffix("px").unwrap_or(&s);
+    let (op, num) = if let Some(rest) = s.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = s.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = s.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = s.strip_prefix('<') {
+        ("<", rest)
+    } else {
+        ("=", s)
+    };
+    let Ok(v) = num.trim().parse::<i64>() else {
+        return (None, None);
+    };
+    match op {
+        ">=" => (Some(v), None),
+        "<=" => (None, Some(v)),
+        ">" => (Some(v + 1), None),
+        "<" => (None, Some(v - 1)),
+        _ => (Some(v), Some(v)),
+    }
+}
+
+/// `duration:`/`length:` bound to seconds: optional comparator + number with
+/// optional unit (`s`, `sec`, `m`, `min`, `h`, `hr`, …). Plain = exact.
+/// Returns (min_s, max_s).
+fn parse_duration_bound(spec: &str) -> (Option<f64>, Option<f64>) {
+    let s = spec.trim().to_lowercase();
+    let (op, num) = if let Some(rest) = s.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = s.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = s.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = s.strip_prefix('<') {
+        ("<", rest)
+    } else {
+        ("=", s.as_str())
+    };
+    let mult = |unit: &str| -> Option<f64> {
+        match unit {
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => Some(1.0),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+            _ => None,
+        }
+    };
+    let num = num.trim();
+    let num_end = num.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(num.len());
+    let (digits, unit) = num.split_at(num_end);
+    let (Ok(v), Some(m)) = (digits.parse::<f64>(), mult(unit.trim())) else {
+        return (None, None);
+    };
+    let secs = v * m;
+    match op {
+        ">=" | ">" => (Some(secs), None),
+        "<=" | "<" => (None, Some(secs)),
+        _ => (Some(secs), Some(secs)),
+    }
+}
+
 pub fn parse_query(raw: &str) -> ParsedQuery {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -937,6 +1307,36 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
             let (lo, hi) = parse_modified_bound(v, now_ms);
             q.min_mtime = lo;
             q.max_mtime = hi;
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("camera:").or_else(|| lower.strip_prefix("device:")) {
+            if !v.is_empty() {
+                q.cameras.push(fold(v));
+            }
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("width:") {
+            let (lo, hi) = parse_dimension_bound(v);
+            q.min_width = lo;
+            q.max_width = hi;
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("height:") {
+            let (lo, hi) = parse_dimension_bound(v);
+            q.min_height = lo;
+            q.max_height = hi;
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("duration:").or_else(|| lower.strip_prefix("length:")) {
+            let (lo, hi) = parse_duration_bound(v);
+            q.min_duration_s = lo;
+            q.max_duration_s = hi;
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("source:").or_else(|| lower.strip_prefix("from:")) {
+            if !v.is_empty() {
+                q.sources.push(fold(v));
+            }
             continue;
         }
         if tok.to_lowercase().starts_with("in:") {
@@ -1019,6 +1419,29 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
     }
     q.include_hidden = include_hidden;
     q.include_noise = include_noise;
+    // Upstream searchesContent gate: plain words only. Any explicit filter,
+    // scope, regex, case: mode, metadata condition, or leading-dot term
+    // makes the query name-only.
+    q.searches_content = !q.terms.is_empty()
+        && q.exts.is_empty()
+        && q.kinds.is_empty()
+        && q.min_size.is_none()
+        && q.max_size.is_none()
+        && q.min_mtime.is_none()
+        && q.max_mtime.is_none()
+        && q.scope_path.is_none()
+        && q.scope_name.is_none()
+        && q.regex_raw.is_none()
+        && !q.case_sensitive
+        && q.cameras.is_empty()
+        && q.sources.is_empty()
+        && q.min_width.is_none()
+        && q.max_width.is_none()
+        && q.min_height.is_none()
+        && q.max_height.is_none()
+        && q.min_duration_s.is_none()
+        && q.max_duration_s.is_none()
+        && !q.terms.iter().any(|t| t.starts_with('.'));
     q
 }
 
@@ -1058,6 +1481,117 @@ fn position_score(term_folded: &str, name_folded: &str, name_raw: &str, case_sen
 pub struct SearchHit {
     pub entry: Entry,
     pub score: i64,
+    /// Snippet around the first content match (content hits only; from the
+    /// folded body text, so case/diacritics are normalized).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Content ("by content") hits for plain-word queries (#38): candidates via
+/// the body FTS (or an instr scan for <3-char terms), verified in Rust so
+/// every term must appear in the extracted body. Path terms (`a/b`) are
+/// name-side semantics and never produce content hits.
+fn content_search(conn: &Connection, q: &ParsedQuery, now_ms: i64) -> Result<Vec<SearchHit>, String> {
+    if q.terms.is_empty() || q.terms.iter().any(|t| t.contains('/')) {
+        return Ok(Vec::new());
+    }
+    let folded: Vec<String> = q.terms.iter().map(|t| fold(t)).filter(|t| !t.is_empty()).collect();
+    if folded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let first = &folded[0];
+    let (mut sql, mut binds): (String, Vec<rusqlite::types::Value>) = if first.chars().count() >= 3 {
+        (
+            String::from(
+                "SELECT e.path,e.name,e.ext,e.is_dir,e.is_package,e.is_symlink,e.size,e.mtime_ms,e.depth,e.body_folded \
+                 FROM entries e JOIN body_fts f ON f.rowid = e.id WHERE body_fts MATCH ?1",
+            ),
+            vec![rusqlite::types::Value::Text(format!("\"{}\"", first.replace('"', "")))],
+        )
+    } else {
+        (
+            String::from(
+                "SELECT e.path,e.name,e.ext,e.is_dir,e.is_package,e.is_symlink,e.size,e.mtime_ms,e.depth,e.body_folded \
+                 FROM entries e WHERE instr(e.body_folded, ?1) > 0",
+            ),
+            vec![rusqlite::types::Value::Text(first.clone())],
+        )
+    };
+    if !q.include_hidden {
+        sql.push_str(" AND e.is_hidden = 0");
+    }
+    if !q.include_noise {
+        sql.push_str(" AND e.is_noise = 0");
+    }
+    sql.push_str(" AND e.is_dir = 0 AND e.body_folded <> '' LIMIT 2000");
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("Content search failed: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for r in rows.flatten() {
+        let (path, name, ext, is_dir, is_package, _sym, size, mtime_ms, depth, body) = r;
+        if !folded.iter().all(|t| body.contains(t.as_str())) {
+            continue;
+        }
+        if q.excludes.iter().any(|ex| body.contains(ex.as_str())) {
+            continue;
+        }
+        let snippet = body
+            .find(first.as_str())
+            .map(|pos| {
+                let start_char = body[..pos].chars().count().saturating_sub(60);
+                let text: String = body.chars().skip(start_char).take(160).collect();
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            });
+        let mut score: i64 = 400;
+        let age = now_ms - mtime_ms;
+        if age < 86_400_000 {
+            score += 12;
+        } else if age < 7 * 86_400_000 {
+            score += 8;
+        } else if age < 30 * 86_400_000 {
+            score += 4;
+        }
+        if is_package == 1 {
+            score += 10;
+        } else if is_dir == 1 {
+            score += 4;
+        }
+        score -= depth * 2 + (name.chars().count() as i64) / 6;
+        hits.push(SearchHit {
+            entry: Entry {
+                name,
+                path,
+                is_dir: is_dir == 1,
+                is_symlink: _sym == 1,
+                size: size.map(|v| v.max(0) as u64),
+                modified_ms: Some(mtime_ms as i128),
+                extension: if ext.is_empty() { None } else { Some(ext) },
+                created_ms: None,
+                child_count: None,
+                width: None,
+                height: None,
+            },
+            score,
+            snippet,
+        });
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.entry.path.cmp(&b.entry.path)));
+    Ok(hits)
 }
 
 /// Large Files finder (upstream sidebar entry = size>500MB search; shipped as
@@ -1240,7 +1774,12 @@ pub fn interpret_plain_english(raw: &str) -> Option<(String, Vec<String>)> {
         || explicit.max_size.is_some()
         || explicit.min_mtime.is_some()
         || explicit.scope_path.is_some()
-        || explicit.regex_raw.is_some();
+        || explicit.regex_raw.is_some()
+        || !explicit.cameras.is_empty()
+        || !explicit.sources.is_empty()
+        || explicit.min_width.is_some()
+        || explicit.min_height.is_some()
+        || explicit.min_duration_s.is_some();
     if has_explicit {
         return None;
     }
@@ -1248,6 +1787,39 @@ pub fn interpret_plain_english(raw: &str) -> Option<(String, Vec<String>)> {
     let mut chips: Vec<String> = Vec::new();
     let mut consumed = lower.clone();
 
+    // "videos longer than 10 minutes" → duration condition. Runs before the
+    // size regex so "than 10" is never misread as a byte size.
+    let re_duration = regex::Regex::new(
+        r"(?:longer|length over|duration over)\s+than\s+(\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?|hours?|hrs?)",
+    )
+    .ok();
+    if let Some(re) = &re_duration {
+        if let Some(caps) = re.captures(&consumed) {
+            let text = caps.get(0).unwrap().as_str().to_string();
+            let num = caps.get(1).unwrap().as_str();
+            let unit = caps.get(2).unwrap().as_str();
+            let mult = if unit.starts_with('m') { 60.0 } else if unit.starts_with('h') { 3600.0 } else { 1.0 };
+            if let Ok(v) = num.parse::<f64>() {
+                let secs = (v * mult) as i64;
+                parts.push(format!("duration:>{}s", secs));
+                chips.push(format!("Longer than {} min", secs / 60));
+            }
+            consumed = consumed.replace(&text, " ");
+        }
+    }
+    // "photos taken with iPhone" → camera condition (upstream Spotlight form).
+    let re_camera = regex::Regex::new(r"photos?\s+taken\s+with\s+([a-z0-9][a-z0-9 ._-]*)").ok();
+    if let Some(re) = &re_camera {
+        if let Some(caps) = re.captures(&consumed) {
+            let text = caps.get(0).unwrap().as_str().to_string();
+            let words: Vec<&str> = caps.get(1).unwrap().as_str().split_whitespace().collect();
+            if let Some(last) = words.last() {
+                parts.push(format!("camera:{}", last));
+                chips.push(format!("Camera {}", last));
+            }
+            consumed = consumed.replace(&text, " ");
+        }
+    }
     // kind words
     let kind_words: [(&str, &str, &str); 14] = [
         ("videos bigger", "video", "Movies"),
@@ -1347,6 +1919,11 @@ pub fn interpret_plain_english(raw: &str) -> Option<(String, Vec<String>)> {
 }
 
 pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, String> {
+    let conn = open_db()?;
+    search_in_conn(&conn, raw_query, limit)
+}
+
+fn search_in_conn(conn: &Connection, raw_query: &str, limit: usize) -> Result<SearchResult, String> {
     let mut effective = raw_query.to_string();
     let mut natural_chips: Vec<String> = Vec::new();
     if let Some((rewritten, chips)) = interpret_plain_english(raw_query) {
@@ -1355,7 +1932,6 @@ pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, Strin
     }
     let q = parse_query(&effective);
     let _ = &natural_chips;
-    let conn = open_db()?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1432,6 +2008,36 @@ pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, Strin
     if let Some(v) = q.max_mtime {
         sql.push_str(&format!(" AND mtime_ms < ?{}", binds.len() + 1));
         binds.push(rusqlite::types::Value::Integer(v));
+    }
+    // Spotlight-equivalent metadata conditions (#38). NULL metadata never
+    // matches a comparison, so unknown values cannot broaden a search.
+    for cam in &q.cameras {
+        sql.push_str(&format!(" AND instr(camera_folded, ?{}) > 0", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Text(cam.clone()));
+    }
+    if let Some(v) = q.min_width {
+        sql.push_str(&format!(" AND width_px >= ?{}", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Integer(v));
+    }
+    if let Some(v) = q.max_width {
+        sql.push_str(&format!(" AND width_px <= ?{}", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Integer(v));
+    }
+    if let Some(v) = q.min_height {
+        sql.push_str(&format!(" AND height_px >= ?{}", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Integer(v));
+    }
+    if let Some(v) = q.max_height {
+        sql.push_str(&format!(" AND height_px <= ?{}", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Integer(v));
+    }
+    if let Some(v) = q.min_duration_s {
+        sql.push_str(&format!(" AND duration_s >= ?{}", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Real(v));
+    }
+    if let Some(v) = q.max_duration_s {
+        sql.push_str(&format!(" AND duration_s <= ?{}", binds.len() + 1));
+        binds.push(rusqlite::types::Value::Real(v));
     }
 
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("Search failed: {e}"))?;
@@ -1586,12 +2192,22 @@ pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, Strin
             height: None,
         };
         let _ = (path_folded, parent_folded, kind);
-        scored.push(SearchHit { entry, score });
+        scored.push(SearchHit { entry, score, snippet: None });
     }
     scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.entry.path.cmp(&b.entry.path)));
+    // Content merge (#38): plain-word queries append "by content" hits after
+    // the name hits, de-duplicated by path (upstream merge order).
+    let mut content_added: i64 = 0;
+    if q.searches_content {
+        let name_paths: std::collections::HashSet<String> = scored.iter().map(|h| h.entry.path.clone()).collect();
+        let mut content_hits = content_search(conn, &q, now_ms)?;
+        content_hits.retain(|h| !name_paths.contains(&h.entry.path));
+        content_added = content_hits.len() as i64;
+        scored.extend(content_hits);
+    }
     scored.truncate(limit.max(1));
     Ok(SearchResult {
-        total: total_matched,
+        total: total_matched + content_added,
         hits: scored,
         chips: {
             let mut c = natural_chips.clone();
@@ -1599,6 +2215,9 @@ pub fn search_index(raw_query: &str, limit: usize) -> Result<SearchResult, Strin
                 if !c.contains(&chip) {
                     c.push(chip);
                 }
+            }
+            if content_added > 0 && !c.iter().any(|x| x == "Matches in text") {
+                c.push("Matches in text".into());
             }
             c
         },
@@ -1782,6 +2401,8 @@ fn scan_one_level(
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let is_package = is_dir && (ext == "app" || ext == "framework" || ext == "bundle");
         let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let row_size = if is_dir { None } else { Some(meta.len() as i64) };
+        let enrich = enrich_entry(&path, &ext, is_dir, is_symlink, hidden, is_noise, row_size);
         rows.push(IndexRow {
             path: path.to_string_lossy().into_owned(),
             name: name.clone(),
@@ -1794,10 +2415,16 @@ fn scan_one_level(
             is_symlink,
             is_hidden: hidden,
             is_noise,
-            size: if is_dir { None } else { Some(meta.len() as i64) },
+            size: row_size,
             mtime_ms,
             depth: depth + 1,
             parent_folded: fold(&dir.to_string_lossy().replace('\\', "/")),
+            body_folded: enrich.body_folded,
+            source_folded: enrich.source_folded,
+            camera_folded: enrich.camera_folded,
+            width_px: enrich.width_px,
+            height_px: enrich.height_px,
+            duration_s: enrich.duration_s,
         });
     }
 }
@@ -1925,6 +2552,185 @@ mod tests {
         assert_eq!(gone, 0);
         let size: i64 = conn.query_row("SELECT size FROM entries WHERE name = 'a.txt'", [], |r| r.get(0)).unwrap();
         assert_eq!(size, 15);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_query_parsing_and_content_gate() {
+        let q = parse_query("camera:iphone width:>1920 height:<=1080 duration:>10m");
+        assert_eq!(q.cameras, vec!["iphone".to_string()]);
+        assert_eq!(q.min_width, Some(1921));
+        assert_eq!(q.max_height, Some(1080));
+        assert_eq!(q.min_duration_s, Some(600.0));
+        assert!(!q.searches_content);
+        assert!(parse_query("fox hunting").searches_content);
+        assert!(!parse_query(".fox").searches_content, "leading dot is name-only");
+        assert!(!parse_query("fox kind:text").searches_content, "explicit filter is name-only");
+        assert!(!parse_query("fox regex:f.x").searches_content);
+        let (lo, hi) = parse_dimension_bound("800");
+        assert_eq!((lo, hi), (Some(800), Some(800)));
+        let (lo, hi) = parse_duration_bound("90s");
+        assert_eq!((lo, hi), (Some(90.0), Some(90.0)));
+    }
+
+    #[test]
+    fn header_parsers_on_synthetic_bytes() {
+        // PNG 1920x1080
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(image_dimensions("png", &png), Some((1920, 1080)));
+        // GIF 320x200
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&200u16.to_le_bytes());
+        assert_eq!(image_dimensions("gif", &gif), Some((320, 200)));
+        // BMP 640x480 (top-down negative height)
+        let mut bmp = vec![0u8; 26];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[18..22].copy_from_slice(&640i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-480i32).to_le_bytes());
+        assert_eq!(image_dimensions("bmp", &bmp), Some((640, 480)));
+        // WebP VP8X 800x600 (stored minus one)
+        let mut webp = vec![0u8; 30];
+        webp[0..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        webp[24] = (799i64 & 0xFF) as u8;
+        webp[25] = ((799i64 >> 8) & 0xFF) as u8;
+        webp[27] = (599i64 & 0xFF) as u8;
+        webp[28] = ((599i64 >> 8) & 0xFF) as u8;
+        assert_eq!(image_dimensions("webp", &webp), Some((800, 600)));
+        // JPEG SOF0 1024x768
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8]);
+        jpg.extend_from_slice(&768u16.to_be_bytes());
+        jpg.extend_from_slice(&1024u16.to_be_bytes());
+        jpg.extend_from_slice(&[0; 8]);
+        assert_eq!(image_dimensions("jpg", &jpg), Some((1024, 768)));
+        assert_eq!(image_dimensions("png", b"junk"), None);
+        // MP4 mvhd v0: timescale 600, duration 6000 -> 10s
+        let mut mp4 = vec![0u8; 64];
+        mp4[8..12].copy_from_slice(b"mvhd");
+        mp4[16] = 0; // version 0
+        mp4[24..28].copy_from_slice(&600u32.to_be_bytes());
+        mp4[28..32].copy_from_slice(&6000u32.to_be_bytes());
+        assert_eq!(mp4_duration_s(&mp4), Some(10.0));
+        // MP3 ID3v2 TLEN 1500ms -> 1.5s (frame payload: encoding 3 + "1500")
+        let mut frame = b"TLEN".to_vec();
+        frame.extend_from_slice(&5u32.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.push(3);
+        frame.extend_from_slice(b"1500");
+        let mut mp3 = b"ID3".to_vec();
+        mp3.extend_from_slice(&[3, 0, 0]);
+        let sz = frame.len();
+        mp3.push(((sz >> 21) & 0x7F) as u8);
+        mp3.push(((sz >> 14) & 0x7F) as u8);
+        mp3.push(((sz >> 7) & 0x7F) as u8);
+        mp3.push((sz & 0x7F) as u8);
+        mp3.extend_from_slice(&frame);
+        assert_eq!(mp3_duration_s(&mp3), Some(1.5));
+        assert_eq!(mp3_duration_s(b"no id3 here"), None);
+    }
+
+    #[test]
+    fn body_extraction_rejects_binary() {
+        assert!(extract_body_folded(b"hello\x00world").is_none());
+        let body = extract_body_folded("Café NOTES\nsecond line".as_bytes()).unwrap();
+        assert!(body.contains("cafe notes"), "{}", body);
+        assert!(extract_body_folded(&[0x7F; 100]).is_none(), "all-controls sample is binary");
+    }
+
+    fn minimal_jpeg_with_exif_camera() -> Vec<u8> {
+        // TIFF (little-endian) IFD0 with Make="Apple", Model="iPhone 15".
+        let make = b"Apple\0";
+        let model = b"iPhone 15\0";
+        let mut tiff: Vec<u8> = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        let string_base = 8 + 2 + 24 + 4;
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&(string_base as u32).to_le_bytes());
+        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(model.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&((string_base + make.len()) as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(make);
+        tiff.extend_from_slice(model);
+        let mut seg = b"Exif\0\0".to_vec();
+        seg.extend_from_slice(&tiff);
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpg.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&seg);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        jpg
+    }
+
+    #[test]
+    fn content_and_metadata_search_end_to_end() {
+        let root = std::env::temp_dir().join(format!("superfiles-content-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "the quick brown fox jumps over").unwrap();
+        std::fs::write(root.join("fox-notes.txt"), "plain body without the animal").unwrap();
+        // PNG header 1920x1080 only (dimensions parser needs no pixel data).
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        png.extend_from_slice(&[0u8; 16]);
+        std::fs::write(root.join("photo.png"), &png).unwrap();
+        std::fs::write(root.join("cam.jpg"), minimal_jpeg_with_exif_camera()).unwrap();
+        // MP4 with mvhd: 10 seconds.
+        let mut mp4 = vec![0u8; 64];
+        mp4[8..12].copy_from_slice(b"mvhd");
+        mp4[24..28].copy_from_slice(&600u32.to_be_bytes());
+        mp4[28..32].copy_from_slice(&6000u32.to_be_bytes());
+        std::fs::write(root.join("clip.mp4"), &mp4).unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let rows = collect_rows_for_roots(&roots, &[]);
+        reconcile_conn(&mut conn, &rows).unwrap();
+
+        // Plain word: name hit first, then the content-only hit with snippet.
+        let res = search_in_conn(&conn, "fox", 50).unwrap();
+        let names: Vec<&str> = res.hits.iter().map(|h| h.entry.name.as_str()).collect();
+        assert_eq!(names, vec!["fox-notes.txt", "notes.txt"], "hits={:?} chips={:?}", names, res.chips);
+        assert_eq!(res.total, 2);
+        let content_hit = &res.hits[1];
+        assert!(content_hit.snippet.as_deref().unwrap_or("").contains("fox"), "snippet={:?}", content_hit.snippet);
+        assert!(res.chips.iter().any(|c| c == "Matches in text"), "{:?}", res.chips);
+
+        // Metadata terms narrow to exactly the matching files.
+        let res = search_in_conn(&conn, "width:>1000", 50).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].entry.name, "photo.png");
+        let res = search_in_conn(&conn, "camera:iphone", 50).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].entry.name, "cam.jpg");
+        let res = search_in_conn(&conn, "duration:>5s", 50).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].entry.name, "clip.mp4");
+        let res = search_in_conn(&conn, "duration:>5m", 50).unwrap();
+        assert_eq!(res.hits.len(), 0);
+
+        // Plain-English metadata forms.
+        let (rewritten, _) = interpret_plain_english("photos taken with iPhone").unwrap();
+        assert!(rewritten.contains("camera:iphone"), "{}", rewritten);
+        let (rewritten, _) = interpret_plain_english("videos longer than 10 minutes").unwrap();
+        assert!(rewritten.contains("duration:>600s"), "{}", rewritten);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
