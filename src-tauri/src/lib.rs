@@ -21,6 +21,7 @@ pub mod exif;
 pub mod book_preview;
 pub mod bplist;
 pub mod cert_preview;
+pub mod compare;
 pub mod design_preview;
 pub mod download_source;
 pub mod font_preview;
@@ -863,6 +864,23 @@ async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify
 }
 
 #[tauri::command]
+async fn compare_folders(left: String, right: String, contents: bool, include_hidden: bool) -> Result<compare::CompareResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        compare::compare(Path::new(&left), Path::new(&right), contents, include_hidden)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn execute_sync(plan: transfer::SyncPlan, verify: Option<bool>) -> Result<String, String> {
+    let verify = verify.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || transfer::execute_sync_plan(&plan, verify))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn enqueue_transfer(sources: Vec<String>, dest_dir: String, mode: String, verify: Option<bool>) -> Result<transfer::JobInfo, String> {
     // Upstream default: Verify copies OFF (Prefs.verifyCopies absent = false).
     let verify = verify.unwrap_or(false);
@@ -1143,6 +1161,8 @@ pub fn run() {
             decide_transfer_job,
             reorder_transfer_job,
             conflict_diff,
+            compare_folders,
+            execute_sync,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,

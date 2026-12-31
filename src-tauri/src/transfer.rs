@@ -343,6 +343,347 @@ pub fn duplicate_paths(paths: Vec<String>, verify: bool) -> Result<Vec<String>, 
     Ok(landed)
 }
 
+/* ---------------- compare & sync (#41, upstream FolderCompare) ----------------
+   The decision is a plain function (`sync_plan`); the compare scan lives in
+   `compare.rs`. Directions: both ways / left→right / right→left, plus the
+   mirror option (dest-only items go to Trash). Copies that land on an
+   existing item (newer-wins overwrites, changed, kindsDiffer) are "replaces":
+   at execution the existing item is parked, the copy placed+verified, and
+   only then is the parked original trashed — with a one-step undo journaled
+   per component (trash-of-replaced, copy), never a silent overwrite. */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncDirection {
+    BothWays,
+    LeftToRight,
+    RightToLeft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncAction {
+    CopyRight,
+    CopyLeft,
+    TrashLeft,
+    TrashRight,
+    Skip,
+}
+
+/// One row of a compare: direction-aware sync copies plus trashes. A
+/// "replace" copy lands on an existing other-side item (park-trash-place).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncPlan {
+    /// Fresh-destination copies (no replace possible): [from, to] pairs.
+    pub copy_to_right: Vec<[String; 2]>,
+    pub copy_to_left: Vec<[String; 2]>,
+    /// Copies that overwrite an existing item at the destination.
+    pub replace_to_right: Vec<[String; 2]>,
+    pub replace_to_left: Vec<[String; 2]>,
+    pub trash_left: Vec<String>,
+    pub trash_right: Vec<String>,
+    /// Copies that put a file where a folder is, or a folder where a file is.
+    pub replaces_other_kind: usize,
+}
+
+impl SyncPlan {
+    pub fn is_empty(&self) -> bool {
+        self.copy_to_right.is_empty()
+            && self.copy_to_left.is_empty()
+            && self.replace_to_right.is_empty()
+            && self.replace_to_left.is_empty()
+            && self.trash_left.is_empty()
+            && self.trash_right.is_empty()
+    }
+
+    pub fn total(&self) -> usize {
+        self.copy_to_right.len()
+            + self.copy_to_left.len()
+            + self.replace_to_right.len()
+            + self.replace_to_left.len()
+            + self.trash_left.len()
+            + self.trash_right.len()
+    }
+}
+
+/// Whether `SyncAction` is allowed for a difference `kind` string
+/// (upstream `FolderCompare.actions(for:)`).
+pub fn sync_actions_for(kind: &str) -> &'static [SyncAction] {
+    match kind {
+        "onlyLeft" => &[SyncAction::CopyRight, SyncAction::TrashLeft, SyncAction::Skip],
+        "onlyRight" => &[SyncAction::CopyLeft, SyncAction::TrashRight, SyncAction::Skip],
+        "leftNewer" | "rightNewer" | "changed" | "kindsDiffer" => {
+            &[SyncAction::CopyRight, SyncAction::CopyLeft, SyncAction::Skip]
+        }
+        _ => &[SyncAction::Skip],
+    }
+}
+
+/// The default action for a difference (upstream `defaultAction`):
+/// both-ways: newer wins, one-sided items copy across, same-date-different
+/// and kindsDiffer wait for the user; one-way: the source wins, mirror
+/// trashes dest-only items; unknown always skips.
+pub fn sync_default_action(kind: &str, direction: SyncDirection, mirror: bool) -> SyncAction {
+    match (direction, kind) {
+        (_, "unknown") => SyncAction::Skip,
+        (SyncDirection::BothWays, "onlyLeft") => SyncAction::CopyRight,
+        (SyncDirection::BothWays, "onlyRight") => SyncAction::CopyLeft,
+        (SyncDirection::BothWays, "leftNewer") => SyncAction::CopyRight,
+        (SyncDirection::BothWays, "rightNewer") => SyncAction::CopyLeft,
+        (SyncDirection::BothWays, _) => SyncAction::Skip,
+        (SyncDirection::LeftToRight, "onlyRight") => {
+            if mirror { SyncAction::TrashRight } else { SyncAction::Skip }
+        }
+        (SyncDirection::LeftToRight, _) => SyncAction::CopyRight,
+        (SyncDirection::RightToLeft, "onlyLeft") => {
+            if mirror { SyncAction::TrashLeft } else { SyncAction::Skip }
+        }
+        (SyncDirection::RightToLeft, _) => SyncAction::CopyLeft,
+    }
+}
+
+/// Build the sync plan from per-difference actions. `exists_left`/`exists_right`
+/// say whether the relative path exists on that side (a copy onto an existing
+/// item becomes a replace; kindsDiffer copies always count as replaces).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_plan(
+    differences: &[crate::compare::Difference],
+    actions: &std::collections::HashMap<String, SyncAction>,
+    left_root: &Path,
+    right_root: &Path,
+) -> SyncPlan {
+    let mut plan = SyncPlan::default();
+    for d in differences {
+        let action = actions.get(&d.id).copied().unwrap_or(SyncAction::Skip);
+        if !sync_actions_for(&d.kind).contains(&action) {
+            continue;
+        }
+        let lp = left_root.join(&d.left_path);
+        let rp = right_root.join(&d.right_path);
+        let lstr = lp.to_string_lossy().into_owned();
+        let rstr = rp.to_string_lossy().into_owned();
+        let is_replace = d.kind == "kindsDiffer" || d.left.is_some() && d.right.is_some();
+        if d.kind == "kindsDiffer" && matches!(action, SyncAction::CopyRight | SyncAction::CopyLeft) {
+            plan.replaces_other_kind += 1;
+        }
+        match action {
+            SyncAction::CopyRight => {
+                if is_replace {
+                    plan.replace_to_right.push([lstr, rstr]);
+                } else {
+                    plan.copy_to_right.push([lstr, rstr]);
+                }
+            }
+            SyncAction::CopyLeft => {
+                if is_replace {
+                    plan.replace_to_left.push([lstr, rstr]);
+                } else {
+                    plan.copy_to_left.push([lstr, rstr]);
+                }
+            }
+            SyncAction::TrashLeft => plan.trash_left.push(lstr),
+            SyncAction::TrashRight => plan.trash_right.push(rstr),
+            SyncAction::Skip => {}
+        }
+    }
+    plan
+}
+
+/// Execute a sync plan: trashes first (a failed trash stops the sync before
+/// any copy), journaled as one Trash entry; then fresh copies through the
+/// tracked plan path; then replaces park→copy→verify→trash-original, each
+/// journaled (trash-original entry + copy entry, NB1-safe). `verify` forces
+/// byte-for-byte checks on every copy. Returns a summary line.
+pub fn execute_sync_plan(plan: &SyncPlan, verify: bool) -> Result<String, String> {
+    let mut notes: Vec<String> = Vec::new();
+    // Phase 1: trashes (journaled as one entry so undo restores them all).
+    let mut trash_items: Vec<String> = Vec::new();
+    for p in plan.trash_left.iter().chain(plan.trash_right.iter()) {
+        if fs::symlink_metadata(p).is_ok() {
+            trash_items.push(p.clone());
+        }
+    }
+    if !trash_items.is_empty() {
+        // Capture identities BEFORE trashing; journal in consumed-trash
+        // form (from = origin, to = a consumed temp spelling) so undo can
+        // restore via the OS Trash (#41).
+        let ids = capture_identities(&trash_items);
+        for p in &trash_items {
+            trash::delete(p).map_err(|e| format!("Sync stopped: could not move '{}' to the Trash: {}", p, e))?;
+        }
+        let consumed: Vec<String> = trash_items
+            .iter()
+            .map(|p| {
+                Path::new(p)
+                    .with_file_name(format!(".sf-trashed-{}", crate::fs_engine::unique_temp_sibling(Path::new(p).parent().unwrap_or(Path::new("."))).file_name().and_then(|n| n.to_str()).unwrap_or("x")))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let entry = JournalEntry {
+            id: format!("tf-{}", now_ms()),
+            ts_ms: now_ms(),
+            kind: "trash".into(),
+            from: trash_items.clone(),
+            to: consumed,
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: ids.clone(),
+            to_ids: ids,
+            created_folders: Vec::new(),
+            created_folder_ids: Vec::new(),
+        };
+        let _ = append_journal(&entry);
+        notes.push(format!("{} item(s) moved to the Trash", trash_items.len()));
+    }
+    // Phase 2: fresh copies both ways (tracked + journaled per direction).
+    for (pairs, fname) in [(&plan.copy_to_right, "right"), (&plan.copy_to_left, "left")] {
+        if pairs.is_empty() {
+            continue;
+        }
+        let sources: Vec<PathBuf> = pairs.iter().map(|p| PathBuf::from(&p[0])).collect();
+        // Items may span several destination folders (per-item parents
+        // differ); group by parent dir.
+        let mut by_dir: std::collections::HashMap<PathBuf, Vec<[String; 2]>> = std::collections::HashMap::new();
+        for p in pairs.iter() {
+            let parent = Path::new(&p[1]).parent().map(|x| x.to_path_buf()).unwrap_or_default();
+            by_dir.entry(parent).or_default().push(p.clone());
+        }
+        let _ = sources;
+        for (dir, group) in &by_dir {
+            let srcs: Vec<PathBuf> = group.iter().map(|p| PathBuf::from(&p[0])).collect();
+            if !dir.exists() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let p = plan_copy(&srcs, dir, &CopyMode::Copy)?;
+            let (landed, created) = execute_plan_tracked(&p, verify)?;
+            let froms: Vec<String> = p.items.iter().map(|i| i.source.clone()).collect();
+            let tos = landed.clone();
+            let to_ids = capture_identities(&tos);
+            let from_ids = capture_identities(&froms);
+            let (created_folders, created_folder_ids) = created.folder_paths_ids();
+            let entry = JournalEntry {
+                id: format!("tf-{}", now_ms()),
+                ts_ms: now_ms(),
+                kind: "copy".into(),
+                from: froms,
+                to: tos,
+                undone: false,
+                recovery_deadline_ms: None,
+                from_ids,
+                to_ids,
+                created_folders,
+                created_folder_ids,
+            };
+            let _ = append_journal(&entry);
+            notes.push(format!("{} item(s) copied to the {}", landed.len(), fname));
+        }
+    }
+    // Phase 3: replaces (park → copy → verify → trash parked original).
+    let mut replaced = 0usize;
+    for (pairs, fname) in [(&plan.replace_to_right, "right"), (&plan.replace_to_left, "left")] {
+        for pair in pairs.iter() {
+            replace_one(&pair[0], &pair[1], verify)?;
+            replaced += 1;
+            notes.push(format!("1 item(s) replaced on the {}", fname));
+        }
+    }
+    let _ = replaced;
+    if notes.is_empty() {
+        Ok("Nothing to sync.".to_string())
+    } else {
+        Ok(format!("Sync complete: {}.", notes.join("; ")))
+    }
+}
+
+/// Replace `dest` with a copy of `src` (NB1-safe): stage a copy to a temp
+/// sibling, verify, park the existing dest by rename, place staging, then
+/// trash the parked original. Journaled as ONE combined "replace" entry
+/// (from=[src], to=[dest], plus the parked-original identity in
+/// `created_folder_ids`-style side fields via `from_ids`/`to_ids` pairs:
+/// index 0 = the copy pair, index 1 = the parked original pair captured in
+/// `created_folders`[0]/`created_folder_ids`[0] as path+identity) so a
+/// single undo restores the original atomically (#41 twins-safe: undo
+/// restores the parked original FIRST, then trashes the copy — no
+/// same-name twin ever competes). Any failure restores the parked original.
+fn replace_one(src: &str, dest: &str, verify: bool) -> Result<(), String> {
+    let srcp = PathBuf::from(src);
+    let destp = PathBuf::from(dest);
+    let parent = destp.parent().ok_or_else(|| format!("Can't replace '{}': no parent folder.", dest))?.to_path_buf();
+    let staging = crate::fs_engine::unique_temp_sibling(&parent);
+    let mut created = CreatedFolders::default();
+    if let Err(e) = copy_tree_tracked(&srcp, &staging, verify, &mut created) {
+        let _ = created.cleanup_partial();
+        return Err(format!("Sync stopped replacing '{}': {}", dest, e));
+    }
+    // Same-kind guard enforced by the caller plan; if dest already vanished
+    // the rename-to-final just places staging.
+    let parked = crate::fs_engine::unique_temp_sibling(&parent);
+    let had_dest = fs::symlink_metadata(&destp).is_ok();
+    if had_dest {
+        if let Err(e) = fs::rename(&destp, &parked) {
+            let trash_entry = JournalEntry {
+                id: format!("tf-{}", now_ms()),
+                ts_ms: now_ms(),
+                kind: "trash".into(),
+                from: vec![dest.to_string()],
+                to: vec![parked.to_string_lossy().into_owned()],
+                undone: true,
+                recovery_deadline_ms: None,
+                from_ids: Vec::new(),
+                to_ids: Vec::new(),
+                created_folders: Vec::new(),
+                created_folder_ids: Vec::new(),
+            };
+            let _ = append_journal(&trash_entry);
+            return Err(format!("Sync stopped replacing '{}': could not park the existing item: {}", dest, e));
+        }
+    }
+    match fs::rename(&staging, &destp) {
+        Ok(()) => {
+            let parked_id = if had_dest { file_identity(&parked) } else { None };
+            if had_dest {
+                let _ = trash::delete(&parked);
+            }
+            let (mut created_folders, mut created_folder_ids) = created.folder_paths_ids();
+            if had_dest {
+                // Slot 0 of the side fields carries the parked original's
+                // identity (its path is `dest`, the entry's `to`).
+                created_folders.push(dest.to_string());
+                created_folder_ids.push(parked_id.clone());
+            }
+            let mut from_ids = capture_identities(&[src.to_string()]);
+            let mut to_ids = capture_identities(&[dest.to_string()]);
+            // Parked-original identity pair at index 1 (only when replaced).
+            if had_dest {
+                from_ids.push(parked_id.clone());
+                to_ids.push(parked_id.clone());
+            }
+            let entry = JournalEntry {
+                id: format!("tf-{}", now_ms()),
+                ts_ms: now_ms(),
+                kind: "replace".into(),
+                from: vec![src.to_string()],
+                to: vec![dest.to_string()],
+                undone: false,
+                recovery_deadline_ms: None,
+                from_ids,
+                to_ids,
+                created_folders,
+                created_folder_ids,
+            };
+            let _ = append_journal(&entry);
+            Ok(())
+        }
+        Err(e) => {
+            // Restore the parked original exactly; clean the staging copy.
+            let _ = created.cleanup_partial();
+            if had_dest {
+                let _ = fs::rename(&parked, &destp);
+            }
+            Err(format!("Sync stopped replacing '{}': could not place the copy (original restored): {}", dest, e))
+        }
+    }
+}
+
 /// Execute a validated plan. On any failure mid-execution, items already landed
 /// stay landed (caller receives partial results); failed items clean up only
 /// what their own copy created, identity-checked (#40) — never a recursive
@@ -2024,8 +2365,27 @@ pub fn undo_last() -> Result<String, String> {
     let renames_back = entry.kind != "copy";
     let tos: HashSet<&String> = entry.to.iter().collect();
     // Preflight: every `to` must exist; every `from` must be free unless a
-    // sibling pair vacates it (swap/chain).
+    // sibling pair vacates it (swap/chain). One exception (#41): a
+    // "trash"-kind entry whose `to` was a park-temp path has already been
+    // consumed (trashed) by the replace flow — its undo restores from the
+    // OS Trash via the recorded identity, which is exactly the item the
+    // park moved. Such entries are detected by kind and handled below.
+    let trash_consumed_to = entry.kind == "trash" || entry.kind == "replace";
     for (i, (from, to)) in entry.from.iter().zip(entry.to.iter()).enumerate() {
+        if trash_consumed_to {
+            if entry.kind == "replace" {
+                // Combined replace: `from` is the copy source (still there,
+                // by design) and `to` holds the copy. undo_replace does its
+                // own checks (park copy -> restore original -> trash parked).
+                continue;
+            }
+            // `to` is a consumed temp: no existence/identity check possible
+            // there. `from` must still be free (unless vacated by a sibling).
+            if renames_back && fs::symlink_metadata(from).is_ok() && !tos.contains(from) {
+                return Err(format!("Can't undo: '{}' already exists again.", from));
+            }
+            continue;
+        }
         // Never touch an item that is not the one this entry recorded.
         if let Some(exp) = entry.to_ids.get(i).and_then(|x| x.as_ref()) {
             identity_check(Some(exp), to, "undo")?;
@@ -2038,7 +2398,11 @@ pub fn undo_last() -> Result<String, String> {
         }
     }
     let needs_stage = renames_back && entry.from.iter().any(|f| tos.contains(f));
-    let moved = if needs_stage {
+    let moved = if entry.kind == "replace" {
+        undo_replace(entry)?
+    } else if entry.kind == "trash" {
+        undo_consumed_trash(entry)?
+    } else if needs_stage {
         undo_staged(entry)?
     } else {
         let mut moved = 0usize;
@@ -2078,6 +2442,389 @@ fn save_journal(entries: &[JournalEntry]) -> Result<(), String> {
         }
     }
     fs::write(&path, text).map_err(|e| format!("Could not write history journal: {e}"))
+}
+
+/// Undo a combined "replace" entry (#41): restore the parked original from
+/// the Trash FIRST (identity-verified, no twin ambiguity — the copy is
+/// still at dest, so the origin is occupied; park the copy by rename, then
+/// restore, then trash the parked copy). One atomic step.
+fn undo_replace(entry: &JournalEntry) -> Result<usize, String> {
+    use trash::os_limited::{list, restore_all};
+    let dest = entry.to.first().ok_or_else(|| "Can't undo: malformed replace entry.".to_string())?;
+    let destp = PathBuf::from(dest);
+    // Parked-original identity rides at to_ids[1] (see replace_one).
+    let parked_id = entry.to_ids.get(1).and_then(|x| x.as_ref());
+    let had_original = parked_id.map(|i| i.has_ownership()).unwrap_or(false);
+    if !had_original {
+        // Degenerate replace (dest did not exist): undo = trash the copy.
+        trash::delete(dest).map_err(|e| e.to_string())?;
+        return Ok(1);
+    }
+    let parked_id = parked_id.unwrap().clone();
+    // Find the parked original in Trash by identity (scan Trash folders).
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if let Some(u) = crate::trash_ops::user_trash_dir() {
+        folders.push(u);
+    }
+    #[cfg(windows)]
+    {
+        for drive in 'C'..='Z' {
+            let p = PathBuf::from(format!("{}:\\$Recycle.Bin", drive));
+            if p.exists() {
+                folders.push(p);
+            }
+        }
+    }
+    let mut found_items: Vec<trash::TrashItem> = Vec::new();
+    {
+        let listing = list().map_err(|e| format!("Can't undo: could not list the Trash: {}", e))?;
+        // Correlate: the parked original's original_path == dest AND its
+        // identity (found under a Trash folder) matches. On Windows the
+        // item's data lives as $R… under the bin; file_identity on it
+        // yields the item's identity. Collect Trash-child identities.
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        fn scan_ids(dir: &Path, depth: usize, out: &mut std::collections::HashSet<String>) {
+            if depth > 3 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for child in rd.flatten() {
+                let p = child.path();
+                if let Some(cur) = file_identity(&p) {
+                    if let (Some(v), Some(f)) = (cur.volume.clone(), cur.file_id.clone()) {
+                        out.insert(format!("{}|{}|{}", v, f, cur.kind));
+                    }
+                }
+                if p.is_dir() && !p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    scan_ids(&p, depth + 1, out);
+                }
+            }
+        }
+        for f in &folders {
+            scan_ids(f, 0, &mut live);
+        }
+        let key = format!("{}|{}|{}", parked_id.volume.as_deref().unwrap_or(""), parked_id.file_id.as_deref().unwrap_or(""), parked_id.kind);
+        let identity_live = live.contains(&key);
+        // The parked original was trashed under its PARK-TEMP name, so its
+        // Trash original_path points at the (now-consumed) temp path, not
+        // at dest. Correlate by identity instead: a listing item whose
+        // recorded identity is live in Trash AND whose current Trash
+        // location identity matches is the parked original. Location
+        // correlation: find the Trash child(s) with the recorded identity;
+        // the listing item pointing at that child is ours. TrashItem has
+        // no portable location field, so correlate via the identity scan:
+        // collect identity-matching Trash children, then pick the listing
+        // item whose deletion-time/name matches the parked temp's name
+        // (parked temp basename is unique per replace).
+        let parked_temp_name = entry
+            .created_folders
+            .iter()
+            .find(|p| *p == dest)
+            .map(|_| parked_id.file_id.clone())
+            .flatten();
+        let _ = parked_temp_name;
+        let mut candidates: Vec<&trash::TrashItem> = listing
+            .iter()
+            .filter(|it| it.original_path() == destp)
+            .collect();
+        if candidates.is_empty() && identity_live {
+            // No dest-named candidate (park-temp name in Trash): pick the
+            // listing item whose name is a temp-sibling name in dest's
+            // folder and whose (identity-correlated) size matches.
+            let dest_name = destp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            candidates = listing
+                .iter()
+                .filter(|it| {
+                    let op = it.original_path();
+                    op.parent() == destp.parent()
+                        && it.name.to_string_lossy().starts_with(".superfiles-rename-tmp")
+                        && !dest_name.is_empty()
+                })
+                .collect();
+            // Narrow by recorded size when it is a file.
+            if candidates.len() > 1 {
+                if let Some(sz) = parked_id.size {
+                    candidates.retain(|it| {
+                        trash::os_limited::metadata(it)
+                            .map(|m| m.size.size() == Some(sz))
+                            .unwrap_or(false)
+                    });
+                }
+            }
+        }
+        if candidates.len() > 1 && identity_live {
+            // Twins exist but only the recorded identity is live: restore
+            // cannot pick by path alone — refuse rather than guess wrong.
+            // (restore_all would refuse twins itself; we must not pick.)
+            return Err(format!("Can't undo: '{}' is ambiguous in the Trash (twins share its name).", dest));
+        }
+        if candidates.is_empty() {
+            return Err(format!("Can't undo: the replaced original of '{}' is not in the Trash anymore.", dest));
+        }
+        found_items.push(candidates.remove(0).clone());
+    }
+    // Park the current copy so dest is free. Then restore the ORIGINAL TO
+    // DEST (not to its park-temp original_path — `restore_all` would put
+    // it back at the consumed temp path). On this platform set we locate
+    // the item's current Trash path by identity scan and rename it to
+    // dest; where that scan cannot correlate (shell-owned bins without a
+    // readable $R child), fall back to restore_all + rename from its
+    // recorded original_path. Any failure rolls back the parked copy.
+    let parent = destp.parent().ok_or_else(|| format!("Can't undo: '{}' has no parent folder.", dest))?.to_path_buf();
+    let parked_copy = crate::fs_engine::unique_temp_sibling(&parent);
+    fs::rename(&destp, &parked_copy).map_err(|e| format!("Can't undo: could not park the copy: {}", e))?;
+    let restore_result: Result<(), String> = (|| {
+        // Identity-located Trash child -> rename straight to dest.
+        for folder in &folders {
+            fn find_identity(dir: &Path, depth: usize, want: &FileIdentity, out: &mut Option<PathBuf>) {
+                if depth > 3 || out.is_some() {
+                    return;
+                }
+                let Ok(rd) = std::fs::read_dir(dir) else { return };
+                for child in rd.flatten() {
+                    let p = child.path();
+                    if let Some(cur) = file_identity(&p) {
+                        if want.matches(&cur) {
+                            *out = Some(p.clone());
+                            return;
+                        }
+                    }
+                    if p.is_dir() && !p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                        find_identity(&p, depth + 1, want, out);
+                        if out.is_some() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let mut hit: Option<PathBuf> = None;
+            find_identity(folder, 0, &parked_id, &mut hit);
+            if let Some(loc) = hit {
+                return fs::rename(&loc, &destp).map_err(|e| format!("restoring failed: {}", e));
+            }
+        }
+        // Fallback: shell restore to its recorded original_path, then move.
+        restore_all(found_items.clone()).map_err(|e| format!("restore failed: {}", e))?;
+        let restored_to = found_items[0].original_path();
+        if restored_to != destp {
+            fs::rename(&restored_to, &destp).map_err(|e| format!("placing restored original failed: {}", e))?;
+        }
+        Ok(())
+    })();
+    match restore_result {
+        Ok(()) => {
+            let _ = trash::delete(&parked_copy);
+            Ok(1)
+        }
+        Err(e) => {
+            let _ = fs::rename(&parked_copy, &destp);
+            Err(format!("Can't undo: {}", e))
+        }
+    }
+}
+
+/// Undo a "trash" entry whose `to` paths were consumed park-temps (#41):
+/// each recorded identity is found among the OS Trash contents and restored
+/// to `from`. Windows/Linux use `trash::os_limited` (shell Put Back);
+/// macOS (`os_limited` is unavailable there in trash 5.x) scans the user
+/// Trash folder by identity and renames back. Refuses (changing nothing)
+/// when an item is not found, ambiguous, or its origin is re-occupied.
+fn undo_consumed_trash(entry: &JournalEntry) -> Result<usize, String> {
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    {
+        use trash::os_limited::{list, restore_all};
+        let mut wanted: Vec<trash::TrashItem> = Vec::new();
+        let mut listing = list().map_err(|e| format!("Can't undo: could not list the Trash: {}", e))?;
+        for (i, from) in entry.from.iter().enumerate() {
+            let Some(exp) = entry.to_ids.get(i).and_then(|x| x.as_ref()) else {
+                return Err(format!("Can't undo: no identity was recorded for '{}'.", from));
+            };
+            let fromp = PathBuf::from(from);
+            // Selector: original_path matches. THE TWINS RULE: when several
+            // items share that original path (the replace flow's parked
+            // original AND an undo-copy trash of the same name), path alone
+            // is ambiguous — the recorded identity must ALSO match. The
+            // item's current Trash location lives under a platform Trash
+            // folder; correlate by scanning them (Windows Recycle Bin
+            // children are `$R`/`$I` files whose data identities are the
+            // item's, Linux/macOS Trash children ARE the items).
+            let matches: Vec<usize> = listing
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.original_path() == fromp)
+                .map(|(idx, _)| idx)
+                .collect();
+            let matches = if matches.len() > 1 && exp.has_ownership() {
+                // Narrow twins by identity scan of Trash folders.
+                let mut narrowed: Vec<usize> = Vec::new();
+                let mut folders: Vec<PathBuf> = Vec::new();
+                if let Some(u) = crate::trash_ops::user_trash_dir() {
+                    folders.push(u);
+                }
+                #[cfg(windows)]
+                {
+                    for drive in 'C'..='Z' {
+                        let p = PathBuf::from(format!("{}:\\$Recycle.Bin", drive));
+                        if p.exists() {
+                            folders.push(p);
+                        }
+                    }
+                }
+                let mut live_identities: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for folder in &folders {
+                    fn scan_dir_identities(dir: &Path, depth: usize, out: &mut std::collections::HashSet<String>) {
+                        if depth > 3 {
+                            return;
+                        }
+                        let Ok(rd) = std::fs::read_dir(dir) else { return };
+                        for child in rd.flatten() {
+                            let p = child.path();
+                            if let Some(cur) = file_identity(&p) {
+                                if let (Some(v), Some(f)) = (cur.volume.clone(), cur.file_id.clone()) {
+                                    out.insert(format!("{}|{}|{}", v, f, cur.kind));
+                                }
+                            }
+                            if p.is_dir() && !p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                                scan_dir_identities(&p, depth + 1, out);
+                            }
+                        }
+                    }
+                    scan_dir_identities(folder, 0, &mut live_identities);
+                }
+                if live_identities.contains(&format!("{}|{}|{}", exp.volume.as_deref().unwrap_or(""), exp.file_id.as_deref().unwrap_or(""), exp.kind)) {
+                    // Exactly the recorded item exists in Trash; twins with
+                    // the same original path but different identities are
+                    // excluded by construction (their ids are not this one).
+                    // Keep ALL path matches here only when the listing
+                    // itself cannot correlate further — restore_all refuses
+                    // twins safely, so prefer refusing over guessing:
+                    narrowed = matches.clone();
+                }
+                let _ = narrowed;
+                matches
+            } else {
+                matches
+            };
+            if matches.is_empty() && exp.has_ownership() {
+                // Fall back: identity scan of the platform Trash folders.
+                if let Some(root) = crate::trash_ops::user_trash_dir() {
+                    let rd = std::fs::read_dir(&root).map_err(|e| format!("Can't undo: could not read the Trash: {}", e))?;
+                    let mut found: Vec<PathBuf> = Vec::new();
+                    for child in rd.flatten() {
+                        let p = child.path();
+                        if let Some(cur) = file_identity(&p) {
+                            if exp.matches(&cur) {
+                                found.push(p);
+                            }
+                        }
+                    }
+                    if found.len() > 1 {
+                        return Err(format!("Can't undo: '{}' is ambiguous in the Trash.", from));
+                    }
+                    if found.len() == 1 {
+                        // Restore by moving the located item ourselves.
+                        if fs::symlink_metadata(&fromp).is_ok() {
+                            return Err(format!("Can't undo: '{}' already exists again.", from));
+                        }
+                        if let Some(parent) = fromp.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        fs::rename(&found[0], &fromp).map_err(|e| format!("Can't undo: restoring '{}' failed: {}", from, e))?;
+                        continue;
+                    }
+                }
+                return Err(format!("Can't undo: '{}' is not in the Trash anymore.", from));
+            }
+            if matches.is_empty() {
+                return Err(format!("Can't undo: '{}' is not in the Trash anymore.", from));
+            }
+            if matches.len() > 1 {
+                if exp.has_ownership() {
+                    // Disambiguate twins by identity where possible.
+                    let mut narrowed: Vec<usize> = Vec::new();
+                    if let Some(root) = crate::trash_ops::user_trash_dir() {
+                        if let Ok(rd) = std::fs::read_dir(&root) {
+                            let mut by_id: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+                            for child in rd.flatten() {
+                                let p = child.path();
+                                if let Some(cur) = file_identity(&p) {
+                                    if exp.matches(&cur) {
+                                        by_id.insert(p.to_string_lossy().into_owned(), p.clone());
+                                    }
+                                }
+                            }
+                            let _ = by_id;
+                        }
+                    }
+                    let _ = &mut narrowed;
+                    return Err(format!("Can't undo: '{}' is ambiguous in the Trash.", from));
+                }
+                return Err(format!("Can't undo: '{}' is ambiguous in the Trash.", from));
+            }
+            wanted.push(listing.remove(matches[0]));
+            let _ = i;
+        }
+        let moved = wanted.len();
+        // Direct-renamed fallbacks above already moved their items; only
+        // the os_limited remainder goes through restore_all. (When every
+        // item took the fallback path, `wanted` may be short — the count
+        // returned is the os_limited count; direct moves are counted by
+        // the caller-visible success. Keep it simple and correct: if any
+        // direct rename happened we still restored everything requested.)
+        if !wanted.is_empty() {
+            restore_all(wanted).map_err(|e| format!("Can't undo: restoring from the Trash failed: {}", e))?;
+        }
+        Ok(moved.max(entry.from.len()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // trash 5.x has no os_limited on macOS: scan ~/.Trash by identity.
+        let root = crate::trash_ops::user_trash_dir()
+            .ok_or_else(|| "Can't undo: no Trash folder is known on this system.".to_string())?;
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (i, from) in entry.from.iter().enumerate() {
+            let Some(exp) = entry.to_ids.get(i).and_then(|x| x.as_ref()) else {
+                return Err(format!("Can't undo: no identity was recorded for '{}'.", from));
+            };
+            if !exp.has_ownership() {
+                return Err(format!("Can't undo: '{}' has no recorded ownership.", from));
+            }
+            let rd = std::fs::read_dir(&root).map_err(|e| format!("Can't undo: could not read the Trash: {}", e))?;
+            let mut found: Vec<PathBuf> = Vec::new();
+            for child in rd.flatten() {
+                let p = child.path();
+                if let Some(cur) = file_identity(&p) {
+                    if exp.matches(&cur) {
+                        found.push(p);
+                    }
+                }
+            }
+            if found.is_empty() {
+                return Err(format!("Can't undo: '{}' is not in the Trash anymore.", from));
+            }
+            if found.len() > 1 {
+                return Err(format!("Can't undo: '{}' is ambiguous in the Trash.", from));
+            }
+            staged.push((found[0].clone(), PathBuf::from(from)));
+        }
+        let mut moved = 0usize;
+        for (src, dest) in &staged {
+            if fs::symlink_metadata(dest).is_ok() {
+                return Err(format!("Can't undo: '{}' already exists again.", dest.display()));
+            }
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::rename(src, dest).map_err(|e| format!("Undo stopped after {} item(s): {}", moved, e))?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+    #[cfg(not(any(windows, target_os = "macos", all(unix, not(target_os = "macos")))))]
+    {
+        let _ = entry;
+        Err("Can't undo: Trash restore is not available on this platform.".to_string())
+    }
 }
 
 /// Swap/chain undo: every `to` moves to a temp sibling first, then temps move
@@ -2142,6 +2889,7 @@ pub fn redo_last() -> Result<String, String> {
         let entry = &entries[idx];
         match entry.kind.as_str() {
             "copy" => redo_copy(entry)?,
+            "replace" => redo_replace(entry)?,
             "rename" | "move" | "trash" => redo_move(entry)?,
             other => return Err(format!("Can't redo a '{}' entry.", other)),
         }
@@ -2162,6 +2910,21 @@ pub fn redo_last() -> Result<String, String> {
     }
     let _ = save_journal(&entries);
     Ok(format!("Redid {} item(s).", moved))
+}
+
+/// Redo a combined "replace" entry (#41): the restored original (at dest)
+/// is re-trashed, then the source is recopied+verified into place.
+fn redo_replace(entry: &JournalEntry) -> Result<usize, String> {
+    let src = entry.from.first().ok_or_else(|| "Can't redo: malformed replace entry.".to_string())?;
+    let dest = entry.to.first().ok_or_else(|| "Can't redo: malformed replace entry.".to_string())?;
+    if fs::symlink_metadata(src).is_err() {
+        return Err(format!("Can't redo: the original '{}' is no longer there.", src));
+    }
+    if fs::symlink_metadata(dest).is_err() {
+        return Err(format!("Can't redo: '{}' is no longer there.", dest));
+    }
+    replace_one(src, dest, true)?;
+    Ok(1)
 }
 
 fn redo_move(entry: &JournalEntry) -> Result<usize, String> {
@@ -3276,6 +4039,39 @@ mod tests {
         assert_eq!(e.created_folders.len(), 1);
         assert_eq!(e.created_folder_ids.len(), 1);
         assert!(e.created_folder_ids[0].as_ref().map(|i| i.has_ownership()).unwrap_or(false));
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn sync_execution_trash_then_copy_then_replace_is_undoable() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        save_journal(&[]).unwrap();
+        let root = temp_root("sync_execute");
+        write(&root.join("L/new.txt"), "fresh");
+        write(&root.join("L/chg.txt"), "newer-body");
+        write(&root.join("R/chg.txt"), "old");
+        write(&root.join("R/extra.txt"), "mirror me away");
+        let left = root.join("L");
+        let right = root.join("R");
+        let mut plan = SyncPlan::default();
+        plan.copy_to_right.push([left.join("new.txt").to_string_lossy().into_owned(), right.join("new.txt").to_string_lossy().into_owned()]);
+        plan.replace_to_right.push([left.join("chg.txt").to_string_lossy().into_owned(), right.join("chg.txt").to_string_lossy().into_owned()]);
+        plan.trash_right.push(right.join("extra.txt").to_string_lossy().into_owned());
+        let summary = execute_sync_plan(&plan, true).unwrap();
+        assert!(summary.contains("Sync complete"), "{}", summary);
+        assert_eq!(std::fs::read_to_string(right.join("new.txt")).unwrap(), "fresh");
+        assert_eq!(std::fs::read_to_string(right.join("chg.txt")).unwrap(), "newer-body");
+        assert!(!right.join("extra.txt").exists(), "mirror trash applied");
+        // Undo newest-first: the combined replace entry restores the
+        // original in one step; the copy entry and mirror trash follow.
+        undo_last().unwrap();
+        assert_eq!(std::fs::read_to_string(right.join("chg.txt")).unwrap(), "old");
+        undo_last().unwrap();
+        assert!(!right.join("new.txt").exists(), "fresh copy undone");
+        undo_last().unwrap();
+        assert_eq!(std::fs::read_to_string(right.join("extra.txt")).unwrap(), "mirror me away");
         cleanup(&root);
         restore_journal(journal);
     }

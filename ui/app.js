@@ -4150,6 +4150,7 @@ function paletteCommands() {
     go("Move To…", "", () => copyMoveTo("move")),
     go("Duplicate", MOD + "+D", () => duplicateSelection()),
     go("Compare Selected Files…", "", () => compareSelectedModal()),
+    ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
     go("Compress Selection…", "", () => compressEntries(selectedEntries())),
     go("Undo Last", MOD + "+Z", () => runUndo()),
@@ -7862,6 +7863,190 @@ async function transferToOtherPane(mode, presetSel, presetDest) {
   } catch (e) {
     toast(String(e), true);
   }
+}
+/* ---------------- compare & sync panes (#41) ----------------
+   Upstream CompareController: differences list with a per-row action
+   (context menu sets selected rows), direction + mirror controls, and a
+   Sync confirmation (counts per side). Decisions live in Rust
+   (compare.rs/transfer.rs sync_default_action/sync_plan); this modal only
+   collects actions and executes the built plan. */
+const SYNC_KIND_LABELS = {
+  onlyLeft: "Only on the left", onlyRight: "Only on the right",
+  leftNewer: "Newer on the left", rightNewer: "Newer on the right",
+  changed: "Different, same date", kindsDiffer: "File vs. folder",
+  unknown: "Can't be compared",
+};
+const SYNC_ACTION_LABELS = {
+  copyRight: "Copy →", copyLeft: "← Copy", trashLeft: "Trash on the left",
+  trashRight: "Trash on the right", skip: "Skip",
+};
+function syncActionsFor(kind) {
+  if (kind === "onlyLeft") return ["copyRight", "trashLeft", "skip"];
+  if (kind === "onlyRight") return ["copyLeft", "trashRight", "skip"];
+  if (["leftNewer", "rightNewer", "changed", "kindsDiffer"].includes(kind)) return ["copyRight", "copyLeft", "skip"];
+  return ["skip"];
+}
+function syncDefaultAction(kind, direction, mirror) {
+  if (kind === "unknown") return "skip";
+  if (direction === "bothWays") {
+    if (kind === "onlyLeft" || kind === "leftNewer") return "copyRight";
+    if (kind === "onlyRight" || kind === "rightNewer") return "copyLeft";
+    return "skip";
+  }
+  if (direction === "leftToRight") {
+    if (kind === "onlyRight") return mirror ? "trashRight" : "skip";
+    return "copyRight";
+  }
+  if (kind === "onlyLeft") return mirror ? "trashLeft" : "skip";
+  return "copyLeft";
+}
+async function comparePanesModal() {
+  if (!W.dual) { toast("Dual Pane is off — press " + MOD + "\\ first, then Compare."); return; }
+  snapshotSide(W.activeSide);
+  const leftPath = W.sides[0].tabs[W.sides[0].shown]?.path || S.path;
+  const rightPath = W.sides[1].tabs[W.sides[1].shown]?.path || S.path;
+  if (isRemotePath(leftPath) || isRemotePath(rightPath)) { toast("Compare works in local folders.", true); return; }
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell("Compare Folders");
+    card.style.minWidth = "720px"; card.style.maxWidth = "92vw";
+    const head = document.createElement("div");
+    head.style.cssText = "font-size:12px;color:var(--secondary);word-break:break-all;margin-bottom:8px";
+    head.textContent = `Left: ${leftPath}    Right: ${rightPath}`;
+    const optRow = document.createElement("div");
+    optRow.style.cssText = "display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:8px;font-size:12.5px";
+    const contentsLab = document.createElement("label");
+    const contentsCb = document.createElement("input"); contentsCb.type = "checkbox";
+    contentsLab.append(contentsCb, document.createTextNode(" Compare contents (same-size files, slower)"));
+    const dirSel = document.createElement("select"); dirSel.className = "modal-input"; dirSel.style.width = "auto";
+    for (const [v, t] of [["bothWays", "Both Ways"], ["leftToRight", "Left to Right"], ["rightToLeft", "Right to Left"]]) {
+      const o = document.createElement("option"); o.value = v; o.textContent = t; dirSel.appendChild(o);
+    }
+    const mirrorLab = document.createElement("label");
+    const mirrorCb = document.createElement("input"); mirrorCb.type = "checkbox";
+    mirrorLab.append(mirrorCb, document.createTextNode(" Mirror (trash dest-only items)"));
+    optRow.append(contentsLab, dirSel, mirrorLab);
+    const list = document.createElement("div");
+    list.style.cssText = "max-height:46vh;overflow:auto;border:1px solid var(--border,rgba(128,128,128,.35));border-radius:8px";
+    const status = document.createElement("div");
+    status.style.cssText = "font-size:12px;color:var(--secondary);margin:8px 0";
+    const btns = document.createElement("div"); btns.className = "modal-btns";
+    const closeBtn = document.createElement("button"); closeBtn.className = "modal-btn"; closeBtn.textContent = "Close";
+    closeBtn.addEventListener("click", () => closeModal(false));
+    const syncBtn = document.createElement("button"); syncBtn.className = "modal-btn primary"; syncBtn.textContent = "Sync…"; syncBtn.disabled = true;
+    btns.append(closeBtn, syncBtn);
+    card.append(head, optRow, list, status, btns);
+
+    let result = null;
+    let actions = {};
+    const selected = new Set();
+    function paintRows() {
+      list.innerHTML = "";
+      if (!result) { list.textContent = "Scanning…"; return; }
+      if (result.failure) { list.textContent = result.failure; syncBtn.disabled = true; return; }
+      for (const d of result.differences) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:10px;align-items:center;padding:4px 10px;font-size:12.5px;cursor:pointer";
+        if (selected.has(d.id)) row.style.background = "var(--hover)";
+        const nm = document.createElement("span"); nm.style.flex = "1 1 auto"; nm.style.wordBreak = "break-all";
+        nm.textContent = d.id;
+        const kd = document.createElement("span"); kd.style.color = "var(--secondary)";
+        kd.textContent = SYNC_KIND_LABELS[d.kind] || d.kind;
+        const act = document.createElement("span");
+        act.style.cssText = "min-width:92px;text-align:right;font-weight:600";
+        act.textContent = SYNC_ACTION_LABELS[actions[d.id] || "skip"];
+        if (actions[d.id] && actions[d.id] !== "skip") act.style.color = "var(--accent, #0a84ff)";
+        row.append(nm, kd, act);
+        row.title = d.note || "";
+        row.addEventListener("click", () => {
+          if (selected.has(d.id)) selected.delete(d.id); else selected.add(d.id);
+          paintRows();
+        });
+        row.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          const ids = selected.size ? [...selected] : [d.id];
+          showContextMenu(ev.clientX, ev.clientY, syncActionsFor(d.kind).map((a) => ({
+            label: SYNC_ACTION_LABELS[a],
+            action: () => { for (const id of ids) actions[id] = a; paintRows(); updateStatus(); },
+          })));
+        });
+        list.appendChild(row);
+      }
+      if (!result.differences.length) list.textContent = `Identical (${result.identical} items compared).`;
+      updateStatus();
+    }
+    function currentPlan() {
+      const plan = { copy_to_right: [], copy_to_left: [], replace_to_right: [], replace_to_left: [], trash_left: [], trash_right: [], replaces_other_kind: 0 };
+      if (!result) return plan;
+      for (const d of result.differences) {
+        const a = actions[d.id] || "skip";
+        if (!syncActionsFor(d.kind).includes(a)) continue;
+        const joinUnder = (base, rel) => (base.endsWith("/") || base.endsWith("\\") ? base + rel : base + "/" + rel);
+        const lp = joinUnder(leftPath, d.left_path);
+        const rp = joinUnder(rightPath, d.right_path);
+        const both = d.left && d.right;
+        if (d.kind === "kindsDiffer" && (a === "copyRight" || a === "copyLeft")) plan.replaces_other_kind += 1;
+        if (a === "copyRight") (both || d.kind === "kindsDiffer" ? plan.replace_to_right : plan.copy_to_right).push([lp, rp]);
+        else if (a === "copyLeft") (both || d.kind === "kindsDiffer" ? plan.replace_to_left : plan.copy_to_left).push([rp, lp]);
+        else if (a === "trashLeft") plan.trash_left.push(lp);
+        else if (a === "trashRight") plan.trash_right.push(rp);
+      }
+      return plan;
+    }
+    function updateStatus() {
+      if (!result) return;
+      const p = currentPlan();
+      const n = p.copy_to_right.length + p.copy_to_left.length + p.replace_to_right.length + p.replace_to_left.length + p.trash_left.length + p.trash_right.length;
+      const extra = result.truncated ? " (incomplete: too many items)" : "";
+      status.textContent = result.failure || `${result.differences.length} difference(s) · ${result.identical} identical${extra}` + (n ? ` — Sync will ${n} item(s)` : "");
+      syncBtn.disabled = !result.isComplete && !result.is_complete || n === 0;
+    }
+    async function rescan() {
+      list.innerHTML = ""; status.textContent = "Scanning…"; syncBtn.disabled = true; actions = {}; selected.clear();
+      try {
+        result = await invoke("compare_folders", { left: leftPath, right: rightPath, contents: contentsCb.checked, includeHidden: S.includeHidden });
+      } catch (e) {
+        result = { failure: String(e), differences: [], identical: 0, truncated: false };
+      }
+      for (const d of result.differences) actions[d.id] = syncDefaultAction(d.kind, dirSel.value, mirrorCb.checked);
+      paintRows();
+      syncBtn.disabled = !(result.isComplete ?? result.is_complete) || currentPlan().total === 0;
+      if (currentPlan().total === 0 && (result.isComplete ?? result.is_complete)) syncBtn.disabled = false;
+    }
+    contentsCb.addEventListener("change", rescan);
+    const applyDefaults = () => {
+      if (!result) return;
+      for (const d of result.differences) actions[d.id] = syncDefaultAction(d.kind, dirSel.value, mirrorCb.checked);
+      paintRows();
+    };
+    dirSel.addEventListener("change", applyDefaults);
+    mirrorCb.addEventListener("change", applyDefaults);
+    syncBtn.addEventListener("click", async () => {
+      const plan = currentPlan();
+      const n = plan.copy_to_right.length + plan.copy_to_left.length + plan.replace_to_right.length + plan.replace_to_left.length + plan.trash_left.length + plan.trash_right.length;
+      if (!n) return;
+      const lines = [];
+      if (plan.copy_to_right.length || plan.replace_to_right.length) lines.push(`${plan.copy_to_right.length + plan.replace_to_right.length} item(s) copied to “${baseName(rightPath)}” on the right`);
+      if (plan.copy_to_left.length || plan.replace_to_left.length) lines.push(`${plan.copy_to_left.length + plan.replace_to_left.length} item(s) copied to “${baseName(leftPath)}” on the left`);
+      if (plan.trash_right.length) lines.push(`${plan.trash_right.length} item(s) in “${baseName(rightPath)}” on the right moved to the Trash`);
+      if (plan.trash_left.length) lines.push(`${plan.trash_left.length} item(s) in “${baseName(leftPath)}” on the left moved to the Trash`);
+      if (plan.replaces_other_kind) lines.push(`${plan.replaces_other_kind} item(s) replace a file with a folder or a folder with a file`);
+      lines.push("Whatever a copy replaces goes to the Trash first. Copies are checked after they're written. Undo undoes the copies and the Trash step separately.");
+      const ok = await confirmModal({ title: `Sync ${n} item(s)?`, message: lines.join("\n"), confirmLabel: "Sync" });
+      if (!ok) return;
+      try {
+        const summary = await invoke("execute_sync", { plan, verify: true });
+        closeModal(true);
+        toast(summary);
+        loadCurrent().catch(() => {});
+        renderSecondPane().catch(() => {});
+      } catch (e) {
+        toast(String(e), true);
+      }
+    });
+    rescan();
+    setTimeout(() => closeBtn.focus(), 30);
+  });
 }
 function viewOptionsModal() {
   return new Promise((resolve) => {
