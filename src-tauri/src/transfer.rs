@@ -242,6 +242,14 @@ fn verify_equal(src: &Path, dest: &Path) -> Result<(), String> {
 }
 
 fn copy_tree(src: &Path, dest: &Path, verify: bool) -> Result<(), String> {
+    let mut created = CreatedFolders::default();
+    copy_tree_tracked(src, dest, verify, &mut created)
+}
+
+/// `copy_tree` recording every folder/file it creates (identity captured
+/// immediately after creation) so partial failures can clean up exactly —
+/// and only — what this copy made (#40).
+fn copy_tree_tracked(src: &Path, dest: &Path, verify: bool, created: &mut CreatedFolders) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("Could not read '{}': {}", src.display(), e))?;
     if meta.file_type().is_symlink() {
         // Recreate symlink where the OS allows; otherwise copy target bytes' link text.
@@ -249,6 +257,7 @@ fn copy_tree(src: &Path, dest: &Path, verify: bool) -> Result<(), String> {
         {
             let target = fs::read_link(src).map_err(|e| e.to_string())?;
             std::os::unix::fs::symlink(&target, dest).map_err(|e| format!("Could not create link '{}': {}", dest.display(), e))?;
+            created.record_file(dest);
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -258,13 +267,16 @@ fn copy_tree(src: &Path, dest: &Path, verify: bool) -> Result<(), String> {
     }
     if meta.is_dir() {
         fs::create_dir(dest).map_err(|e| format!("Could not create folder '{}': {}", dest.display(), e))?;
+        created.record_dir(dest);
         for entry in fs::read_dir(src).map_err(|e| format!("Could not read folder '{}': {}", src.display(), e))? {
             let entry = entry.map_err(|e| e.to_string())?;
-            copy_tree(&entry.path(), &dest.join(entry.file_name()), verify)?;
+            copy_tree_tracked(&entry.path(), &dest.join(entry.file_name()), verify, created)?;
         }
         Ok(())
     } else {
-        copy_file_streaming(src, dest, verify).map(|_| ())
+        copy_file_streaming(src, dest, verify).map(|_| {
+            created.record_file(dest);
+        })
     }
 }
 
@@ -332,12 +344,20 @@ pub fn duplicate_paths(paths: Vec<String>, verify: bool) -> Result<Vec<String>, 
 }
 
 /// Execute a validated plan. On any failure mid-execution, items already landed
-/// stay landed (caller receives partial results); failed items clean up their
-/// own partial destination (identity = the path we just created).
+/// stay landed (caller receives partial results); failed items clean up only
+/// what their own copy created, identity-checked (#40) — never a recursive
+/// delete of whatever now sits at the destination path.
 /// Returns paths successfully landed at the destination.
 pub fn execute_plan(plan: &TransferPlan, verify: bool) -> Result<Vec<String>, String> {
+    execute_plan_tracked(plan, verify).map(|(landed, _)| landed)
+}
+
+/// `execute_plan` also returning every folder/file the copies created
+/// (identities captured at creation) for journaling + undo cleanup (#40).
+pub fn execute_plan_tracked(plan: &TransferPlan, verify: bool) -> Result<(Vec<String>, CreatedFolders), String> {
     let mut landed: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    let mut created_all = CreatedFolders::default();
     for item in &plan.items {
         let src = PathBuf::from(&item.source);
         let dest = PathBuf::from(&item.dest);
@@ -346,22 +366,41 @@ pub fn execute_plan(plan: &TransferPlan, verify: bool) -> Result<Vec<String>, St
             failures.push(format!("'{}' already exists at the destination.", item.dest));
             continue;
         }
-        match copy_tree(&src, &dest, verify) {
+        // Move-source ownership is captured BEFORE the copy (#40): the
+        // source tree is deleted only if it is still exactly that item.
+        let src_id = if plan.mode == CopyMode::Move { file_identity(&src) } else { None };
+        let mut created = CreatedFolders::default();
+        match copy_tree_tracked(&src, &dest, verify, &mut created) {
             Ok(()) => {
+                created_all.folders.extend(created.folders.iter().cloned());
+                created_all.files.extend(created.files.iter().cloned());
                 if plan.mode == CopyMode::Move {
-                    remove_source_tree(&src)?;
+                    let still_same = match (&src_id, file_identity(&src)) {
+                        (Some(exp), Some(cur)) if exp.has_ownership() => exp.matches(&cur),
+                        _ => true,
+                    };
+                    if still_same {
+                        remove_source_tree(&src)?;
+                    } else {
+                        failures.push(format!(
+                            "'{}' changed during the move; the copy is at '{}' and the changed source was left in place.",
+                            src.display(),
+                            dest.display()
+                        ));
+                    }
                 }
                 landed.push(item.dest.clone());
             }
             Err(e) => {
-                // Remove our partial copy (only what we created at dest).
-                let _ = remove_path_quiet(&dest);
+                // Remove only our partial copy: tracked files/folders whose
+                // identities still match, folders nonrecursively (#40).
+                let _ = created.cleanup_partial();
                 failures.push(e);
             }
         }
     }
     if failures.is_empty() {
-        Ok(landed)
+        Ok((landed, created_all))
     } else if landed.is_empty() {
         Err(failures.join("\n"))
     } else {
@@ -417,7 +456,7 @@ impl FileIdentity {
         if self.volume != other.volume || self.file_id != other.file_id {
             return false;
         }
-        if self.link_target != other.link_target {
+        if self.kind != "dir" && self.link_target != other.link_target {
             return false;
         }
         if self.kind == "file" {
@@ -468,7 +507,13 @@ pub fn file_identity(path: &Path) -> Option<FileIdentity> {
         file_id,
         kind: kind.to_string(),
         size: if kind == "file" { Some(meta.len()) } else { None },
-        mtime_ms: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64),
+        // Directory mtimes move as children come and go, so they must never
+        // gate identity (#40 cleanup would refuse every used folder).
+        mtime_ms: if kind == "file" {
+            meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64)
+        } else {
+            None
+        },
         link_target,
     })
 }
@@ -546,6 +591,111 @@ pub fn capture_identities(paths: &[String]) -> Vec<Option<FileIdentity>> {
     paths.iter().map(|p| file_identity(Path::new(p))).collect()
 }
 
+/* ---------------- created-folder cleanup (GitHub #40) ----------------
+   Upstream CreatedFolders rule: folders an operation creates are recorded
+   with their identity at creation time; cleanup removes them only when the
+   recorded identity still matches, the folder is still a real directory
+   (never a symlink), and it is empty — nonrecursively, deepest first. A
+   folder without captured ownership is never removed, and a failed listing
+   is not an empty folder. */
+
+#[derive(Default)]
+pub struct CreatedFolders {
+    pub folders: Vec<(PathBuf, Option<FileIdentity>)>,
+    pub files: Vec<(PathBuf, Option<FileIdentity>)>,
+}
+
+impl CreatedFolders {
+    pub fn record_dir(&mut self, path: &Path) {
+        self.folders.push((path.to_path_buf(), file_identity(path)));
+    }
+
+    pub fn record_file(&mut self, path: &Path) {
+        self.files.push((path.to_path_buf(), file_identity(path)));
+    }
+
+    pub fn folder_paths_ids(&self) -> (Vec<String>, Vec<Option<FileIdentity>>) {
+        (
+            self.folders.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
+            self.folders.iter().map(|(_, id)| id.clone()).collect(),
+        )
+    }
+
+    /// Remove recorded folders that are still the same item and empty.
+    /// Returns how many were removed. Never fails the caller.
+    pub fn cleanup(&self) -> usize {
+        cleanup_folder_records(self.folders.iter())
+    }
+
+    /// Partial-copy cleanup: tracked files first (identity-verified), then
+    /// tracked folders deepest-first via `cleanup`. Anything the user added
+    /// or replaced in the meantime keeps its folder.
+    pub fn cleanup_partial(&self) -> usize {
+        let mut removed = 0usize;
+        for (path, id) in &self.files {
+            let Some(id) = id else { continue };
+            if !id.has_ownership() {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(path) else { continue };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(cur) = file_identity(path) else { continue };
+            if !id.matches(&cur) {
+                continue;
+            }
+            if fs::remove_file(path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed + self.cleanup()
+    }
+}
+
+fn cleanup_folder_records<'a>(records: impl Iterator<Item = &'a (PathBuf, Option<FileIdentity>)>) -> usize {
+    let mut items: Vec<&(PathBuf, Option<FileIdentity>)> = records.collect();
+    items.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    let mut removed = 0usize;
+    for (path, id) in items {
+        let Some(id) = id else { continue };
+        if !id.has_ownership() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else { continue };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(cur) = file_identity(path) else { continue };
+        if !id.matches(&cur) {
+            continue;
+        }
+        match fs::read_dir(path) {
+            Ok(mut rd) => {
+                if rd.next().is_some() {
+                    continue;
+                }
+            }
+            Err(_) => continue, // a failed listing is not an empty folder
+        }
+        if fs::remove_dir(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Journal-side cleanup: recorded (path, identity) pairs from a journal
+/// entry, with the same strict rules as `CreatedFolders::cleanup`.
+pub fn cleanup_recorded_folders(paths: &[String], ids: &[Option<FileIdentity>]) -> usize {
+    let records: Vec<(PathBuf, Option<FileIdentity>)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (PathBuf::from(p), ids.get(i).cloned().flatten()))
+        .collect();
+    cleanup_folder_records(records.iter())
+}
+
 fn identity_check(expected: Option<&FileIdentity>, path: &str, verb: &str) -> Result<(), String> {
     let Some(exp) = expected else { return Ok(()) };
     match file_identity(Path::new(path)) {
@@ -571,6 +721,12 @@ pub struct JournalEntry {
     /// Saved identities parallel to `to` (undo ownership check).
     #[serde(default)]
     pub to_ids: Vec<Option<FileIdentity>>,
+    /// Folders the operation created, cleaned up (identity-checked,
+    /// nonrecursive) after a successful undo (#40).
+    #[serde(default)]
+    pub created_folders: Vec<String>,
+    #[serde(default)]
+    pub created_folder_ids: Vec<Option<FileIdentity>>,
 }
 
 pub fn journal_path() -> Option<PathBuf> {
@@ -1264,6 +1420,7 @@ fn run_job(job: Arc<Job>) {
     }
     set_state(&job, JobState::Running);
     let mut landed: Vec<String> = Vec::new();
+    let mut job_created = CreatedFolders::default();
     let mut failures: Vec<String> = Vec::new();
     let mut new_failed: Vec<String> = Vec::new();
     for item in &items {
@@ -1283,6 +1440,7 @@ fn run_job(job: Arc<Job>) {
         let destp = PathBuf::from(&item.dest);
         // Replace flow: stage to temp sibling, verify, trash old, rename into place.
         let exists = fs::symlink_metadata(&destp).is_ok();
+        let mut item_created = CreatedFolders::default();
         let result = if exists {
             let staging = staging_sibling(&destp);
             match copy_tree_progress(&src, &staging, verify, &job) {
@@ -1327,9 +1485,11 @@ fn run_job(job: Arc<Job>) {
             if fs::symlink_metadata(&destp).is_ok() {
                 let alt = available_name(destp.parent().unwrap_or(Path::new(".")), destp.file_name().and_then(|s| s.to_str()).unwrap_or("item"));
                 let alt_item = PlannedCopy { source: item.source.clone(), dest: alt.to_string_lossy().into_owned(), is_dir: item.is_dir, size: item.size };
-                match copy_tree_progress(&src, &alt, verify, &job) {
+                match copy_tree_progress_tracked(&src, &alt, verify, &job, &mut item_created) {
                     Ok(()) => {
                         if mode == CopyMode::Move { let _ = remove_source_tree(&src); }
+                        job_created.folders.extend(item_created.folders.iter().cloned());
+                        job_created.files.extend(item_created.files.iter().cloned());
                         landed.push(alt_item.dest);
                         update_progress(&job, item);
                         continue;
@@ -1337,7 +1497,7 @@ fn run_job(job: Arc<Job>) {
                     Err(e) => Err(e),
                 }
             } else {
-                copy_tree_progress(&src, &destp, verify, &job)
+                copy_tree_progress_tracked(&src, &destp, verify, &job, &mut item_created)
             }
         };
         match result {
@@ -1345,6 +1505,8 @@ fn run_job(job: Arc<Job>) {
                 if mode == CopyMode::Move {
                     let _ = remove_source_tree(&src);
                 }
+                job_created.folders.extend(item_created.folders.iter().cloned());
+                job_created.files.extend(item_created.files.iter().cloned());
                 landed.push(item.dest.clone());
                 update_progress(&job, item);
             }
@@ -1389,6 +1551,7 @@ fn run_job(job: Arc<Job>) {
         // A move keeps the source item's identity at its destination; a copy
         // keeps the original source, so read that source separately.
         let from_ids = if mode == CopyMode::Move { to_ids.clone() } else { capture_identities(&froms) };
+        let (created_folders, created_folder_ids) = job_created.folder_paths_ids();
         let entry = JournalEntry {
             id: format!("tf-{}", now_ms()),
             ts_ms: now_ms(),
@@ -1399,6 +1562,8 @@ fn run_job(job: Arc<Job>) {
             recovery_deadline_ms: None,
             from_ids,
             to_ids,
+            created_folders,
+            created_folder_ids,
         };
         let _ = append_journal(&entry);
     }
@@ -1674,12 +1839,21 @@ fn staging_sibling(dest: &Path) -> PathBuf {
 }
 
 fn copy_tree_progress(src: &Path, dest: &Path, verify: bool, job: &Arc<Job>) -> Result<(), String> {
+    let mut created = CreatedFolders::default();
+    copy_tree_progress_tracked(src, dest, verify, job, &mut created)
+}
+
+/// `copy_tree_progress` recording created folders/files (#40). The queue
+/// journals created folders so undo can clean up empty leftovers; staging
+/// (replace-flow) callers pass a throwaway tracker via `copy_tree_progress`.
+fn copy_tree_progress_tracked(src: &Path, dest: &Path, verify: bool, job: &Arc<Job>, created: &mut CreatedFolders) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("Could not read '{}': {}", src.display(), e))?;
     if meta.file_type().is_symlink() {
         #[cfg(unix)]
         {
             let target = fs::read_link(src).map_err(|e| e.to_string())?;
             std::os::unix::fs::symlink(&target, dest).map_err(|e| format!("Could not create link '{}': {}", dest.display(), e))?;
+            created.record_file(dest);
             return Ok(());
         }
         #[cfg(not(unix))]
@@ -1689,12 +1863,13 @@ fn copy_tree_progress(src: &Path, dest: &Path, verify: bool, job: &Arc<Job>) -> 
     }
     if meta.is_dir() {
         fs::create_dir(dest).map_err(|e| format!("Could not create folder '{}': {}", dest.display(), e))?;
+        created.record_dir(dest);
         for entry in fs::read_dir(src).map_err(|e| format!("Could not read folder '{}': {}", src.display(), e))? {
             if !job.control.checkpoint() {
                 return Err("Cancelled.".into());
             }
             let entry = entry.map_err(|e| e.to_string())?;
-            copy_tree_progress(&entry.path(), &dest.join(entry.file_name()), verify, job)?;
+            copy_tree_progress_tracked(&entry.path(), &dest.join(entry.file_name()), verify, job, created)?;
         }
         Ok(())
     } else {
@@ -1715,6 +1890,7 @@ fn copy_tree_progress(src: &Path, dest: &Path, verify: bool, job: &Arc<Job>) -> 
         if verify {
             verify_equal(src, dest)?;
         }
+        created.record_file(dest);
         Ok(())
     }
 }
@@ -1825,6 +2001,8 @@ pub fn batch_rename(items: &[(PathBuf, String)]) -> Result<Vec<String>, String> 
         recovery_deadline_ms: None,
         from_ids: ids.clone(),
         to_ids: ids,
+        created_folders: Vec::new(),
+        created_folder_ids: Vec::new(),
     };
     let _ = append_journal(&entry);
     Ok(jobs.iter().map(|j| j.dest.to_string_lossy().into_owned()).collect())
@@ -1841,6 +2019,8 @@ pub fn undo_last() -> Result<String, String> {
     let Some(entry) = entries.iter_mut().rev().find(|e| !e.undone) else {
         return Err("Nothing to undo.".to_string());
     };
+    let created_paths = entry.created_folders.clone();
+    let created_ids = entry.created_folder_ids.clone();
     let renames_back = entry.kind != "copy";
     let tos: HashSet<&String> = entry.to.iter().collect();
     // Preflight: every `to` must exist; every `from` must be free unless a
@@ -1876,7 +2056,14 @@ pub fn undo_last() -> Result<String, String> {
     };
     entry.undone = true;
     let _ = save_journal(&entries);
-    Ok(format!("Undid {} item(s).", moved))
+    // #40: remove folders this operation created that are now empty —
+    // identity-checked, nonrecursive, never following a cleanup symlink.
+    let removed = cleanup_recorded_folders(&created_paths, &created_ids);
+    if removed > 0 {
+        Ok(format!("Undid {} item(s); removed {} empty created folder(s).", moved, removed))
+    } else {
+        Ok(format!("Undid {} item(s).", moved))
+    }
 }
 
 /// Rewrite the journal with current flags (our own writer path; load stays
@@ -1963,6 +2150,15 @@ pub fn redo_last() -> Result<String, String> {
     if entries[idx].kind == "copy" {
         // A recopy is a new file object: save its fresh identity for a later undo.
         entries[idx].to_ids = capture_identities(&entries[idx].to);
+        // #40: undo may have removed the created folders; recopy recreated
+        // them, so refresh their recorded identities for the next undo.
+        if !entries[idx].created_folders.is_empty() {
+            entries[idx].created_folder_ids = entries[idx]
+                .created_folders
+                .iter()
+                .map(|p| file_identity(Path::new(p)))
+                .collect();
+        }
     }
     let _ = save_journal(&entries);
     Ok(format!("Redid {} item(s).", moved))
@@ -2238,6 +2434,8 @@ mod tests {
             recovery_deadline_ms: None,
             from_ids: Vec::new(),
             to_ids: Vec::new(),
+            created_folders: Vec::new(),
+            created_folder_ids: Vec::new(),
         })
         .unwrap();
         // Simulate crash mid-append.
@@ -2433,6 +2631,8 @@ mod tests {
             recovery_deadline_ms: None,
             from_ids: Vec::new(),
             to_ids: Vec::new(),
+            created_folders: Vec::new(),
+            created_folder_ids: Vec::new(),
         })
         .unwrap();
         redo_last().unwrap();
@@ -2452,6 +2652,8 @@ mod tests {
             recovery_deadline_ms: None,
             from_ids: Vec::new(),
             to_ids: Vec::new(),
+            created_folders: Vec::new(),
+            created_folder_ids: Vec::new(),
         })
         .unwrap();
         assert!(redo_last().unwrap_err().contains("Nothing to redo"));
@@ -2474,6 +2676,8 @@ mod tests {
                 recovery_deadline_ms: None,
                 from_ids: Vec::new(),
                 to_ids: Vec::new(),
+                created_folders: Vec::new(),
+                created_folder_ids: Vec::new(),
             })
             .unwrap();
         }
@@ -2712,6 +2916,8 @@ mod tests {
             recovery_deadline_ms: None,
             from_ids: Vec::new(),
             to_ids: Vec::new(),
+            created_folders: Vec::new(),
+            created_folder_ids: Vec::new(),
         })
         .unwrap();
         undo_last().unwrap();
@@ -2751,6 +2957,8 @@ mod tests {
             recovery_deadline_ms: None,
             from_ids: capture_identities(&froms),
             to_ids: capture_identities(&tos),
+            created_folders: Vec::new(),
+            created_folder_ids: Vec::new(),
         })
         .unwrap();
         undo_last().unwrap();
@@ -2846,5 +3054,229 @@ mod tests {
         assert!(duplicate_paths(Vec::new(), false).is_err());
         assert!(duplicate_paths(vec![root.join("src/missing.txt").to_string_lossy().into_owned()], false).is_err());
         cleanup(&root);
+    }
+
+    #[test]
+    fn undo_removes_only_empty_identitymatched_created_folders() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("undo_created_folders");
+        write(&root.join("src/tree/inner/file.txt"), "data");
+        // Plan a copy whose destination folder tree does not exist yet.
+        let plan = plan_copy(
+            &[root.join("src/tree")],
+            &root.join("dest"),
+            &CopyMode::Copy,
+        )
+        .unwrap();
+        let (landed, created) = execute_plan_tracked(&plan, false).unwrap();
+        assert_eq!(landed.len(), 1);
+        let (paths, ids) = created.folder_paths_ids();
+        assert!(ids.iter().all(|i| i.as_ref().map(|x| x.has_ownership()).unwrap_or(false)), "creation-time identities captured: {:?}", ids);
+        append_journal(&JournalEntry {
+            id: "created-folders-undo".into(),
+            ts_ms: 1,
+            kind: "copy".into(),
+            from: vec![root.join("src/tree").to_string_lossy().into_owned()],
+            to: landed.clone(),
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: capture_identities(&landed),
+            created_folders: paths.clone(),
+            created_folder_ids: ids.clone(),
+        })
+        .unwrap();
+
+        // The user drops a NEW file into the deepest created folder BEFORE
+        // the copy that undo will trash: undo trashes the landed copy but
+        // the created folders still hold the user's file, so no folder may
+        // be removed (nothing recursive, nothing identity-loose).
+        let landed_path = PathBuf::from(&landed[0]);
+        let deepest = if landed_path.is_dir() {
+            // Landed item is the tree root itself; deepest created folder
+            // is the last recorded path.
+            PathBuf::from(paths.last().unwrap())
+        } else {
+            landed_path.parent().unwrap().to_path_buf()
+        };
+        let kept = deepest.join("keep.txt");
+        write(&kept, "mine");
+        // Simulate undo's landed-copy trash by hand for this leg: the real
+        // undo_last() path is exercised below on a fresh entry.
+        let removed = cleanup_recorded_folders(&paths, &ids);
+        assert_eq!(removed, 0, "user file keeps every created folder alive");
+        assert!(kept.exists());
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "mine");
+        // Remove the user file and the landed copy: the recorded folders
+        // are now empty (the landed tree root IS the deepest recorded
+        // folder here), so cleanup removes exactly them.
+        std::fs::remove_file(&kept).unwrap();
+        if landed_path.is_dir() {
+            // landed tree root == paths[0]; removing it by hand would make
+            // the recorded cleanup a no-op (already gone). Instead remove
+            // only its contents file-by-file, leaving the empty folders
+            // for the identity-checked cleanup to take.
+            let inner_file = landed_path.join("inner/file.txt");
+            if inner_file.exists() {
+                std::fs::remove_file(inner_file).unwrap();
+            }
+        } else {
+            std::fs::remove_file(&landed_path).unwrap();
+        }
+        let removed = cleanup_recorded_folders(&paths, &ids);
+        assert_eq!(removed, paths.len(), "every created folder is empty now");
+        assert!(!paths[0].is_empty() && !Path::new(&paths[0]).exists());
+        // dest itself was never recorded (only the created tree below it
+        // was), so it stays.
+        assert!(root.join("dest").is_dir());
+        // End-to-end through undo_last(): a file landed INSIDE created
+        // folders. Undo trashes the landed file; the created folders are
+        // then empty and identity-matched, so cleanup removes them and
+        // says so. (Fresh journal so undo targets THIS entry.)
+        save_journal(&[]).unwrap();
+        let dest2 = root.join("dest2/sub");
+        std::fs::create_dir_all(&dest2).unwrap();
+        let landed2 = dest2.join("file.txt");
+        std::fs::write(&landed2, "data").unwrap();
+        let folders2 = vec![
+            root.join("dest2").to_string_lossy().into_owned(),
+            dest2.to_string_lossy().into_owned(),
+        ];
+        append_journal(&JournalEntry {
+            id: "created-folders-undo-2".into(),
+            ts_ms: 2,
+            kind: "copy".into(),
+            from: vec![root.join("src/tree/inner/file.txt").to_string_lossy().into_owned()],
+            to: vec![landed2.to_string_lossy().into_owned()],
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: capture_identities(&[landed2.to_string_lossy().into_owned()]),
+            created_folders: folders2.clone(),
+            created_folder_ids: capture_identities(&folders2),
+        })
+        .unwrap();
+        let msg = undo_last().unwrap();
+        assert!(msg.contains("empty created folder"), "{}", msg);
+        assert!(!landed2.exists(), "landed file trashed by undo");
+        assert!(!root.join("dest2/sub").exists(), "created subfolder removed by undo");
+        assert!(!root.join("dest2").exists(), "created parent removed by undo");
+        assert!(root.join("src/tree/inner/file.txt").exists(), "source untouched");
+        cleanup(&root);
+        restore_journal(journal);
+    }
+
+    #[test]
+    fn created_folder_cleanup_refuses_replacement_and_symlink_swap() {
+        let root = temp_root("created_cleanup_guards");
+        let dir = root.join("made/sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cf = CreatedFolders::default();
+        cf.record_dir(&root.join("made/sub"));
+        cf.record_dir(&root.join("made"));
+        // Replace the recorded subfolder with a fresh empty one: different
+        // identity (new inode/file-id) -> must NOT be removed, and its
+        // parent then counts as non-empty too, so nothing is removed.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(cf.cleanup(), 0, "replaced folder keeps its parent non-empty");
+        assert!(dir.is_dir());
+        assert!(root.join("made").is_dir());
+        // Removing the replacement lets the recorded parent clean up.
+        let (paths, ids) = cf.folder_paths_ids();
+        std::fs::remove_dir(&dir).unwrap();
+        let removed = cleanup_recorded_folders(&paths, &ids);
+        assert_eq!(removed, 1, "parent made/ is identity-matched and empty");
+        assert!(!root.join("made").exists());
+
+        // Swap a recorded folder for a symlink: never followed, never removed.
+        let real = root.join("real_target");
+        std::fs::create_dir_all(&real).unwrap();
+        write(&real.join("precious.txt"), "do not touch");
+        let link = root.join("linkdir");
+        std::fs::create_dir(&link).unwrap();
+        let mut cf2 = CreatedFolders::default();
+        cf2.record_dir(&link);
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        {
+            // Directory symlinks need elevation/developer mode on bare
+            // Windows; a junction needs no privilege and is enough here.
+            let created = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link.to_string_lossy(), &real.to_string_lossy()])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !created {
+                eprintln!("skipping symlink-swap leg: mklink /J failed");
+                assert_eq!(fs::read_to_string(real.join("precious.txt")).unwrap(), "do not touch");
+                cleanup(&root);
+                return;
+            }
+        }
+        assert_eq!(cf2.cleanup(), 0);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(real.join("precious.txt")).unwrap(), "do not touch");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn partial_copy_cleanup_is_identity_checked_not_recursive() {
+        // A folder copy that fails midway: the tracked partial (our file)
+        // is removed, but a file the user added into the partial folder
+        // afterwards keeps the folder alive — no remove_dir_all.
+        let root = temp_root("partial_cleanup");
+        write(&root.join("src/sub/a.txt"), "a");
+        write(&root.join("src/sub/b.txt"), "b");
+        let mut created = CreatedFolders::default();
+        // Copy only the first child by hand through the tracked copier
+        // (simulates a copy that created dest/sub/a.txt then failed).
+        copy_tree_tracked(&root.join("src/sub/a.txt"), &root.join("dest/sub/a.txt"), false, &mut created)
+            .unwrap_err();
+        // ^ dest/sub does not exist yet -> create fails before recording.
+        std::fs::create_dir_all(root.join("dest/sub")).unwrap();
+        copy_tree_tracked(&root.join("src/sub/a.txt"), &root.join("dest/sub/a.txt"), false, &mut created).unwrap();
+        write(&root.join("dest/sub/user.txt"), "mine");
+        let removed = created.cleanup_partial();
+        assert!(removed >= 1, "tracked partial file removed");
+        assert!(!root.join("dest/sub/a.txt").exists());
+        assert_eq!(fs::read_to_string(root.join("dest/sub/user.txt")).unwrap(), "mine");
+        assert!(root.join("dest/sub").is_dir(), "non-empty folder survives cleanup");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn journal_created_folder_fields_roundtrip() {
+        let _guard = JOURNAL_LOCK.lock().unwrap();
+        let journal = backup_journal();
+        let root = temp_root("journal_created_fields");
+        std::fs::create_dir_all(root.join("made")).unwrap();
+        append_journal(&JournalEntry {
+            id: "fields-roundtrip".into(),
+            ts_ms: 1,
+            kind: "copy".into(),
+            from: vec![],
+            to: vec![],
+            undone: false,
+            recovery_deadline_ms: None,
+            from_ids: Vec::new(),
+            to_ids: Vec::new(),
+            created_folders: vec![root.join("made").to_string_lossy().into_owned()],
+            created_folder_ids: capture_identities(&[root.join("made").to_string_lossy().into_owned()]),
+        })
+        .unwrap();
+        // Undo the just-appended entry via a copy round-trip is covered by
+        // undo_removes_only_empty…; here assert the fields survive the file.
+        let entries = load_journal();
+        let e = entries.iter().find(|e| e.id == "fields-roundtrip").unwrap();
+        assert_eq!(e.created_folders.len(), 1);
+        assert_eq!(e.created_folder_ids.len(), 1);
+        assert!(e.created_folder_ids[0].as_ref().map(|i| i.has_ownership()).unwrap_or(false));
+        cleanup(&root);
+        restore_journal(journal);
     }
 }

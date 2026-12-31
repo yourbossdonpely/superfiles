@@ -834,8 +834,9 @@ async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify
     tauri::async_runtime::spawn_blocking(move || {
         let bufs: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
         let plan = transfer::plan_copy(&bufs, Path::new(&dest_dir), &mode_enum)?;
-        let landed = transfer::execute_plan(&plan, verify)?;
+        let (landed, created) = transfer::execute_plan_tracked(&plan, verify)?;
         let _ = landed;
+        let (created_folders, created_folder_ids) = created.folder_paths_ids();
         let kind = if mode_enum == transfer::CopyMode::Move { "move" } else { "copy" };
         let froms: Vec<String> = plan.items.iter().map(|i| i.source.clone()).collect();
         let tos: Vec<String> = plan.items.iter().map(|i| i.dest.clone()).collect();
@@ -851,6 +852,8 @@ async fn copy_paths(sources: Vec<String>, dest_dir: String, mode: String, verify
             recovery_deadline_ms: None,
             from_ids,
             to_ids,
+            created_folders,
+            created_folder_ids,
         };
         let _ = transfer::append_journal(&entry);
         Ok(plan)
