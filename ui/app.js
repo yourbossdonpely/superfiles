@@ -2348,18 +2348,55 @@ function previewOneNote(entry, wrap, note) {
       head.style.cssText = "color:var(--secondary);font-size:12px;margin-bottom:8px";
       head.textContent = `OneNote · ${info.format} · ${info.pages?.length || 0} page(s)${info.streams?.length ? " · " + info.streams.length + " streams" : ""}${info.truncated ? " · truncated" : ""}`;
       d.appendChild(head);
-      for (const page of info.pages || []) {
+      const pages = info.pages || [];
+      if (pages.length > 1) {
+        // Contents picker (upstream header entries): jump between pages.
+        const picker = document.createElement("div");
+        picker.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px";
+        pages.forEach((page, i) => {
+          const b = document.createElement("button");
+          b.className = "modal-btn";
+          b.style.marginLeft = ((page.level || 0) * 14) + "px";
+          b.textContent = (page.title || "Untitled").split(/[\\/]/).pop();
+          b.addEventListener("click", () => {
+            document.getElementById("on-page-" + i)?.scrollIntoView({ block: "start", behavior: "smooth" });
+          });
+          picker.appendChild(b);
+        });
+        d.appendChild(picker);
+      }
+      pages.forEach((page, pi) => {
         const card = document.createElement("div");
-        card.style.cssText = "border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;background:var(--toolbar)";
+        card.id = "on-page-" + pi;
+        card.style.cssText = "border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;background:var(--toolbar);margin-left:" + ((page.level || 0) * 14) + "px";
         const t = document.createElement("div");
         t.style.cssText = "font-weight:600;margin-bottom:6px";
         t.textContent = page.title;
-        const body = document.createElement("pre");
-        body.style.cssText = "white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:12.5px;max-height:320px;overflow:auto;margin:0";
-        body.textContent = (page.text || "").slice(0, 12000) || "(no extractable text)";
-        card.append(t, body);
+        card.appendChild(t);
+        const blocks = page.blocks || [];
+        if (blocks.length) {
+          for (const blk of blocks) {
+            const el = document.createElement("div");
+            if (blk.kind === "heading") {
+              el.style.cssText = "font-weight:700;font-size:15px;margin:8px 0 4px";
+              el.textContent = blk.text;
+            } else if (blk.kind === "list") {
+              el.style.cssText = "white-space:pre-wrap;font-size:12.5px;margin:4px 0 8px 16px";
+              el.textContent = blk.text;
+            } else {
+              el.style.cssText = "white-space:pre-wrap;word-break:break-word;font-size:12.5px;margin:4px 0";
+              el.textContent = blk.text;
+            }
+            card.appendChild(el);
+          }
+        } else {
+          const body = document.createElement("pre");
+          body.style.cssText = "white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:12.5px;max-height:320px;overflow:auto;margin:0";
+          body.textContent = (page.text || "").slice(0, 12000) || "(no extractable text)";
+          card.appendChild(body);
+        }
         d.appendChild(card);
-      }
+      });
       if (info.note) {
         const n = document.createElement("div");
         n.className = "pv-note";

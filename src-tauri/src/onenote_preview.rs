@@ -46,6 +46,65 @@ pub struct OneNotePreview {
 pub struct OneNotePage {
     pub title: String,
     pub text: String,
+    /// Structured outline blocks for layout preview (#48): headings,
+    /// paragraphs and list items inferred from run order/shape.
+    #[serde(default)]
+    pub blocks: Vec<OneNoteBlock>,
+    /// TOC nesting level (0 = top-level page).
+    #[serde(default)]
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OneNoteBlock {
+    pub kind: String, // heading | paragraph | list
+    pub text: String,
+}
+
+/// Infer outline blocks from ordered text runs: short title-like first run
+/// becomes the page heading; runs starting with a bullet/number marker
+/// become list items; the rest are paragraphs. Consecutive list items
+/// merge into one list block.
+pub fn outline_blocks(title: &str, runs: &[String]) -> Vec<OneNoteBlock> {
+    let mut blocks: Vec<OneNoteBlock> = Vec::new();
+    let mut first = true;
+    for run in runs {
+        let text = run.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if first && text == title {
+            blocks.push(OneNoteBlock { kind: "heading".into(), text: text.to_string() });
+            first = false;
+            continue;
+        }
+        first = false;
+        if is_list_item(text) {
+            if let Some(last) = blocks.last_mut() {
+                if last.kind == "list" {
+                    last.text.push('\n');
+                    last.text.push_str(text);
+                    continue;
+                }
+            }
+            blocks.push(OneNoteBlock { kind: "list".into(), text: text.to_string() });
+        } else {
+            blocks.push(OneNoteBlock { kind: "paragraph".into(), text: text.to_string() });
+        }
+    }
+    blocks
+}
+
+fn is_list_item(text: &str) -> bool {
+    let t = text.trim_start();
+    if t.starts_with('•') || t.starts_with('·') || t.starts_with("-\u{00a0}") || t.starts_with("- ") {
+        return true;
+    }
+    // "1. ", "2) " narrative numbering.
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    !digits.is_empty()
+        && digits.len() <= 3
+        && (t[digits.len()..].starts_with(". ") || t[digits.len()..].starts_with(") "))
 }
 
 fn ext_of(path: &Path) -> String {
@@ -79,7 +138,13 @@ fn preview_onepkg(path: &Path) -> Result<OneNotePreview, String> {
                 if !joined.trim().is_empty() && runs.len() < MAX_TEXT_RUNS {
                     runs.push(joined.clone());
                 }
-                pages.push(OneNotePage { title: entry.name.clone(), text: joined });
+                let page_runs: Vec<String> = joined.lines().map(|l| l.to_string()).collect();
+                pages.push(OneNotePage {
+                    title: entry.name.clone(),
+                    blocks: outline_blocks(&entry.name, &page_runs),
+                    level: 0,
+                    text: joined,
+                });
             }
             Err(_) => truncated = true,
         }
@@ -120,10 +185,11 @@ fn preview_ole(path: &Path) -> Result<OneNotePreview, String> {
         .find(|r| r.chars().count() >= 3 && r.chars().count() <= 80)
         .cloned()
         .unwrap_or_else(|| "Untitled page".into());
+    let blocks = outline_blocks(&title, &runs);
     Ok(OneNotePreview {
         format: if ext_of(path) == "onetoc2" { "onetoc2".into() } else { "one".into() },
         streams,
-        pages: vec![OneNotePage { title, text: runs.join("\n") }],
+        pages: vec![OneNotePage { title: title.clone(), text: runs.join("\n"), blocks, level: 0 }],
         text_runs: runs,
         truncated,
         note: "Text extracted from the OneNote file structure; rich page layout (formatting, handwriting, embedded objects) is not rendered in preview.".into(),
@@ -288,5 +354,32 @@ mod tests {
     #[test]
     fn wrong_extension_refused() {
         assert!(preview_onenote(Path::new("/tmp/x.txt")).is_err());
+    }
+
+    #[test]
+    fn outline_blocks_classify_heading_list_paragraph() {
+        let runs = vec![
+            "Weekly Sync".to_string(),
+            "Discussed the Lisbon launch timeline and budget.".to_string(),
+            "• Book the venue".to_string(),
+            "• Send invites".to_string(),
+            "Next meeting moves to Thursday morning.".to_string(),
+            "1. Draft the agenda".to_string(),
+        ];
+        let blocks = outline_blocks("Weekly Sync", &runs);
+        assert_eq!(blocks[0].kind, "heading");
+        assert_eq!(blocks[1].kind, "paragraph");
+        assert_eq!(blocks[2].kind, "list");
+        assert!(blocks[2].text.contains("Book the venue") && blocks[2].text.contains("Send invites"), "bullets merged: {:?}", blocks[2]);
+        assert_eq!(blocks[3].kind, "paragraph");
+        assert_eq!(blocks[4].kind, "list");
+        assert!(blocks[4].text.contains("Draft the agenda"));
+    }
+
+    #[test]
+    fn level_defaults_for_legacy_pages() {
+        let page: OneNotePage = serde_json::from_str(r#"{"title":"Old","text":"body"}"#).unwrap();
+        assert_eq!(page.level, 0);
+        assert!(page.blocks.is_empty());
     }
 }
