@@ -2910,6 +2910,9 @@ function entryContextItems(entry) {
     { label: inMulti ? `Open ${targets.length} Items` : "Open", hint: "Enter", action: () => openEntries(targets) },
   ];
   if (!entry.is_dir && !inMulti) items.push({ label: "Quick Look", hint: "Space", action: () => openQuickLook(entry) });
+  if (!inMulti && (category(entry) === "image" || (entry.extension || "").toLowerCase() === "pdf" || category(entry) === "pdf")) {
+    items.push({ label: "Markup…", action: () => openMarkup(entry) });
+  }
   items.push({ label: IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", action: () => openSystemQuickLook(targets, (S.navSeq || 0)) });
   if (remote && !entry.is_dir && !inMulti) {
     const staged = (S.editSessions || {})[entry.path];
@@ -4241,6 +4244,7 @@ function paletteCommands() {
     go("Duplicate", MOD + "+D", () => duplicateSelection()),
     go("Compare Selected Files…", "", () => compareSelectedModal()),
     go("Share…", "", () => { const sel = selectedEntries().filter((e) => !isRemotePath(e.path)); if (!sel.length) { toast("Select local items to share."); return; } shareEntries(sel); }),
+    go("Markup…", "", () => { const sel = selectedEntries(); if (sel.length !== 1) { toast("Select one image or PDF to mark up."); return; } openMarkup(sel[0]); }),
     go(IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", "", () => { const sel = selectedEntries(); if (!sel.length) { toast("Select items first."); return; } openSystemQuickLook(sel, (S.navSeq || 0)); }),
     ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal()), go("Compare Images", "", () => compareImagesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
@@ -8295,6 +8299,223 @@ function selectedEntriesForSide(side) {
   if (sel) return (sel instanceof Set ? [...sel] : [...sel]).map((p) => ({ path: p, name: baseName(p) }));
   return [];
 }
+/* ---------------- markup (#45) ----------------
+   Upstream MarkupEditor: Draw/Line/Rectangle/Text tools, ink color,
+   ≤256 strokes, per-page (PDF), Undo stroke, Save a Copy (PNG for images;
+   PDF keeps other pages + annotations). Normalized 0..1 points; the
+   Rust side validates + renders (see markup.rs). */
+const MK = { strokes: [], tool: "draw", color: "#ff0000", page: 0, pages: 1, isPdf: false, entry: null, current: null, imgW: 0, imgH: 0 };
+function mkNormPoint(ev, canvas, imgRect) {
+  const r = canvas.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (ev.clientX - r.left - imgRect.x) / imgRect.w));
+  const y = Math.min(1, Math.max(0, (ev.clientY - r.top - imgRect.y) / imgRect.h));
+  return [x, y];
+}
+function mkImageRect(stage, img) {
+  // Letterboxed rect of the displayed image inside the stage (upstream imageRect).
+  const sw = stage.clientWidth, sh = stage.clientHeight;
+  const iw = MK.imgW || 1, ih = MK.imgH || 1;
+  const scale = Math.min(sw / iw, sh / ih);
+  const w = iw * scale, h = ih * scale;
+  return { x: (sw - w) / 2, y: (sh - h) / 2, w, h, scale };
+}
+function mkDrawStroke(ctx, stroke, rect) {
+  const pts = stroke.points && stroke.points.length ? stroke.points : null;
+  ctx.strokeStyle = stroke.color;
+  ctx.lineWidth = Math.max(0.75, Math.min(rect.w, rect.h) * 0.006);
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.beginPath();
+  if (pts) {
+    pts.forEach(([x, y], i) => {
+      const px = rect.x + x * rect.w, py = rect.y + y * rect.h;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+  } else if (stroke.text && stroke.at) {
+    ctx.fillStyle = stroke.color;
+    ctx.font = `${Math.max(10, Math.min(rect.w, rect.h) * 0.045)}px sans-serif`;
+    ctx.fillText(stroke.text, rect.x + stroke.at[0] * rect.w, rect.y + stroke.at[1] * rect.h);
+  }
+}
+function mkRedraw() {
+  const stage = $("mk-stage"), canvas = $("mk-canvas");
+  if (!stage || !canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(stage.clientWidth * dpr));
+  canvas.height = Math.max(1, Math.floor(stage.clientHeight * dpr));
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
+  const rect = mkImageRect(stage, $("mk-img"));
+  for (const s of MK.strokes) if (s.page === MK.page) mkDrawStroke(ctx, s, rect);
+  if (MK.current) mkDrawStroke(ctx, MK.current, rect);
+}
+function mkToolPath(tool, a, b) {
+  if (tool === "rect") return [a, [b[0], a[1]], b, [a[0], b[1]], a];
+  return [a, b];
+}
+async function openMarkup(entry) {
+  if (!entry || entry.is_dir) { toast("Select an image or PDF to mark up."); return; }
+  const ext = (entry.extension || entry.name.split(".").pop() || "").toLowerCase();
+  const isPdf = ext === "pdf" || category(entry) === "pdf";
+  const isImg = CMP_IMAGE_EXTS.has(ext) || category(entry) === "image";
+  if (!isPdf && !isImg) { toast("Markup works on images and PDFs."); return; }
+  let path = entry.path;
+  if (isRemotePath(path)) {
+    try {
+      const r = parseRemoteUrl(path);
+      path = await invoke("download_temp", { serverId: r.id, remotePath: r.path });
+    } catch (e) { toast("Could not fetch for markup: " + e, true); return; }
+  }
+  MK.strokes = []; MK.current = null; MK.page = 0; MK.pages = 1; MK.isPdf = isPdf; MK.entry = entry; MK.color = "#ff0000"; MK.tool = "draw";
+  $("mk-title").textContent = `Markup — ${entry.name}`;
+  $("mk-color").value = "#ff0000";
+  $("mk-text").style.display = "none";
+  document.querySelectorAll("#mk-tools .modal-btn").forEach((b) => b.classList.toggle("primary", b.dataset.tool === "draw"));
+  const img = $("mk-img");
+  img.style.display = "none";
+  $("markup-editor").hidden = false;
+  $("mk-status").textContent = isPdf ? "Loading PDF page…" : "Loading image…";
+  try {
+    if (isPdf) {
+      const lib = await ensurePdfJs();
+      const doc = await lib.getDocument({ url: convertFileSrc(path), cMapUrl: "vendor/pdfjs/cmaps/", cMapPacked: true, standardFontDataUrl: "vendor/pdfjs/standard_fonts/" }).promise;
+      MK.pages = doc.numPages; MK.doc = doc; MK.path = path;
+      await mkShowPage(0);
+    } else {
+      MK.path = path; MK.pages = 1;
+      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = convertFileSrc(path); });
+      MK.imgW = img.naturalWidth; MK.imgH = img.naturalHeight;
+      img.style.display = "block";
+      $("mk-status").textContent = "Draw on the image, then Save a Copy. The original is never changed.";
+      mkRedraw();
+    }
+  } catch (e) {
+    $("mk-status").textContent = "Could not load for markup: " + e;
+  }
+  mkUpdateChrome();
+}
+async function mkShowPage(pno) {
+  if (!MK.doc || pno < 0 || pno >= MK.pages) return;
+  MK.page = pno;
+  const page = await MK.doc.getPage(pno + 1);
+  const viewport = page.getViewport({ scale: 2 });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.floor(viewport.width); canvas.height = Math.floor(viewport.height);
+  await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise.catch(() => {});
+  const img = $("mk-img");
+  img.src = canvas.toDataURL("image/png");
+  MK.imgW = canvas.width; MK.imgH = canvas.height;
+  img.style.display = "block";
+  $("mk-status").textContent = MK.pages > 1 ? `Page ${pno + 1} of ${MK.pages}` : "Draw on the page, then Save a Copy.";
+  mkRedraw(); mkUpdateChrome();
+}
+function mkUpdateChrome() {
+  $("mk-page-label").textContent = MK.pages > 1 ? `Page ${MK.page + 1}` : "";
+  $("mk-prev").style.visibility = MK.pages <= 1 ? "hidden" : "visible";
+  $("mk-next").style.visibility = MK.pages <= 1 ? "hidden" : "visible";
+  $("mk-prev").disabled = MK.page <= 0;
+  $("mk-next").disabled = MK.page + 1 >= MK.pages;
+  $("mk-undo").disabled = !MK.strokes.length;
+  $("mk-save").disabled = !MK.strokes.length;
+}
+function closeMarkup() { $("markup-editor").hidden = true; MK.doc = null; }
+async function mkSaveCopy() {
+  if (!MK.strokes.length) return;
+  const destDir = (MK.entry && !isRemotePath(MK.entry.path) ? (MK.entry.path.split(/[\\/]/).slice(0, -1).join("/") || S.path) : S.path);
+  try {
+    let payload = { source: MK.path, destDir, isPdf: MK.isPdf, strokes: MK.strokes };
+    if (!MK.isPdf) {
+      // Composite strokes onto the image at natural size -> RGBA for PNG.
+      const img = $("mk-img");
+      const c = document.createElement("canvas"); c.width = MK.imgW; c.height = MK.imgH;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, 0, 0, MK.imgW, MK.imgH);
+      const rect = { x: 0, y: 0, w: MK.imgW, h: MK.imgH };
+      for (const s of MK.strokes) mkDrawStroke(ctx, s, rect);
+      const data = ctx.getImageData(0, 0, MK.imgW, MK.imgH).data;
+      payload = { ...payload, pngWidth: MK.imgW, pngHeight: MK.imgH, pngRgba: Array.from(data) };
+    }
+    const saved = await invoke("save_markup", payload);
+    toast(`Saved marked-up copy: ${baseName(saved)}`);
+    closeMarkup();
+    loadCurrent().catch(() => {});
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+function initMarkup() {
+  const canvas = $("mk-canvas"), stage = $("mk-stage");
+  if (!canvas) return;
+  document.querySelectorAll("#mk-tools .modal-btn").forEach((b) => b.addEventListener("click", () => {
+    MK.tool = b.dataset.tool;
+    document.querySelectorAll("#mk-tools .modal-btn").forEach((x) => x.classList.toggle("primary", x === b));
+    $("mk-text").style.display = MK.tool === "text" ? "" : "none";
+    if (MK.tool === "text") $("mk-text").focus();
+  }));
+  $("mk-color").addEventListener("input", (ev) => { MK.color = ev.target.value; });
+  $("mk-undo").addEventListener("click", () => {
+    const last = MK.strokes.pop();
+    if (last && last.page !== MK.page) { mkShowPage(last.page); }
+    mkRedraw(); mkUpdateChrome();
+  });
+  $("mk-prev").addEventListener("click", () => mkShowPage(MK.page - 1));
+  $("mk-next").addEventListener("click", () => mkShowPage(MK.page + 1));
+  $("mk-save").addEventListener("click", mkSaveCopy);
+  $("mk-cancel").addEventListener("click", closeMarkup);
+  $("mk-close").addEventListener("click", closeMarkup);
+  let start = null;
+  canvas.addEventListener("pointerdown", (ev) => {
+    if ($("markup-editor").hidden) return;
+    const rect = mkImageRect(stage, $("mk-img"));
+    const p = mkNormPoint(ev, canvas, rect);
+    canvas.setPointerCapture(ev.pointerId);
+    if (MK.tool === "text") {
+      const text = $("mk-text").value.trim();
+      if (!text) { toast("Type the label text first (top bar)."); return; }
+      if (MK.strokes.length >= 256) { toast("Markup stroke limit reached (256)."); return; }
+      MK.strokes.push({ page: MK.page, color: MK.color, points: [], text, at: p });
+      mkRedraw(); mkUpdateChrome();
+      return;
+    }
+    start = p;
+    MK.current = { page: MK.page, color: MK.color, points: [p] };
+  });
+  canvas.addEventListener("pointermove", (ev) => {
+    if (!start) return;
+    const rect = mkImageRect(stage, $("mk-img"));
+    const p = mkNormPoint(ev, canvas, rect);
+    if (MK.tool === "draw") {
+      const pts = MK.current ? MK.current.points : [start];
+      if (pts.length < 4096) pts.push(p);
+      MK.current = { page: MK.page, color: MK.color, points: pts };
+    } else {
+      MK.current = { page: MK.page, color: MK.color, points: mkToolPath(MK.tool, start, p) };
+    }
+    mkRedraw();
+  });
+  canvas.addEventListener("pointerup", (ev) => {
+    if (!start) return;
+    const rect = mkImageRect(stage, $("mk-img"));
+    const p = mkNormPoint(ev, canvas, rect);
+    const pts = mkToolPath(MK.tool, start, p);
+    if (MK.tool === "draw") {
+      // Freehand: keep the accumulated path when it has >1 point.
+      if (MK.current && MK.current.points.length > pts.length) { /* keep current */ }
+      else MK.current = { page: MK.page, color: MK.color, points: pts };
+    } else {
+      MK.current = { page: MK.page, color: MK.color, points: pts };
+    }
+    if (MK.current && MK.current.points.length > 1) {
+      if (MK.strokes.length >= 256) toast("Markup stroke limit reached (256).");
+      else { MK.strokes.push(MK.current); }
+    }
+    MK.current = null; start = null;
+    mkRedraw(); mkUpdateChrome();
+  });
+  new ResizeObserver(() => mkRedraw()).observe(stage);
+}
+document.addEventListener("DOMContentLoaded", () => setTimeout(initMarkup, 0));
 function viewOptionsModal() {
   return new Promise((resolve) => {
     closeModal._resolve = resolve;

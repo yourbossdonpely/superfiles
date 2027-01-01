@@ -22,6 +22,7 @@ pub mod book_preview;
 pub mod bplist;
 pub mod cert_preview;
 pub mod compare;
+pub mod markup;
 pub mod design_preview;
 pub mod download_source;
 pub mod font_preview;
@@ -875,6 +876,34 @@ async fn compare_folders(left: String, right: String, contents: bool, include_hi
 }
 
 #[tauri::command]
+async fn save_markup(
+    source: String,
+    dest_dir: String,
+    is_pdf: bool,
+    strokes: Vec<markup::MarkupStroke>,
+    png_width: Option<u32>,
+    png_height: Option<u32>,
+    png_rgba: Option<Vec<u8>>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let rgba = match (png_width, png_height, png_rgba) {
+            (Some(w), Some(h), Some(data)) => Some((w, h, data)),
+            _ => None,
+        };
+        let dest = markup::save_markup_copy(
+            Path::new(&source),
+            Path::new(&dest_dir),
+            is_pdf,
+            &strokes,
+            rgba,
+        )?;
+        Ok(dest.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn open_system_preview(paths: Vec<String>) -> Result<String, String> {
     system_preview::open_system_preview(paths)
 }
@@ -1177,6 +1206,7 @@ pub fn run() {
             execute_sync,
             share_items,
             open_system_preview,
+            save_markup,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,
