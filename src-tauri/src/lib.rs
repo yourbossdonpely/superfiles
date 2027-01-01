@@ -31,6 +31,7 @@ pub mod grid_preview;
 pub mod quickaccess;
 pub mod remote;
 pub mod share;
+pub mod system_preview;
 pub mod s3;
 pub mod share_mount;
 pub mod remote_edit;
@@ -874,6 +875,11 @@ async fn compare_folders(left: String, right: String, contents: bool, include_hi
 }
 
 #[tauri::command]
+fn open_system_preview(paths: Vec<String>) -> Result<String, String> {
+    system_preview::open_system_preview(paths)
+}
+
+#[tauri::command]
 fn share_items(window: tauri::Window, paths: Vec<String>) -> Result<String, String> {
     share::share_items(&window, paths)
 }
@@ -1170,6 +1176,7 @@ pub fn run() {
             compare_folders,
             execute_sync,
             share_items,
+            open_system_preview,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,

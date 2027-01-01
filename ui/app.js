@@ -2739,6 +2739,52 @@ function openQuickLook(entry) {
   renderQuickLook();
   $("quicklook").hidden = false;
 }
+/* Open in system Quick Look (#43, upstream previewWithMacOS): explicit
+   request always uses the OS preview host (macOS qlmanage panel incl.
+   third-party QL extensions). Presentation is deferred: remote items are
+   fetched to a local copy first, then window/selection are re-verified —
+   a navigation or selection change in the meantime cancels it (upstream
+   PaneFetches rule). Windows has no panel host yet ("handler" -> honest
+   message + default app offer); Linux reports "none" likewise. */
+async function openSystemQuickLook(entries, navSeq) {
+  const isMac = /Mac/i.test(navigator.platform || "");
+  const isWin = /Win/i.test(navigator.platform || "");
+  async function present(localPaths) {
+    if (navSeq !== undefined && navSeq !== S.navSeq) return;
+    try {
+      const how = await invoke("open_system_preview", { paths: localPaths });
+      if (how === "native") return;
+      if (how === "handler") {
+        toast("Windows has no system Quick Look panel — opening in the default app instead.");
+        for (const p of localPaths) await invoke("open_path", { path: p }).catch(() => {});
+        return;
+      }
+      toast("No system preview on this system — opening in the default app.");
+      for (const p of localPaths) await invoke("open_path", { path: p }).catch(() => {});
+    } catch (e) {
+      toast(String(e), true);
+    }
+  }
+  const local = [];
+  for (const e of entries) {
+    if (isRemotePath(e.path)) {
+      try {
+        const r = parseRemoteUrl(e.path);
+        local.push(await invoke("download_temp", { serverId: r.id, remotePath: r.path }));
+      } catch (err) {
+        toast("Could not fetch for Quick Look: " + err, true);
+        return;
+      }
+      if (navSeq !== undefined && navSeq !== S.navSeq) return;
+    } else {
+      local.push(e.path);
+    }
+  }
+  // Re-verify the selection still matches what was asked for.
+  const currentKeys = new Set(selectedEntries().map((x) => x.path));
+  if (entries.length && !entries.every((e) => currentKeys.has(e.path))) return;
+  await present(local);
+}
 function closeQuickLook() {
   const wasOpen = !$("quicklook").hidden;
   $("quicklook").hidden = true;
@@ -2864,6 +2910,7 @@ function entryContextItems(entry) {
     { label: inMulti ? `Open ${targets.length} Items` : "Open", hint: "Enter", action: () => openEntries(targets) },
   ];
   if (!entry.is_dir && !inMulti) items.push({ label: "Quick Look", hint: "Space", action: () => openQuickLook(entry) });
+  items.push({ label: IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", action: () => openSystemQuickLook(targets, (S.navSeq || 0)) });
   if (remote && !entry.is_dir && !inMulti) {
     const staged = (S.editSessions || {})[entry.path];
     items.push(staged
@@ -4194,6 +4241,7 @@ function paletteCommands() {
     go("Duplicate", MOD + "+D", () => duplicateSelection()),
     go("Compare Selected Files…", "", () => compareSelectedModal()),
     go("Share…", "", () => { const sel = selectedEntries().filter((e) => !isRemotePath(e.path)); if (!sel.length) { toast("Select local items to share."); return; } shareEntries(sel); }),
+    go(IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", "", () => { const sel = selectedEntries(); if (!sel.length) { toast("Select items first."); return; } openSystemQuickLook(sel, (S.navSeq || 0)); }),
     ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
     go("Compress Selection…", "", () => compressEntries(selectedEntries())),
