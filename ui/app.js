@@ -24,6 +24,7 @@ const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || "");
 const MOD = IS_MAC ? "⌘" : "Ctrl";
 const ROW_H = 26;
 const LS_VIEW = "sf-view", LS_THEME = "sf-theme", LS_FAVS = "sf-favs", LS_RECENTS = "sf-recents", LS_DENSITY = "sf-density", LS_ICON = "sf-icon-size", LS_TEXT = "sf-text-size", LS_ALTERNATE = "sf-alternate-rows", LS_EXT = "sf-name-extensions", LS_FOLDER = "sf-folder-settings", LS_TOOLBAR = "sf-toolbar", LS_VERIFY = "sf-verify-copies";
+const LS_TERMINAL = "sf-terminal", LS_EDITOR = "sf-editor";
 // Upstream view modes (raw values): list0 grid1 columns2 treemap3 gallery4.
 const VIEW_IDX = { icons: 1, list: 0, columns: 2, gallery: 4, disk: 3 };
 const IDX_VIEW = ["list", "icons", "columns", "disk", "gallery"];
@@ -3089,6 +3090,8 @@ function entryContextItems(entry) {
     { label: inMulti ? `Open ${targets.length} Items` : "Open", hint: "Enter", action: () => openEntries(targets) },
   ];
   if (!entry.is_dir && !inMulti) items.push({ label: "Quick Look", hint: "Space", action: () => openQuickLook(entry) });
+  items.push({ label: "Open in Terminal", hint: "⌃" + MOD + "+T", action: () => openInTerminalFlow(entry) });
+  if (!remote) items.push({ label: "Open in Editor", action: () => openInEditorFlow(entry) });
   if (!inMulti && (category(entry) === "image" || (entry.extension || "").toLowerCase() === "pdf" || category(entry) === "pdf")) {
     items.push({ label: "Markup…", action: () => openMarkup(entry) });
   }
@@ -4425,6 +4428,9 @@ function paletteCommands() {
     go("Share…", "", () => { const sel = selectedEntries().filter((e) => !isRemotePath(e.path)); if (!sel.length) { toast("Select local items to share."); return; } shareEntries(sel); }),
     go("Markup…", "", () => { const sel = selectedEntries(); if (sel.length !== 1) { toast("Select one image or PDF to mark up."); return; } openMarkup(sel[0]); }),
     go("Clean Up Project…", "", () => projectCleanupModal(S.path)),
+    go("Open in Terminal", "⌃" + MOD + "+T", () => openInTerminalFlow(null)),
+    go("Open in Editor", "", () => openInEditorFlow(null)),
+    go("Terminal Settings…", "", () => terminalSettingsModal()),
     go(IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", "", () => { const sel = selectedEntries(); if (!sel.length) { toast("Select items first."); return; } openSystemQuickLook(sel, (S.navSeq || 0)); }),
     ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal()), go("Compare Images", "", () => compareImagesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
@@ -5156,10 +5162,7 @@ const TOOLBAR_CATALOG = [
   { id: "reload", label: "Reload", run: () => loadCurrent(), resultsGated: true },
   { id: "palette", label: "Command Palette", run: () => openPalette() },
   { id: "connect", label: "Connect to Server…", run: () => connectServerModal() },
-  { id: "terminal", label: "Open Terminal", run: async () => {
-      if (isRemotePath(S.path)) openTerminal(parseRemoteUrl(S.path).id);
-      else { try { const servers = await invoke("list_servers").catch(() => []); const sftp = (servers || []).find((s) => s.kind === "sftp"); if (sftp) openTerminal(sftp.id); else toast("Connect to an SFTP server first (⌥⌘K)."); } catch (e) { toast(String(e), true); } }
-    } },
+  { id: "terminal", label: "Open Terminal", run: async () => { openInTerminalFlow(null); } },
   { id: "space", label: "Space", repeatable: true, make: () => { const d = document.createElement("div"); d.className = "tb-space"; return d; } },
   { id: "flexspace", label: "Flexible Space", repeatable: true, make: () => { const d = document.createElement("div"); d.className = "tb-flex"; return d; } },
 ];
@@ -8761,6 +8764,74 @@ async function projectCleanupModal(folder) {
     setTimeout(() => trash.focus(), 30);
   });
 }
+/* Open in Terminal / editor (#50): ⌃⌘T opens the chosen terminal app at
+   the folder (upstream settings: Automatic first-installed, else a picked
+   app); SFTP panes route to the in-app remote shell drawer instead. */
+function openInTerminalFlow(entry) {
+  const folderOf = (e) => (e && e.is_dir ? e.path : S.path);
+  const target = entry ? folderOf(entry) : S.path;
+  if (isRemotePath(target)) {
+    const r = parseRemoteUrl(target);
+    const kind = r && serverKind(r.id);
+    if (kind === "sftp") { openTerminal(r.id); return; }
+    toast("Remote shells need SFTP — this server is " + (kind || "unknown") + ".", true);
+    return;
+  }
+  const preferred = localStorage.getItem(LS_TERMINAL) || null;
+  invoke("open_in_terminal", { folder: target, preferred })
+    .then((app) => toast("Opened " + baseName(target) + " in " + app + "."))
+    .catch((e) => toast(String(e), true));
+}
+async function openInEditorFlow(entry) {
+  const folderOf = (e) => (e && e.is_dir ? e.path : (e ? parentPath(e.path) : S.path));
+  const target = entry ? folderOf(entry) : S.path;
+  if (isRemotePath(target)) { toast("Editors open local project folders here; remote files use Open for Editing.", true); return; }
+  try {
+    const editor = await invoke("open_in_editor", { folder: target });
+    toast("Opened " + baseName(target) + " in " + editor + ".");
+  } catch (e) {
+    // Honest fallback: the folder's default app (still useful, labelled so).
+    toast(String(e) + " Opening the folder instead.", true);
+    invoke("open_path", { path: target }).catch(() => {});
+  }
+}
+async function terminalSettingsModal() {
+  return new Promise(async (resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell("Terminal");
+    const mkLabel = (t) => { const l = document.createElement("label"); l.className = "modal-label"; l.textContent = t; return l; };
+    const termSel = document.createElement("select"); termSel.className = "modal-input";
+    termSel.add(new Option("Automatic", ""));
+    let terms = [];
+    try { terms = await invoke("list_terminals"); } catch (e) { /* dropdown stays Automatic-only */ }
+    const currentTerm = localStorage.getItem(LS_TERMINAL) || "";
+    for (const t of terms) termSel.add(new Option(t.name + (t.installed ? "" : " (not found)"), t.id, false, t.id === currentTerm));
+    termSel.value = currentTerm;
+    const edSel = document.createElement("select"); edSel.className = "modal-input";
+    edSel.add(new Option("Automatic (first installed)", ""));
+    let editors = [];
+    try { editors = await invoke("list_editors"); } catch (e) { /* ignore */ }
+    const currentEd = localStorage.getItem(LS_EDITOR) || "";
+    for (const t of editors) edSel.add(new Option(t.name + (t.installed ? "" : " (not found)"), t.id, false, t.id === currentEd));
+    edSel.value = currentEd;
+    const hint = document.createElement("div");
+    hint.style.cssText = "font-size:12px;color:var(--secondary);margin-top:10px";
+    hint.textContent = "Automatic picks the first installed terminal above. ⌃⌘T opens the current folder. Remote SFTP folders open the built-in shell instead.";
+    const btns = document.createElement("div"); btns.className = "modal-btns"; btns.style.marginTop = "14px";
+    const cancel = document.createElement("button"); cancel.className = "modal-btn"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => closeModal(false));
+    const ok = document.createElement("button"); ok.className = "modal-btn primary"; ok.textContent = "Save";
+    ok.addEventListener("click", () => {
+      if (termSel.value) localStorage.setItem(LS_TERMINAL, termSel.value); else localStorage.removeItem(LS_TERMINAL);
+      if (edSel.value) localStorage.setItem(LS_EDITOR, edSel.value); else localStorage.removeItem(LS_EDITOR);
+      closeModal(true);
+      toast("Terminal settings saved.");
+    });
+    btns.append(cancel, ok);
+    card.append(mkLabel("Open in Terminal uses"), termSel, mkLabel("Open in editor"), edSel, hint, btns);
+    setTimeout(() => termSel.focus(), 30);
+  });
+}
 function viewOptionsModal() {
   return new Promise((resolve) => {
     closeModal._resolve = resolve;
@@ -8977,6 +9048,7 @@ document.addEventListener("keydown", (ev) => {
   if (mod && ev.altKey && ev.key === "\\") { ev.preventDefault(); if (W.dual) activateSide(1 - W.activeSide); return; }
   if (mod && ev.key === "Enter" && S.view === "gallery") { ev.preventDefault(); openIndexSheet(); return; }
   if (mod && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "n") { ev.preventDefault(); newWindowFlow(); return; }
+  if (ev.ctrlKey && mod && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "t") { ev.preventDefault(); openInTerminalFlow(null); return; }
   if (mod && ev.key.toLowerCase() === "t") { ev.preventDefault(); newTab(W.activeSide); return; }
   if (mod && ev.key.toLowerCase() === "w") {
     ev.preventDefault();

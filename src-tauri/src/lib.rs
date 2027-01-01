@@ -35,6 +35,7 @@ pub mod quickaccess;
 pub mod remote;
 pub mod share;
 pub mod summarizer;
+pub mod open_terminal;
 pub mod system_preview;
 pub mod s3;
 pub mod share_mount;
@@ -935,6 +936,32 @@ async fn preview_ml(path: String) -> Result<ml_preview::MlSummary, String> {
 }
 
 #[tauri::command]
+fn list_terminals() -> Vec<open_terminal::TerminalChoice> {
+    open_terminal::terminal_choices()
+}
+
+#[tauri::command]
+fn list_editors() -> Vec<open_terminal::TerminalChoice> {
+    open_terminal::editor_choices()
+}
+
+#[tauri::command]
+async fn open_in_terminal(folder: String, preferred: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_terminal::open_terminal_at(Path::new(&folder), preferred.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_in_editor(folder: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || open_terminal::open_editor_at(Path::new(&folder)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn summarize_document(path: String) -> Result<summarizer::DocumentSummary, String> {
     tauri::async_runtime::spawn_blocking(move || summarizer::summarize_path(&path))
         .await
@@ -1246,6 +1273,10 @@ pub fn run() {
             open_system_preview,
             save_markup,
             summarize_document,
+            list_terminals,
+            list_editors,
+            open_in_terminal,
+            open_in_editor,
             preview_ml,
             detect_project_cleanup,
             cleanup_project,
