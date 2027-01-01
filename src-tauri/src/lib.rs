@@ -32,6 +32,7 @@ pub mod grid_preview;
 pub mod quickaccess;
 pub mod remote;
 pub mod share;
+pub mod summarizer;
 pub mod system_preview;
 pub mod s3;
 pub mod share_mount;
@@ -904,6 +905,13 @@ async fn save_markup(
 }
 
 #[tauri::command]
+async fn summarize_document(path: String) -> Result<summarizer::DocumentSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || summarizer::summarize_path(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn open_system_preview(paths: Vec<String>) -> Result<String, String> {
     system_preview::open_system_preview(paths)
 }
@@ -1207,6 +1215,7 @@ pub fn run() {
             share_items,
             open_system_preview,
             save_markup,
+            summarize_document,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,

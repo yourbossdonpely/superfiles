@@ -2614,9 +2614,77 @@ async function detectProject(dir) {
   }
   return info;
 }
+/* Summary card (#46): upstream shows a Summarize button first (no auto
+   work), then title + bullets. Extractive keySentences on-device (#74
+   adds the model path); cached per path in-session. */
+const SUMMABLE_EXTS = new Set(["pdf", "txt", "md", "markdown", "rtf", "docx", "odt", "html", "htm", "xhtml", "epub", "csv", "tsv", "log", "json", "xml", "rs", "py", "swift", "js", "ts"]);
+function canSummarizeEntry(entry) {
+  if (!entry || entry.is_dir || isRemotePath(entry.path)) return false;
+  const ext = (entry.extension || "").toLowerCase();
+  return SUMMABLE_EXTS.has(ext);
+}
+const summaryCache = new Map();
 async function appendInspectorCards(body, entry, seq) {
   if (isRemotePath(entry.path)) return;
   const cat = category(entry);
+  if (canSummarizeEntry(entry)) {
+    const card = inspCard("Summary");
+    const inner = document.createElement("div");
+    const cached = summaryCache.get(entry.path);
+    const paintSummary = (s) => {
+      inner.innerHTML = "";
+      if (s.title) {
+        const t = document.createElement("div");
+        t.style.cssText = "font-weight:700;margin-bottom:4px";
+        t.textContent = s.title;
+        inner.appendChild(t);
+      }
+      for (const b of s.bullets || []) {
+        const li = document.createElement("div");
+        li.style.cssText = "margin:2px 0 2px 14px;text-indent:-10px";
+        li.textContent = "• " + b;
+        inner.appendChild(li);
+      }
+      if (s.note) {
+        const n = document.createElement("div");
+        n.style.cssText = "font-size:11px;opacity:.75;margin-top:4px";
+        n.textContent = s.note;
+        inner.appendChild(n);
+      }
+    };
+    if (cached) {
+      paintSummary(cached);
+    } else {
+      const btn = document.createElement("button");
+      btn.className = "modal-btn";
+      btn.textContent = "Summarize";
+      const hint = document.createElement("div");
+      hint.style.cssText = "font-size:11.5px;opacity:.8;margin-top:4px";
+      hint.textContent = "Get the gist of this document in a few lines, written on your Mac.";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        inner.textContent = "Reading…";
+        try {
+          const s = await invoke("summarize_document", { path: entry.path });
+          summaryCache.set(entry.path, s);
+          paintSummary(s);
+        } catch (e) {
+          inner.innerHTML = "";
+          const err = document.createElement("div");
+          err.textContent = String(e);
+          const retry = document.createElement("button");
+          retry.className = "modal-btn"; retry.textContent = "Try again";
+          retry.addEventListener("click", () => btn.click());
+          inner.append(err, retry);
+          btn.disabled = false; btn.textContent = "Try again";
+          return;
+        }
+      });
+      inner.append(btn, hint);
+    }
+    card.appendChild(inner);
+    if (seq === S.inspSeq) body.appendChild(card);
+  }
   if (cat === "image" || cat === "video" || cat === "audio") {
     const card = inspCard("Media");
     if (cat === "image") {
