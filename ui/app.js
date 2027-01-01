@@ -2822,6 +2822,13 @@ async function appendInspectorCards(body, entry, seq) {
       if (info.name) inspCardRow(card, "Name", info.name);
       if (info.version) inspCardRow(card, "Version", info.version);
       if (info.git) inspCardRow(card, "Git", info.git);
+      const cleanBtn = document.createElement("button");
+      cleanBtn.className = "modal-btn";
+      cleanBtn.textContent = "Clean up build folders…";
+      cleanBtn.addEventListener("click", () => projectCleanupModal(entry.path));
+      cleanBtn.style.marginTop = "6px";
+      inspCardRow(card, "Clean up", "");
+      card.querySelector(".insp-row:last-child .insp-val")?.replaceChildren(cleanBtn);
       body.appendChild(card);
       if (info.scripts && info.scripts.length && seq === S.inspSeq) {
         const sc = inspCard("Scripts");
@@ -4417,6 +4424,7 @@ function paletteCommands() {
     go("Compare Selected Files…", "", () => compareSelectedModal()),
     go("Share…", "", () => { const sel = selectedEntries().filter((e) => !isRemotePath(e.path)); if (!sel.length) { toast("Select local items to share."); return; } shareEntries(sel); }),
     go("Markup…", "", () => { const sel = selectedEntries(); if (sel.length !== 1) { toast("Select one image or PDF to mark up."); return; } openMarkup(sel[0]); }),
+    go("Clean Up Project…", "", () => projectCleanupModal(S.path)),
     go(IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", "", () => { const sel = selectedEntries(); if (!sel.length) { toast("Select items first."); return; } openSystemQuickLook(sel, (S.navSeq || 0)); }),
     ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal()), go("Compare Images", "", () => compareImagesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
@@ -8688,6 +8696,71 @@ function initMarkup() {
   new ResizeObserver(() => mkRedraw()).observe(stage);
 }
 document.addEventListener("DOMContentLoaded", () => setTimeout(initMarkup, 0));
+/* ---------------- project cleanup (#49) ----------------
+   Upstream ProjectActions.confirmClean: sheet listing artifacts with
+   measured sizes, environments unselected by default, "Frees X" total,
+   then Trash with undo. Detection/measurement lives in Rust
+   (project_cleanup.rs); identities are re-verified at execution. */
+async function projectCleanupModal(folder) {
+  let info;
+  try {
+    info = await invoke("detect_project_cleanup", { folder });
+  } catch (e) { toast(String(e), true); return; }
+  if (!info.artifacts || !info.artifacts.length) { toast("No build artifacts found in this folder."); return; }
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell("Clean Up Project");
+    const total = info.artifacts.reduce((n, a) => n + (a.bytes || 0), 0);
+    const hasEnv = info.artifacts.some((a) => a.role === "environment");
+    const intro = document.createElement("div");
+    intro.className = "modal-msg";
+    intro.textContent = info.artifacts.length === 1
+      ? `Move “${info.artifacts[0].name}” to the Trash?`
+      : `Move ${info.artifacts.length} build folders to the Trash?`;
+    const list = document.createElement("div");
+    list.style.cssText = "max-height:38vh;overflow:auto;margin:8px 0";
+    const checks = [];
+    for (const a of info.artifacts) {
+      const row = document.createElement("label");
+      row.style.cssText = "display:flex;gap:8px;align-items:center;padding:4px 6px;font-size:13px";
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!a.selected_by_default;
+      const nm = document.createElement("span"); nm.style.flex = "1 1 auto"; nm.textContent = a.name;
+      const sz = document.createElement("span"); sz.style.color = "var(--secondary)";
+      sz.textContent = a.bytes != null ? " — " + formatSize(a.bytes) : "";
+      const role = document.createElement("span"); role.style.color = "var(--secondary)"; role.style.fontSize = "11px";
+      role.textContent = a.role;
+      row.append(cb, nm, sz, role);
+      list.appendChild(row);
+      checks.push({ cb, name: a.name });
+    }
+    const note = document.createElement("div");
+    note.className = "modal-msg";
+    const sentences = [`Frees ${formatSize(total)}.`];
+    sentences.push(hasEnv
+      ? "They're rebuilt by the next install or build; virtual environments need to be recreated."
+      : "They're rebuilt by the next install or build.");
+    sentences.push("You can undo this with " + MOD + "+Z.");
+    note.textContent = sentences.join(" ");
+    const btns = document.createElement("div"); btns.className = "modal-btns";
+    const cancel = document.createElement("button"); cancel.className = "modal-btn"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => closeModal(false));
+    const trash = document.createElement("button"); trash.className = "modal-btn danger"; trash.textContent = "Move to Trash";
+    trash.addEventListener("click", async () => {
+      const names = checks.filter((c) => c.cb.checked).map((c) => c.name);
+      if (!names.length) { toast("Nothing selected to clean."); return; }
+      try {
+        const msg = await invoke("cleanup_project", { folder, names });
+        closeModal(true);
+        toast(msg);
+        loadCurrent().catch(() => {});
+        renderInspector();
+      } catch (e) { toast(String(e), true); }
+    });
+    btns.append(cancel, trash);
+    card.append(intro, list, note, btns);
+    setTimeout(() => trash.focus(), 30);
+  });
+}
 function viewOptionsModal() {
   return new Promise((resolve) => {
     closeModal._resolve = resolve;

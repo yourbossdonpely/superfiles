@@ -24,6 +24,7 @@ pub mod cert_preview;
 pub mod compare;
 pub mod markup;
 pub mod ml_preview;
+pub mod project_cleanup;
 pub mod design_preview;
 pub mod download_source;
 pub mod font_preview;
@@ -906,6 +907,27 @@ async fn save_markup(
 }
 
 #[tauri::command]
+async fn detect_project_cleanup(folder: String) -> Result<project_cleanup::ProjectCleanupInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(project_cleanup::detect_cleanup(Path::new(&folder))))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cleanup_project(folder: String, names: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (moved, freed) = project_cleanup::cleanup_artifacts(Path::new(&folder), &names)?;
+        Ok(format!(
+            "Moved {} folder(s) to the Trash, freeing {}.",
+            moved,
+            crate::fs_engine::format_bytes_pub(freed.max(0) as u64)
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn preview_ml(path: String) -> Result<ml_preview::MlSummary, String> {
     tauri::async_runtime::spawn_blocking(move || ml_preview::read_ml_summary(&path))
         .await
@@ -1225,6 +1247,8 @@ pub fn run() {
             save_markup,
             summarize_document,
             preview_ml,
+            detect_project_cleanup,
+            cleanup_project,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,
