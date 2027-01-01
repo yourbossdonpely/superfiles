@@ -2884,6 +2884,7 @@ function entryContextItems(entry) {
     ...(remote ? [] : [{ label: inMulti ? `Duplicate ${targets.length} Items` : "Duplicate", hint: MOD + "+D", action: () => duplicatePaths(targets.map((t) => t.path)) }]),
     ...(remote ? [] : [{ label: inMulti ? `Add ${targets.length} Items to Shelf` : "Add to Shelf", action: () => { const n = addToShelf(targets); toast(n ? `Added ${n} item${n === 1 ? "" : "s"} to Shelf` : "Already on the Shelf"); if (n && !shelfOpen) toggleShelf(true); } }]),
     ...(targets.length === 2 && targets.every((t) => !t.is_dir && !isRemotePath(t.path)) ? [{ label: "Compare Selected Files…", action: () => compareSelectedModal() }] : []),
+    ...(remote ? [] : [{ label: "Share…", action: () => shareEntries(targets) }]),
     ...(remote ? [] : [{ label: inMulti ? `Compress ${targets.length} Items…` : "Compress…", action: () => compressEntries(targets) }]),
     ...(remote
       ? [{ label: inMulti ? `Delete ${targets.length} Items…` : "Delete…", hint: "Delete", danger: true, action: () => trashEntries(targets) }]
@@ -2896,6 +2897,48 @@ function entryContextItems(entry) {
     { label: "Get Info", action: () => { renderAll(); renderInspector(); if (document.body.classList.contains("no-inspector")) $("btn-inspector").click(); } },
   );
   return items;
+}
+/* Share… (#42): system share sheet for the selection (upstream
+   NSSharingServicePicker). Local paths only (remote items have no local
+   URL to hand the sheet). On Linux there is no standard sheet, so the
+   Rust side answers "panel" and we show the honest fallback here. */
+async function shareEntries(targets) {
+  const local = (targets || []).filter((t) => !isRemotePath(t.path));
+  if (!local.length) { toast("Select local items to share."); return; }
+  try {
+    const how = await invoke("share_items", { paths: local.map((t) => t.path) });
+    if (how === "panel") { shareFallbackModal(local); return; }
+    if (how.startsWith("native-first:")) {
+      toast(`Opened Share for the first item (${local.length} selected; Windows shares one item per sheet).`);
+    }
+  } catch (e) {
+    toast(String(e), true);
+  }
+}
+function shareFallbackModal(targets) {
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell("Share");
+    const msg = document.createElement("div"); msg.className = "modal-msg";
+    msg.textContent = "This system has no standard share sheet. Copy a path, or open the folder in your mail/chat app:";
+    const list = document.createElement("div");
+    list.style.cssText = "font-size:12px;word-break:break-all;margin:6px 0 10px;max-height:30vh;overflow:auto";
+    list.textContent = targets.map((t) => t.path).join("\n");
+    const btns = document.createElement("div"); btns.className = "modal-btns";
+    const copyB = document.createElement("button"); copyB.className = "modal-btn"; copyB.textContent = "Copy Paths";
+    copyB.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(targets.map((t) => t.path).join("\n")); toast("Paths copied"); }
+      catch (e) { toast("Could not copy paths", true); }
+      closeModal(true);
+    });
+    const openB = document.createElement("button"); openB.className = "modal-btn"; openB.textContent = "Open Containing Folder";
+    openB.addEventListener("click", () => { invoke("reveal_path", { path: targets[0].path }).catch((e) => toast(String(e), true)); closeModal(true); });
+    const cancelB = document.createElement("button"); cancelB.className = "modal-btn primary"; cancelB.textContent = "Cancel";
+    cancelB.addEventListener("click", () => closeModal(false));
+    btns.append(openB, copyB, cancelB);
+    card.append(msg, list, btns);
+    setTimeout(() => cancelB.focus(), 30);
+  });
 }
 async function openEntries(list) {
   if (!list.length) return;
@@ -4150,6 +4193,7 @@ function paletteCommands() {
     go("Move To…", "", () => copyMoveTo("move")),
     go("Duplicate", MOD + "+D", () => duplicateSelection()),
     go("Compare Selected Files…", "", () => compareSelectedModal()),
+    go("Share…", "", () => { const sel = selectedEntries().filter((e) => !isRemotePath(e.path)); if (!sel.length) { toast("Select local items to share."); return; } shareEntries(sel); }),
     ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
     go("Compress Selection…", "", () => compressEntries(selectedEntries())),

@@ -30,6 +30,7 @@ pub mod git;
 pub mod grid_preview;
 pub mod quickaccess;
 pub mod remote;
+pub mod share;
 pub mod s3;
 pub mod share_mount;
 pub mod remote_edit;
@@ -873,6 +874,11 @@ async fn compare_folders(left: String, right: String, contents: bool, include_hi
 }
 
 #[tauri::command]
+fn share_items(window: tauri::Window, paths: Vec<String>) -> Result<String, String> {
+    share::share_items(&window, paths)
+}
+
+#[tauri::command]
 async fn execute_sync(plan: transfer::SyncPlan, verify: Option<bool>) -> Result<String, String> {
     let verify = verify.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || transfer::execute_sync_plan(&plan, verify))
@@ -1163,6 +1169,7 @@ pub fn run() {
             conflict_diff,
             compare_folders,
             execute_sync,
+            share_items,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,
