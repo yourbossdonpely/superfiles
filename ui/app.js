@@ -4242,7 +4242,7 @@ function paletteCommands() {
     go("Compare Selected Files…", "", () => compareSelectedModal()),
     go("Share…", "", () => { const sel = selectedEntries().filter((e) => !isRemotePath(e.path)); if (!sel.length) { toast("Select local items to share."); return; } shareEntries(sel); }),
     go(IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", "", () => { const sel = selectedEntries(); if (!sel.length) { toast("Select items first."); return; } openSystemQuickLook(sel, (S.navSeq || 0)); }),
-    ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal())] : []),
+    ...(W.dual ? [go("Compare & Sync Panes…", "", () => comparePanesModal()), go("Compare Images", "", () => compareImagesModal())] : []),
     go("Batch Rename…", "", () => batchRenameModal()),
     go("Compress Selection…", "", () => compressEntries(selectedEntries())),
     go("Undo Last", MOD + "+Z", () => runUndo()),
@@ -8139,6 +8139,161 @@ async function comparePanesModal() {
     rescan();
     setTimeout(() => closeBtn.focus(), 30);
   });
+}
+/* ---------------- compare images (#44) ----------------
+   Upstream ImageComparisonPanel: Dual Pane, one still image per pane;
+   zoom/scroll either image and the corresponding region shows in the
+   other, including when pixel sizes differ (normalized viewport:
+   zoom factor relative to fit + center fraction, shared by both).
+   Changing a pane's selection closes the comparison. */
+function compareViewportTransform(view, boxW, boxH, imgW, imgH) {
+  // Pure: view {zoom, cx, cy} (zoom relative to fit, cx/cy = center
+  // fraction of the image) -> CSS transform for the <img> inside a box.
+  const fit = Math.min(boxW / imgW, boxH / imgH);
+  const scale = fit * (view.zoom || 1);
+  const w = imgW * scale, h = imgH * scale;
+  const tx = boxW / 2 - (view.cx ?? 0.5) * w;
+  const ty = boxH / 2 - (view.cy ?? 0.5) * h;
+  return { scale, tx, ty, w, h };
+}
+const CMP_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "heic", "avif", "tiff", "tif"]);
+function isStilImageEntry(e) {
+  if (!e || e.is_dir || e.is_symlink) return false;
+  const ext = (e.extension || (e.name.split(".").pop() || "")).toLowerCase();
+  return CMP_IMAGE_EXTS.has(ext) || category(e) === "image";
+}
+function closeCompareImages() {
+  const el = $("compare-images");
+  if (el) { el._ro?.disconnect?.(); el.remove(); }
+  document.removeEventListener("keydown", compareImagesKey, true);
+  if (S._cmpWatch) { clearInterval(S._cmpWatch); S._cmpWatch = null; }
+}
+function compareImagesKey(ev) {
+  if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeCompareImages(); }
+  if (ev.code === "Space" && !ev.repeat) { ev.preventDefault(); ev.stopPropagation(); closeCompareImages(); }
+}
+async function compareImagesModal() {
+  if (!W.dual) { toast("Dual Pane is off — press " + MOD + "\\ first, then select one image in each pane."); return; }
+  snapshotSide(W.activeSide);
+  const leftSel = (W.sides[0].tabs[W.sides[0].shown], selectedEntriesForSide(0));
+  const rightSel = selectedEntriesForSide(1);
+  if (leftSel.length !== 1 || !isStilImageEntry(leftSel[0]) || rightSel.length !== 1 || !isStilImageEntry(rightSel[0])) {
+    toast("Select one image in each pane, then Compare Images.");
+    return;
+  }
+  async function localPath(entry) {
+    if (!isRemotePath(entry.path)) return entry.path;
+    const r = parseRemoteUrl(entry.path);
+    return invoke("download_temp", { serverId: r.id, remotePath: r.path });
+  }
+  let lp, rp;
+  try {
+    lp = await localPath(leftSel[0]);
+    rp = await localPath(rightSel[0]);
+  } catch (e) { toast("Could not fetch an image for comparison: " + e, true); return; }
+
+  closeCompareImages();
+  const overlay = document.createElement("div");
+  overlay.id = "compare-images";
+  overlay.style.cssText = "position:fixed;inset:0;z-index:120;background:rgba(20,20,24,.72);display:flex;flex-direction:column";
+  const bar = document.createElement("div");
+  bar.style.cssText = "display:flex;gap:10px;align-items:center;padding:8px 14px;color:#eee;font-size:13px";
+  const title = document.createElement("div"); title.style.flex = "1 1 auto"; title.style.overflow = "hidden"; title.style.textOverflow = "ellipsis"; title.style.whiteSpace = "nowrap";
+  title.textContent = `${leftSel[0].name}  ↔  ${rightSel[0].name}`;
+  const zoomPct = document.createElement("span"); zoomPct.style.cssText = "min-width:52px;text-align:right;font-variant-numeric:tabular-nums";
+  const mkBtn = (label, fn) => { const b = document.createElement("button"); b.className = "modal-btn"; b.textContent = label; b.addEventListener("click", fn); return b; };
+  const closeBtn = mkBtn("Close", () => closeCompareImages());
+  bar.append(title, zoomPct, mkBtn("−", () => zoomBy(1 / 1.25)), mkBtn("+", () => zoomBy(1.25)), mkBtn("Fit", () => { view.zoom = fitZoom(); applyView(); }), closeBtn);
+  const panesRow = document.createElement("div");
+  panesRow.style.cssText = "flex:1 1 auto;display:flex;gap:10px;padding:0 12px 12px;min-height:0";
+  overlay.append(bar, panesRow);
+  document.body.appendChild(overlay);
+
+  const view = { zoom: 1, cx: 0.5, cy: 0.5 };
+  const sides = [];
+  function fitZoom() { return 1; }
+  function makePane(path, name) {
+    const box = document.createElement("div");
+    box.style.cssText = "flex:1 1 50%;position:relative;overflow:hidden;background:#111;border-radius:10px;cursor:grab;min-width:0";
+    const img = document.createElement("img");
+    img.alt = name; img.draggable = false;
+    img.style.cssText = "position:absolute;left:0;top:0;transform-origin:0 0;user-select:none";
+    img.src = convertFileSrc(path);
+    const side = { box, img, natW: 0, natH: 0 };
+    img.addEventListener("load", () => { side.natW = img.naturalWidth; side.natH = img.naturalHeight; applyView(); });
+    img.addEventListener("error", () => { box.style.background = "#2a1215"; });
+    box.appendChild(img);
+    let drag = null;
+    box.addEventListener("pointerdown", (ev) => { drag = { x: ev.clientX, y: ev.clientY, cx: view.cx, cy: view.cy }; box.setPointerCapture(ev.pointerId); box.style.cursor = "grabbing"; });
+    box.addEventListener("pointermove", (ev) => {
+      if (!drag) return;
+      const rect = box.getBoundingClientRect();
+      const t = compareViewportTransform(view, rect.width, rect.height, side.natW || 1, side.natH || 1);
+      if (t.w <= rect.width && t.h <= rect.height) return;
+      // One screen pixel = one image-display pixel at current scale.
+      view.cx = clamp01(drag.cx - (ev.clientX - drag.x) / t.w);
+      view.cy = clamp01(drag.cy - (ev.clientY - drag.y) / t.h);
+      applyView();
+    });
+    box.addEventListener("pointerup", () => { drag = null; box.style.cursor = "grab"; });
+    box.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
+      zoomAt(ev, side, factor);
+    }, { passive: false });
+    box.addEventListener("dblclick", () => { view.zoom = fitZoom(); view.cx = 0.5; view.cy = 0.5; applyView(); });
+    sides.push(side);
+    panesRow.appendChild(box);
+    return side;
+  }
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  function applyView() {
+    for (const s of sides) {
+      if (!s.natW) continue;
+      const rect = s.box.getBoundingClientRect();
+      const t = compareViewportTransform(view, rect.width, rect.height, s.natW, s.natH);
+      s.img.style.transform = `translate(${t.tx}px, ${t.ty}px) scale(${t.scale})`;
+      s.img.style.width = s.natW + "px";
+      s.img.style.height = s.natH + "px";
+    }
+    zoomPct.textContent = Math.round((view.zoom || 1) * 100) + "%";
+  }
+  function zoomBy(factor) { view.zoom = Math.max(0.05, Math.min(32, (view.zoom || 1) * factor)); applyView(); }
+  function zoomAt(ev, side, factor) {
+    const rect = side.box.getBoundingClientRect();
+    if (!side.natW) return;
+    const t0 = compareViewportTransform(view, rect.width, rect.height, side.natW, side.natH);
+    // Image fraction under the cursor before zoom.
+    const fx = clamp01(((ev.clientX - rect.left) - t0.tx) / t0.w);
+    const fy = clamp01(((ev.clientY - rect.top) - t0.ty) / t0.h);
+    view.zoom = Math.max(0.05, Math.min(32, (view.zoom || 1) * factor));
+    const t1 = compareViewportTransform(view, rect.width, rect.height, side.natW, side.natH);
+    view.cx = clamp01(view.cx + (fx - 0.5) - (((ev.clientX - rect.left) - t1.tx) / t1.w - fx));
+    view.cy = clamp01(view.cy + (fy - 0.5) - (((ev.clientY - rect.top) - t1.ty) / t1.h - fy));
+    applyView();
+  }
+  makePane(lp, leftSel[0].name);
+  makePane(rp, rightSel[0].name);
+  // Changing either pane's selection closes the comparison (upstream rule).
+  const watched = [leftSel[0].path, rightSel[0].path];
+  S._cmpWatch = setInterval(() => {
+    const now = [selectedEntriesForSide(0)[0]?.path, selectedEntriesForSide(1)[0]?.path];
+    if (now[0] !== watched[0] || now[1] !== watched[1]) closeCompareImages();
+  }, 500);
+  document.addEventListener("keydown", compareImagesKey, true);
+  window.addEventListener("resize", applyView);
+  const ro = new ResizeObserver(() => applyView());
+  ro.observe(panesRow);
+  overlay._ro = ro;
+  setTimeout(applyView, 30);
+}
+function selectedEntriesForSide(side) {
+  if (side === W.activeSide) return selectedEntries();
+  const tab = sidesTab(side);
+  const sel = tab.selection;
+  if (tab.snap?.selection) return tab.snap.selection.map((p) => ({ path: p, name: baseName(p) }));
+  if (sel) return (sel instanceof Set ? [...sel] : [...sel]).map((p) => ({ path: p, name: baseName(p) }));
+  return [];
 }
 function viewOptionsModal() {
   return new Promise((resolve) => {
