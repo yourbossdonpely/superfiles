@@ -159,6 +159,7 @@ function category(e) {
   if (VIDEO_EXTS.has(x)) return "video";
   if (AUDIO_EXTS.has(x)) return "audio";
   if (x === "pdf") return "pdf";
+  if (x === "npy" || x === "safetensors" || x === "gguf") return "mlmodel";
   if (ARCHIVE_EXTS.has(x)) return "archive";
   if (x === "md" || x === "markdown") return "markdown";
   if (TEXT_EXTS.has(x)) return "text";
@@ -2069,6 +2070,12 @@ async function previewPdf(entry, wrap, note, big) {
   }
   return wrap;
 }
+function formatParams(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(2).replace(/\.?0+$/, "") + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+  return String(n);
+}
 function previewContent(entry, big) {
   if (typeof pvModelCleanup === "function") { try { pvModelCleanup(); } catch (e) {} pvModelCleanup = null; }
   const wrap = document.createElement("div");
@@ -2104,6 +2111,66 @@ function previewContent(entry, big) {
         list.appendChild(ul);
       })
       .catch((e) => { list.textContent = "Could not list folder: " + e; });
+    return wrap;
+  }
+  if (cat === "mlmodel") {
+    const list = document.createElement("div");
+    list.style.cssText = "width:100%;text-align:left;user-select:text;font-size:13px;line-height:1.5";
+    list.textContent = "Reading model header…";
+    wrap.appendChild(list);
+    invoke("preview_ml", { path: entry.path }).then((s) => {
+      list.innerHTML = "";
+      const head = document.createElement("div");
+      head.className = "pv-note";
+      head.style.cssText = "padding:0 0 6px;text-align:left";
+      const parts = [s.format];
+      if (s.model_name) parts.push(s.model_name);
+      if (s.shape_description) parts.push(s.shape_description);
+      if (s.precision) parts.push(s.precision);
+      parts.push(`${s.tensors.length} tensor(s)`);
+      if (s.total_parameters) parts.push(formatParams(s.total_parameters) + " parameters");
+      head.textContent = parts.join(" · ");
+      list.appendChild(head);
+      if (s.architecture) {
+        const arch = document.createElement("div");
+        arch.style.cssText = "padding:0 0 6px;text-align:left;color:var(--secondary)";
+        arch.textContent = `Architecture: ${s.architecture}`;
+        list.appendChild(arch);
+      }
+      const table = document.createElement("table");
+      table.style.cssText = "border-collapse:collapse;width:100%;font-size:12px";
+      const thead = document.createElement("tr");
+      for (const h of ["Tensor", "Shape", "Type", "Parameters"]) {
+        const th = document.createElement("th");
+        th.textContent = h;
+        th.style.cssText = "text-align:left;padding:3px 8px;border-bottom:1px solid var(--border,rgba(128,128,128,.4))";
+        thead.appendChild(th);
+      }
+      table.appendChild(thead);
+      for (const t of s.tensors.slice(0, 500)) {
+        const tr = document.createElement("tr");
+        for (const cell of [t.name, "[" + (t.shape || []).join(", ") + "]", t.dtype, formatParams(t.parameters)]) {
+          const td = document.createElement("td");
+          td.textContent = cell;
+          td.style.cssText = "padding:3px 8px;border-bottom:1px solid var(--border,rgba(128,128,128,.18));word-break:break-all";
+          tr.appendChild(td);
+        }
+        table.appendChild(tr);
+      }
+      if (s.tensors.length > 500) {
+        const more = document.createElement("div");
+        more.className = "pv-note";
+        more.textContent = `… and ${s.tensors.length - 500} more tensor(s)`;
+        list.appendChild(more);
+      }
+      list.appendChild(table);
+      if (s.samples && s.samples.length) {
+        const samp = document.createElement("div");
+        samp.style.cssText = "padding-top:8px;font-size:12px;word-break:break-all";
+        samp.textContent = "First values: " + s.samples.join(", ");
+        list.appendChild(samp);
+      }
+    }).catch((e) => { list.textContent = "Could not read this model file: " + e; });
     return wrap;
   }
   if (cat === "image") {

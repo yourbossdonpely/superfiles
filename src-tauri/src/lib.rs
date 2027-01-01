@@ -23,6 +23,7 @@ pub mod bplist;
 pub mod cert_preview;
 pub mod compare;
 pub mod markup;
+pub mod ml_preview;
 pub mod design_preview;
 pub mod download_source;
 pub mod font_preview;
@@ -905,6 +906,13 @@ async fn save_markup(
 }
 
 #[tauri::command]
+async fn preview_ml(path: String) -> Result<ml_preview::MlSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || ml_preview::read_ml_summary(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn summarize_document(path: String) -> Result<summarizer::DocumentSummary, String> {
     tauri::async_runtime::spawn_blocking(move || summarizer::summarize_path(&path))
         .await
@@ -1216,6 +1224,7 @@ pub fn run() {
             open_system_preview,
             save_markup,
             summarize_document,
+            preview_ml,
             duplicate_paths,
             retry_transfer_job,
             pause_transfer_job,
