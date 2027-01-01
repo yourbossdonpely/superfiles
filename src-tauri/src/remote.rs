@@ -88,6 +88,22 @@ pub fn is_s3(profile: &ServerProfile) -> bool {
     profile.kind == "s3"
 }
 
+pub fn is_azure(profile: &ServerProfile) -> bool {
+    profile.kind == "azure"
+}
+
+/// Azure config from a profile: `password` arg = connection string
+/// (vault), path = "container/prefix". Host is ignored (the endpoint
+/// comes from the connection string, upstream rule).
+pub fn azure_config(secret: &str) -> Result<crate::azure::AzureConfig, String> {
+    crate::azure::parse_connection_string(secret)
+}
+
+/// Split an Azure remote path "container/prefix/blob" (container = S3 bucket role).
+pub fn azure_container_prefix(remote_dir: &str) -> (String, String) {
+    s3_bucket_prefix(remote_dir)
+}
+
 /// Build an S3Config from a profile. Conventions:
 /// host = endpoint host[:port] (http only), user = access key id,
 /// password arg = secret key (vault), path = "bucket" or "bucket/prefix",
@@ -224,13 +240,14 @@ pub fn validate_profile(p: &ServerProfile) -> Result<(), String> {
     if p.host.contains([' ', '\0', '/', '?', '#']) {
         return Err("That host name isn’t valid.".to_string());
     }
-    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb" | "s3") {
+    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb" | "s3" | "azure") {
         return Err("Unknown server kind.".to_string());
     }
     let protection_ok = (p.kind == "ftp" && matches!(p.protection.as_str(), "explicit" | "implicit" | "plain"))
         || (p.kind == "sftp" && p.protection == "sftp")
         || (p.kind == "smb" && p.protection == "smb")
-        || (p.kind == "s3" && p.protection == "s3");
+        || (p.kind == "s3" && p.protection == "s3")
+        || (p.kind == "azure" && p.protection == "azure");
     if !protection_ok {
         return Err("Unknown protection mode.".to_string());
     }
@@ -645,6 +662,15 @@ pub fn test_connection(
     jump_key_passphrases: &[Option<String>],
 ) -> Result<String, String> {
     validate_profile(profile)?;
+    if is_azure(profile) {
+        let cfg = azure_config(password)?;
+        let (container, _prefix) = azure_container_prefix(profile.path.as_deref().unwrap_or(""));
+        if container.is_empty() {
+            return Ok(format!("Connected to Azure account {} (no container chosen yet)", cfg.account));
+        }
+        let items = crate::azure::list_blobs(&cfg, &container, "", false)?;
+        return Ok(format!("Connected to Azure {} container {} ({} blob(s))", cfg.account, container, items.len()));
+    }
     if is_s3(profile) {
         let cfg = s3_config(profile, password);
         let buckets = crate::s3::list_buckets(&cfg)?;
@@ -738,9 +764,42 @@ fn system_time_ms(t: std::time::SystemTime) -> Option<i128> {
 
 /// List a remote folder: MLSD first, then parsed LIST (POSIX, then DOS).
 /// Unparseable lines are skipped, never fatal.
+fn list_azure(profile: &ServerProfile, dir: &str, password: &str, server_id: &str) -> Result<Vec<RemoteEntry>, String> {
+    let cfg = azure_config(password)?;
+    let (container, prefix) = azure_container_prefix(dir);
+    if container.is_empty() {
+        return Err("Azure: choose a container (path like container/prefix).".to_string());
+    }
+    let entries = crate::azure::list_blobs(&cfg, &container, &prefix, true)?;
+    Ok(entries
+        .into_iter()
+        .filter(|(name, _, is_prefix)| {
+            // Blobs at this level only; deeper keys are covered by their prefix folders.
+            let rest = name.strip_prefix(&prefix).unwrap_or(name.as_str());
+            *is_prefix || !rest.contains('/')
+        })
+        .map(|(name, size, is_prefix)| {
+            let leaf = name.trim_end_matches('/').rsplit('/').next().unwrap_or(&name).to_string();
+            let extension = if is_prefix { None } else { leaf.rsplit('.').next().filter(|_| leaf.contains('.')).map(|s| s.to_lowercase()) };
+            RemoteEntry {
+                path: format!("azure://{}/{}", server_id, name.trim_start_matches('/')),
+                name: leaf,
+                is_dir: is_prefix,
+                is_symlink: false,
+                size: (!is_prefix && size >= 0).then_some(size as u64),
+                modified_ms: None,
+                extension,
+            }
+        })
+        .collect())
+}
+
 pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<RemoteEntry>, String> {
     check_remote_path(dir)?;
     let profile = find_server(server_id)?;
+    if is_azure(&profile) {
+        return list_azure(&profile, dir, password, server_id);
+    }
     if is_s3(&profile) {
         return list_s3(&profile, dir, password, server_id);
     }
@@ -800,6 +859,15 @@ pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<Rem
 pub fn mkdir_remote(server_id: &str, path: &str, password: &str) -> Result<(), String> {
     check_remote_path(path)?;
     let profile = find_server(server_id)?;
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, prefix) = azure_container_prefix(path);
+        if container.is_empty() {
+            return Err("Azure: choose a container first.".to_string());
+        }
+        let key = format!("{}/", prefix.trim_end_matches('/'));
+        return crate::azure::make_folder_marker(&cfg, &container, &key);
+    }
     if is_s3(&profile) {
         // Folder = prefix marker object (zero-byte key ending '/').
         let cfg = s3_config(&profile, password);
@@ -826,6 +894,14 @@ pub fn delete_remote(server_id: &str, path: &str, is_dir: bool, password: &str) 
         return Err("The server’s root folder can’t be deleted.".to_string());
     }
     let profile = find_server(server_id)?;
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(path);
+        if container.is_empty() {
+            return Err("Azure: choose a container first.".to_string());
+        }
+        return crate::azure::delete_blob(&cfg, &container, &key);
+    }
     if is_s3(&profile) {
         let cfg = s3_config(&profile, password);
         let (bucket, key) = s3_bucket_prefix(path);
@@ -951,6 +1027,25 @@ pub fn download_into(server_id: &str, remote_paths: &[String], dest_dir: &Path, 
     }
     {
         let profile = find_server(server_id)?;
+        if is_azure(&profile) {
+            let cfg = azure_config(password)?;
+            let mut landed = Vec::new();
+            for remote in remote_paths {
+                check_remote_path(remote)?;
+                let name = remote.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+                let dest = dest_dir.join(sanitize_local_name(name));
+                if dest.exists() {
+                    return Err(format!("“{}” already exists there. Nothing was overwritten.", name));
+                }
+                let (container, key) = azure_container_prefix(remote);
+                if container.is_empty() {
+                    return Err("Azure: choose a container first.".to_string());
+                }
+                crate::azure::download_blob(&cfg, &container, &key, &dest)?;
+                landed.push(dest.to_string_lossy().into_owned());
+            }
+            return Ok(landed);
+        }
         if is_s3(&profile) {
             let cfg = s3_config(&profile, password);
             let mut landed = Vec::new();
