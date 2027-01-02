@@ -701,6 +701,14 @@ mark.pv-hit.cur { background: var(--accent); color: var(--selection-text, #fff);
 .modal-btn:hover { filter: brightness(1.05); }
 .modal-btn.primary { background: var(--accent); color: #fff; }
 .modal-btn.danger { background: #e0322a; color: #fff; }
+.conn-scroll { max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 12px; }
+.conn-table { width: 100%; font-size: 13px; border-collapse: collapse; }
+.conn-table th { text-align: left; color: var(--secondary); font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.conn-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }
+.conn-table tbody tr { cursor: default; }
+.conn-table tbody tr.selected { background: var(--selection); color: var(--selection-text, #fff); }
+.conn-btns { display: flex; align-items: center; gap: 8px; }
+.conn-btns .spacer { flex: 1; }
 .shortcuts-table { width: 100%; font-size: 13px; border-collapse: collapse; }
 .shortcuts-table td { padding: 6px 2px; border-bottom: 1px solid var(--border); }
 .shortcuts-table td:first-child { color: var(--secondary); width: 44%; }

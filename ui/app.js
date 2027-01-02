@@ -3097,11 +3097,12 @@ function entryContextItems(entry) {
     items.push({ label: "Markup…", action: () => openMarkup(entry) });
   }
   items.push({ label: IS_MAC ? "Preview with macOS Quick Look" : "Open in System Preview", action: () => openSystemQuickLook(targets, (S.navSeq || 0)) });
-  if (remote && !entry.is_dir && !inMulti) {
+  if (remote && !entry.is_dir && !inMulti && (entry.path.split("://")[0] || "") === "sftp") {
+    // Upstream editRemoteFile is SFTP-only (PaneCommandAvailability).
     const staged = (S.editSessions || {})[entry.path];
     items.push(staged
       ? { label: "Finish Editing", action: () => finishEditing(entry) }
-      : { label: "Open for Editing…", action: () => openForEditing(entry) });
+      : { label: "Edit in Local Editor…", action: () => openForEditing(entry) });
   }
   if (remote) {
     items.push({ label: inMulti ? `Download ${targets.length} Items…` : "Download…", action: () => {
@@ -3217,6 +3218,7 @@ function closeModal(result) {
   $("modal-root").innerHTML = "";
   modalOpen = false;
   if (closeModal._resolve) { const r = closeModal._resolve; closeModal._resolve = null; r(result); }
+  if (closeModal._onClose) { const f = closeModal._onClose; closeModal._onClose = null; f(result); }
 }
 function modalShell(title) {
   modalOpen = true;
@@ -4456,6 +4458,7 @@ function paletteCommands() {
     go("Index Sheet (Gallery)", MOD + "+Return", () => openIndexSheet()),
     go("Calculate Folder Sizes", "", () => calculateDiskSizes()),
     go("Connect to Server…", MOD + "+Alt+K", () => connectServerModal()),
+    go("Manage Connections…", "", () => manageConnectionsModal()),
     ...(isRemotePath(S.path) && serverKind(parseRemoteUrl(S.path)?.id) === "sftp"
       ? [go("Open Remote Terminal", "", () => openTerminal(parseRemoteUrl(S.path).id))]
       : []),
@@ -6867,10 +6870,125 @@ async function refreshServers() {
   } catch (e) { S.servers = []; }
   renderSidebar();
 }
-async function connectServerModal(existing) {
+/* Manage Connections… (#55, upstream ConnectionsController): saved-server
+   table (Name | Server address) with Add / Edit… / Remove / Connect / Done.
+   Double-click connects; Enter is Done (upstream key equivalent). Editing
+   or removing returns to the sheet, like stacked native sheets. */
+function serverAddress(s) {
+  const kind = s.kind || "ftp";
+  const host = s.host || "";
+  const bracket = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const portPart = s.port ? `:${s.port}` : "";
+  const userPart = s.user ? `${s.user}@` : "";
+  const base = (s.path || "").replace(/^\/+/, "");
+  const bucket = base.split("/")[0] || "";
+  const pathPart = s.path ? (s.path.startsWith("/") ? s.path : "/" + s.path) : "";
+  if (kind === "sftp") return `sftp://${userPart}${bracket}${portPart}${pathPart}`;
+  if (kind === "smb") return `smb://${userPart}${host}${portPart}${base ? "/" + base : ""}`;
+  if (kind === "googleStorage") return `gs://${bucket}`;
+  if (kind === "azure") return `https://${host}${portPart}/${bucket}`;
+  if (kind === "s3") return bucket ? `s3://${bucket}${host ? ` (${host})` : ""}` : `s3://${host}`;
+  const scheme = s.protection === "implicit" ? "ftps" : s.protection === "plain" ? "ftp" : "ftpes";
+  return `${scheme}://${userPart}${bracket}${portPart}${pathPart}`;
+}
+async function manageConnectionsModal(preferredId) {
+  if (modalOpen) return;
+  const card = modalShell("Manage Connections");
+  card.classList.add("wide");
+  let servers = S.servers || [];
+  let selectedId = preferredId && servers.some((s) => s.id === preferredId) ? preferredId : null;
+  const scroll = document.createElement("div"); scroll.className = "conn-scroll";
+  const table = document.createElement("table"); table.className = "conn-table";
+  const thead = document.createElement("thead");
+  thead.innerHTML = "<tr><th>Name</th><th>Server address</th></tr>";
+  const tbody = document.createElement("tbody");
+  table.append(thead, tbody);
+  const empty = document.createElement("div"); empty.className = "modal-msg"; empty.textContent = "No saved servers yet. Use Add to connect to one.";
+  scroll.append(table);
+  const btns = document.createElement("div"); btns.className = "conn-btns";
+  const mkBtn = (label, primary) => { const b = document.createElement("button"); b.className = "modal-btn" + (primary ? " primary" : ""); b.textContent = label; b.type = "button"; return b; };
+  const addB = mkBtn("Add"), editB = mkBtn("Edit…"), removeB = mkBtn("Remove"), connectB = mkBtn("Connect", true), doneB = mkBtn("Done", true);
+  const spacer = document.createElement("span"); spacer.className = "spacer";
+  btns.append(addB, editB, removeB, spacer, connectB, doneB);
+  card.append(scroll, empty, btns);
+  const selected = () => servers.find((s) => s.id === selectedId) || null;
+  function renderRows() {
+    tbody.innerHTML = "";
+    for (const s of servers) {
+      const tr = document.createElement("tr");
+      if (s.id === selectedId) tr.className = "selected";
+      const nameTd = document.createElement("td"); nameTd.textContent = s.name || "";
+      const addrTd = document.createElement("td"); addrTd.textContent = serverAddress(s); addrTd.title = serverAddress(s);
+      tr.append(nameTd, addrTd);
+      tr.addEventListener("click", () => { selectedId = s.id; renderRows(); });
+      tr.addEventListener("dblclick", () => { selectedId = s.id; connectSelected(); });
+      tbody.appendChild(tr);
+    }
+    empty.style.display = servers.length ? "none" : "";
+    const has = !!selected();
+    editB.disabled = !has; removeB.disabled = !has; connectB.disabled = !has;
+  }
+  async function reload() {
+    await refreshServers();
+    servers = S.servers || [];
+    if (selectedId && !servers.some((s) => s.id === selectedId)) selectedId = null;
+    renderRows();
+  }
+  async function connectSelected() {
+    const s = selected(); if (!s) return;
+    closeModal(null);
+    if (s.kind === "smb") {
+      toast(`Mounting “${s.path || ""}” on ${s.host}…`);
+      try {
+        const local = await invoke("mount_server_share", { serverId: s.id });
+        await navigate(local, true);
+      } catch (e) { toast(String(e), true); }
+      return;
+    }
+    const start = s.path && s.path.trim() ? s.path.trim() : "/";
+    await navigate(remoteUrl(s.id, start), true);
+  }
+  async function editFlow(existing) {
+    const prevId = selectedId;
+    const wasEdit = !!(existing && existing.id);
+    const r = await new Promise((resolve) => {
+      closeModal(null);
+      connectServerModal(existing || undefined, { onClose: resolve });
+    });
+    if (r !== true) { await manageConnectionsModal(prevId); return; }
+    if (wasEdit) await manageConnectionsModal(prevId);
+  }
+  async function removeFlow() {
+    const s = selected(); if (!s) return;
+    const prevId = s.id;
+    await removeServerModal(s);
+    await manageConnectionsModal(prevId);
+  }
+  addB.addEventListener("click", () => editFlow(null));
+  editB.addEventListener("click", () => editFlow(selected()));
+  removeB.addEventListener("click", () => removeFlow());
+  connectB.addEventListener("click", () => connectSelected());
+  doneB.addEventListener("click", () => closeModal(null));
+  card.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); closeModal(null); }
+    else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (!servers.length) return;
+      const i = servers.findIndex((s) => s.id === selectedId);
+      const next = ev.key === "ArrowDown" ? Math.min(servers.length - 1, i + 1) : Math.max(0, i - 1);
+      selectedId = servers[Math.max(0, next)].id;
+      renderRows();
+    }
+  });
+  renderRows();
+  reload();
+  setTimeout(() => doneB.focus(), 30);
+}
+async function connectServerModal(existing, opts) {
   if (modalOpen) return;
   const ed = existing || {};
   const card = modalShell(ed.id ? "Edit Server" : "Connect to Server");
+  if (opts && opts.onClose) closeModal._onClose = opts.onClose;
   const mkLabel = (t) => { const l = document.createElement("label"); l.className = "modal-label"; l.textContent = t; return l; };
   const mkInput = (val, ph, type) => {
     const s = document.createElement("input");
@@ -7120,10 +7238,12 @@ async function connectServerModal(existing) {
   setTimeout(() => (ed.id ? nameI : addrI).focus(), 30);
 }
 async function removeServerModal(server) {
+  const isObject = ["s3", "azure", "googleStorage"].includes(server.kind || "ftp");
   const ok = await confirmModal({
-    title: `Remove “${server.name}”?`,
-    message: "The saved connection and its stored password are removed from this computer. Nothing on the server changes.",
-    names: [server.host],
+    title: `Remove “${server.name}” from Super Files?`,
+    message: isObject
+      ? "Its secret key is deleted from your keychain. Nothing in the bucket changes."
+      : "Nothing on the server changes.",
     confirmLabel: "Remove",
   });
   if (!ok) return;
