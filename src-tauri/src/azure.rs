@@ -412,6 +412,11 @@ fn parse_blob_list(xml: &str, prefix: &str) -> Result<Vec<(String, i64, bool)>, 
     Ok(items)
 }
 
+/// Download to an explicit path (lazy-cache temp sibling). Refuses overwrite.
+pub fn download_blob_to(cfg: &AzureConfig, container: &str, key: &str, dest: &Path) -> Result<(), String> {
+    download_blob(cfg, container, key, dest)
+}
+
 /// Download a blob to a local path. Refuses overwrite.
 pub fn download_blob(cfg: &AzureConfig, container: &str, key: &str, dest: &Path) -> Result<(), String> {
     if dest.exists() {

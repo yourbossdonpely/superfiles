@@ -1798,6 +1798,7 @@ function handleRowClick(entry, ev) {
   S.focusIndex = idx;
   renderAll();
   renderInspector();
+  scheduleRemotePrefetch();
 }
 async function toggleExpandAndRender(entry) { await toggleExpand(entry); }
 
@@ -3107,6 +3108,7 @@ function entryContextItems(entry) {
       const dl = (S.places || []).find((p) => p.name === "Downloads");
       downloadRemoteEntries(targets, (dl && dl.path) || S.home);
     } });
+    if (!entry.is_dir) items.push({ label: "Remove Download (evict cache)", action: () => evictRemoteEntries(targets.filter((t) => !t.is_dir)) });
     const scheme = (entry.path.split("://")[0] || "");
     if (!entry.is_dir && ["s3", "azure", "gs"].includes(scheme)) {
       items.push({ label: "Copy Download Link…", action: () => copyObjectDownloadLink(entry) });
@@ -7247,6 +7249,39 @@ async function chooseObjectVersion(entry, expected) {
     card.append(msg, sel, btns);
     setTimeout(() => restore.focus(), 30);
   });
+}
+/* Lazy-copy prefetch (#54): selection changes debounce into a bounded
+   backend prefetch (≤20 files / 256 MiB, Rust-enforced). Navigation
+   cancels the pending call (navSeq guard). */
+let prefetchTimer = null;
+function scheduleRemotePrefetch() {
+  clearTimeout(prefetchTimer);
+  if (!isRemotePath(S.path)) return;
+  const navSeq = S.navSeq || 0;
+  const dir = S.path;
+  const sel = selectedEntries().filter((e) => !e.is_dir);
+  if (!sel.length) return;
+  prefetchTimer = setTimeout(async () => {
+    if ((S.navSeq || 0) !== navSeq || S.path !== dir) return;
+    const r = parseRemoteUrl(dir);
+    if (!r) return;
+    try { await invoke("prefetch_remote_selection", { serverId: r.id, remoteDir: r.path }); } catch (e) { /* best-effort */ }
+  }, 400);
+}
+async function evictRemoteEntries(entries) {
+  const byServer = new Map();
+  for (const e of entries) {
+    const r = parseRemoteUrl(e.path);
+    if (!r) continue;
+    if (!byServer.has(r.id)) byServer.set(r.id, []);
+    byServer.get(r.id).push(r.path);
+  }
+  let total = 0;
+  for (const [id, paths] of byServer) {
+    try { total += await invoke("evict_remote_cached", { serverId: id, remotePaths: paths }); } catch (e) { /* ignore */ }
+  }
+  toast(total ? `Evicted ${total} cached file(s) back to placeholders.` : "Nothing cached to evict.");
+  await loadCurrent();
 }
 async function offerPendingUploads() {
   let pending = [];

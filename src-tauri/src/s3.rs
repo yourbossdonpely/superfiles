@@ -409,6 +409,11 @@ pub fn download_object(cfg: &S3Config, bucket: &str, key: &str, dest: &Path) -> 
     Ok(())
 }
 
+/// Download to an explicit path (lazy-cache temp sibling). Refuses overwrite.
+pub fn download_object_to(cfg: &S3Config, bucket: &str, key: &str, dest: &Path) -> Result<(), String> {
+    download_object(cfg, bucket, key, dest)
+}
+
 pub fn upload_object(cfg: &S3Config, bucket: &str, key: &str, data: &[u8]) -> Result<(), String> {
     // Refuse overwrite (NB3): HEAD first.
     let uri = format!("/{}/{}", uri_encode(bucket), uri_encode(key));

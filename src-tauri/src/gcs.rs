@@ -378,6 +378,11 @@ pub fn download_object(creds: &GcsCredentials, bucket: &str, key: &str, dest: &P
     Ok(())
 }
 
+/// Download to an explicit path (lazy-cache temp sibling). Refuses overwrite.
+pub fn download_object_to(creds: &GcsCredentials, bucket: &str, key: &str, dest: &Path) -> Result<(), String> {
+    download_object(creds, bucket, key, dest)
+}
+
 /// Upload bytes. Refuses overwrite via `ifGenerationMatch=0`.
 pub fn upload_object(creds: &GcsCredentials, bucket: &str, key: &str, data: &[u8]) -> Result<(), String> {
     let token = access_token(creds)?;

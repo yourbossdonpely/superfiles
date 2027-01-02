@@ -39,6 +39,7 @@ pub mod open_terminal;
 pub mod azure;
 pub mod gcs;
 pub mod upload_journal;
+pub mod lazy_copies;
 pub mod system_preview;
 pub mod s3;
 pub mod share_mount;
@@ -630,6 +631,32 @@ async fn download_into(server_id: String, remote_paths: Vec<String>, dest_dir: S
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_remote_cached(server_id: String, remote_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        let local = remote::fetch_cached(&server_id, &remote_path, &pw)?;
+        Ok(local.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prefetch_remote_selection(server_id: String, remote_dir: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::prefetch_selection(&server_id, &remote_dir, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn evict_remote_cached(server_id: String, remote_paths: Vec<String>) -> Result<usize, String> {
+    lazy_copies::evict(&server_id, &remote_paths)
 }
 
 #[tauri::command]
@@ -1426,6 +1453,9 @@ pub fn run() {
             list_pending_uploads,
             resume_upload,
             discard_upload,
+            fetch_remote_cached,
+            prefetch_remote_selection,
+            evict_remote_cached,
             trash_paths,
             delete_permanent,
             trash_stats,

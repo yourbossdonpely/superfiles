@@ -153,6 +153,26 @@ pub fn s3_bucket_prefix(remote_dir: &str) -> (String, String) {
     }
 }
 
+/// Lightweight listing row for the lazy-copy cache (#54).
+#[derive(Debug, Clone)]
+pub struct RemoteEntryLite {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: Option<i64>,
+    pub modified_ms: Option<i64>,
+}
+
+impl From<&RemoteEntry> for RemoteEntryLite {
+    fn from(e: &RemoteEntry) -> Self {
+        RemoteEntryLite {
+            name: e.name.clone(),
+            is_dir: e.is_dir,
+            size: e.size.map(|s| s as i64),
+            modified_ms: e.modified_ms.map(|v| v as i64),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteEntry {
     pub name: String,
@@ -878,18 +898,36 @@ fn list_gcs(profile: &ServerProfile, dir: &str, password: &str, server_id: &str)
 pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<RemoteEntry>, String> {
     check_remote_path(dir)?;
     let profile = find_server(server_id)?;
-    if is_gcs(&profile) {
-        return list_gcs(&profile, dir, password, server_id);
+    let listed = if is_gcs(&profile) {
+        list_gcs(&profile, dir, password, server_id)
+    } else if is_azure(&profile) {
+        list_azure(&profile, dir, password, server_id)
+    } else if is_s3(&profile) {
+        list_s3(&profile, dir, password, server_id)
+    } else if is_sftp(&profile) {
+        crate::sftp::list_sftp(server_id, dir, password, vault_get(&key_vault_id(server_id)).as_deref())
+    } else {
+        let entries = list_remote_ftp(server_id, dir, password, &profile)?;
+        let lites: Vec<RemoteEntryLite> = entries.iter().map(RemoteEntryLite::from).collect();
+        if let Ok(eager) = crate::lazy_copies::apply_listing(server_id, dir, &lites) {
+            for remote_path in eager {
+                let _ = fetch_cached(server_id, &remote_path, password);
+            }
+        }
+        return Ok(entries);
+    };
+    let entries = listed?;
+    // Lazy-copy bookkeeping (#54): placeholders + bounded eager set.
+    let lites: Vec<RemoteEntryLite> = entries.iter().map(RemoteEntryLite::from).collect();
+    if let Ok(eager) = crate::lazy_copies::apply_listing(server_id, dir, &lites) {
+        for remote_path in eager {
+            let _ = fetch_cached(server_id, &remote_path, password);
+        }
     }
-    if is_azure(&profile) {
-        return list_azure(&profile, dir, password, server_id);
-    }
-    if is_s3(&profile) {
-        return list_s3(&profile, dir, password, server_id);
-    }
-    if is_sftp(&profile) {
-        return crate::sftp::list_sftp(server_id, dir, password, vault_get(&key_vault_id(server_id)).as_deref());
-    }
+    Ok(entries)
+}
+
+fn list_remote_ftp(server_id: &str, dir: &str, password: &str, profile: &ServerProfile) -> Result<Vec<RemoteEntry>, String> {
     let mut ftp = connect_stream(&profile, password)?;
     let result = (|| {
         if let Ok(lines) = ftp.mlsd(Some(dir)) {
@@ -1085,28 +1123,88 @@ pub fn move_remote(server_id: &str, from: &str, dest_dir: &str, password: &str) 
     finish(ftp, result)
 }
 
-/// Download one remote file into a fresh temp dir; returns the local path.
-pub fn download_temp(server_id: &str, remote_path: &str, password: &str) -> Result<String, String> {
+/// Fetch one remote file into the lazy cache (#54) and return its local
+/// path. Already-fetched files return immediately (no re-download).
+pub fn fetch_cached(server_id: &str, remote_path: &str, password: &str) -> Result<PathBuf, String> {
     check_remote_path(remote_path)?;
+    crate::lazy_copies::fetch_one(server_id, remote_path, |tmp| {
+        // Backend transfer into the temp placeholder sibling.
+        raw_download_to(server_id, remote_path, password, tmp)
+    })
+}
+
+fn raw_download_to(server_id: &str, remote_path: &str, password: &str, dest: &Path) -> Result<(), String> {
     let profile = find_server(server_id)?;
-    if is_sftp(&profile) {
-        return crate::sftp::download_temp_sftp(server_id, remote_path, password, vault_get(&key_vault_id(server_id)).as_deref());
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        return crate::gcs::download_object_to(&creds, &bucket, &key, dest);
     }
-    let name = remote_path.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(remote_path);
+        return crate::azure::download_blob_to(&cfg, &container, &key, dest);
+    }
+    if is_s3(&profile) {
+        let cfg = s3_config(&profile, password);
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        return crate::s3::download_object_to(&cfg, &bucket, &key, dest);
+    }
+    if is_sftp(&profile) {
+        return crate::sftp::download_to_sftp(server_id, remote_path, dest, password, vault_get(&key_vault_id(server_id)).as_deref());
+    }
     let mut ftp = connect_stream(&profile, password)?;
     let result = (|| {
-        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("superfiles-remote-{}-{}", std::process::id(), nanos));
-        fs::create_dir_all(&dir).map_err(|e| format!("Could not stage the download: {}", e))?;
-        let dest = dir.join(sanitize_local_name(name));
-        let mut out = fs::File::create(&dest).map_err(|e| format!("Could not stage the download: {}", e))?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dest)
+            .map_err(|e| format!("Could not write '{}': {}", dest.display(), e))?;
         ftp.retr(remote_path, |stream| {
             std::io::copy(stream, &mut out).map(|_| ()).map_err(suppaftp::FtpError::ConnectionError)
         })
-        .map_err(|e| format!("Could not download '{}': {}", remote_path, ftp_error(e)))?;
-        Ok(dest.to_string_lossy().into_owned())
+        .map_err(|e| format!("Could not download '{}': {}", remote_path, ftp_error(e)))
     })();
     finish(ftp, result)
+}
+
+/// Bounded selection prefetch (#54): ≤20 files, ≤256 MiB (upstream rule).
+pub fn prefetch_selection(server_id: &str, remote_dir: &str, password: &str) -> Result<Vec<String>, String> {
+    let Some(rec) = crate::lazy_copies::entry_record(server_id, remote_dir) else { return Ok(Vec::new()) };
+    let _ = rec;
+    let entries = list_remote(server_id, remote_dir, password)?;
+    let lites: Vec<RemoteEntryLite> = entries.iter().filter(|e| !e.is_dir).map(RemoteEntryLite::from).collect();
+    if lites.len() > crate::lazy_copies::PREFETCH_MAX_FILES {
+        return Ok(Vec::new());
+    }
+    let records: Vec<crate::lazy_copies::LazyEntry> = lites
+        .iter()
+        .filter_map(|e| {
+            let rp = if remote_dir == "/" { format!("/{}", e.name) } else { format!("{}/{}", remote_dir.trim_end_matches('/'), e.name) };
+            crate::lazy_copies::entry_record(server_id, &rp)
+        })
+        .collect();
+    let chosen = crate::lazy_copies::prefetch_candidates(&records);
+    let mut fetched = Vec::new();
+    for rec in chosen {
+        if fetch_cached(server_id, &rec.remote_path, password).is_ok() {
+            fetched.push(rec.remote_path);
+        }
+    }
+    Ok(fetched)
+}
+
+/// Download one remote file into a fresh temp dir; returns the local path.
+/// Goes through the lazy cache (#54): repeated opens reuse fetched bytes,
+/// and the returned path is the cache slot (stable, reused).
+pub fn download_temp(server_id: &str, remote_path: &str, password: &str) -> Result<String, String> {
+    check_remote_path(remote_path)?;
+    let profile = find_server(server_id)?;
+    if is_sftp(&profile) || is_s3(&profile) || is_azure(&profile) || is_gcs(&profile) {
+        let local = fetch_cached(server_id, remote_path, password)?;
+        return Ok(local.to_string_lossy().into_owned());
+    }
+    let _ = profile;
+    // FTP also goes through the shared lazy cache now (#54).
+    let local = fetch_cached(server_id, remote_path, password)?;
+    Ok(local.to_string_lossy().into_owned())
 }
 
 pub(crate) fn sanitize_local_name(name: &str) -> String {

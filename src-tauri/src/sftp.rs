@@ -574,6 +574,28 @@ pub fn move_sftp(server_id: &str, from: &str, dest_dir: &str, password: &str, ke
     result
 }
 
+/// Download to an explicit destination (lazy-cache temp sibling).
+pub fn download_to_sftp(server_id: &str, remote_path: &str, dest: &Path, password: &str, key_passphrase: Option<&str>) -> Result<(), String> {
+    crate::remote::check_remote_path(remote_path)?;
+    let profile = crate::remote::find_server(server_id)?;
+    let conn = block_on(connect_async(&profile, password, key_passphrase, &[], &[]))?;
+    let result = block_on(async {
+        let mut remote = conn.sftp.open(remote_path).await.map_err(|e| sftp_error("download", remote_path, e))?;
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .await
+            .map_err(|e| format!("Could not write '{}': {}", dest.display(), e))?;
+        tokio::io::copy(&mut remote, &mut out).await.map_err(|e| format!("Could not download '{}': {}", remote_path, e))?;
+        use tokio::io::AsyncWriteExt as _;
+        out.shutdown().await.map_err(|e| format!("Could not download '{}': {}", remote_path, e))?;
+        Ok::<(), String>(())
+    });
+    block_on(conn.ssh.disconnect());
+    result
+}
+
 pub fn download_temp_sftp(server_id: &str, remote_path: &str, password: &str, key_passphrase: Option<&str>) -> Result<String, String> {
     crate::remote::check_remote_path(remote_path)?;
     let profile = crate::remote::find_server(server_id)?;
