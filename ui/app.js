@@ -3107,6 +3107,11 @@ function entryContextItems(entry) {
       const dl = (S.places || []).find((p) => p.name === "Downloads");
       downloadRemoteEntries(targets, (dl && dl.path) || S.home);
     } });
+    const scheme = (entry.path.split("://")[0] || "");
+    if (!entry.is_dir && ["s3", "azure", "gs"].includes(scheme)) {
+      items.push({ label: "Copy Download Link…", action: () => copyObjectDownloadLink(entry) });
+      items.push({ label: "Object Details…", action: () => showObjectDetails(entry) });
+    }
   } else {
     items.push({ label: revealLabel, action: () => invoke("reveal_path", { path: targets[0].path }).catch((e) => toast(String(e), true)) });
   }
@@ -7159,6 +7164,110 @@ async function closeEditsForServer(serverId) {
     }
   }
 }
+/* Object features (#53): Copy Download Link (1h/1d/7d, upstream choices),
+   Object Details + Version History restore. Cloud objects only. */
+async function copyObjectDownloadLink(entry) {
+  const r = parseRemoteUrl(entry.path);
+  if (!r) return;
+  const hours = await promptModal({ title: "Copy Download Link", label: "Expires in hours (1, 24, or 168)", value: "24", confirmLabel: "Copy" });
+  if (!hours) return;
+  const secs = Math.round((parseFloat(hours) || 0) * 3600);
+  if (!(secs >= 3600 && secs <= 604800)) { toast("Expiry must be between 1 hour and 7 days.", true); return; }
+  try {
+    const link = await invoke("object_download_link", { serverId: r.id, remotePath: r.path, expiresSecs: secs });
+    await navigator.clipboard.writeText(link);
+    toast("Download link copied — anyone with it can download until it expires.");
+  } catch (e) { toast(String(e), true); }
+}
+async function showObjectDetails(entry) {
+  const r = parseRemoteUrl(entry.path);
+  if (!r) return;
+  let details;
+  try {
+    details = await invoke("object_details", { serverId: r.id, remotePath: r.path });
+  } catch (e) { toast(String(e), true); return; }
+  return new Promise((resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell(entry.name);
+    const pre = document.createElement("pre");
+    pre.style.cssText = "white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:38vh;overflow:auto;margin:8px 0";
+    const sorted = [...(details.headers || [])].sort((a, b) => a[0].localeCompare(b[0]));
+    pre.textContent = sorted.map(([k, v]) => `${k}: ${v}`).join("\n") || "(no headers)";
+    const btns = document.createElement("div"); btns.className = "modal-btns";
+    const closeB = document.createElement("button"); closeB.className = "modal-btn"; closeB.textContent = "Close";
+    closeB.addEventListener("click", () => closeModal(false));
+    const histB = document.createElement("button"); histB.className = "modal-btn"; histB.textContent = "Version History…";
+    histB.addEventListener("click", async () => {
+      closeModal(false);
+      await chooseObjectVersion(entry, details);
+    });
+    btns.append(closeB, histB);
+    card.append(pre, btns);
+    setTimeout(() => closeB.focus(), 30);
+  });
+}
+async function chooseObjectVersion(entry, expected) {
+  const r = parseRemoteUrl(entry.path);
+  if (!r) return;
+  let revisions;
+  try {
+    revisions = await invoke("object_versions", { serverId: r.id, remotePath: r.path });
+  } catch (e) { toast(String(e), true); return; }
+  const previous = (revisions || []).filter((v) => !v.is_latest && v.id !== "null");
+  if (!previous.length) {
+    toast("No previous versions are available.");
+    return;
+  }
+  return new Promise(async (resolve) => {
+    closeModal._resolve = resolve;
+    const card = modalShell(entry.name);
+    const msg = document.createElement("div"); msg.className = "modal-msg";
+    msg.textContent = "Restore the selected version as the current object?";
+    const sel = document.createElement("select"); sel.className = "modal-input";
+    for (const v of previous) {
+      const when = v.modified_ms ? new Date(v.modified_ms).toLocaleString() : "unknown date";
+      sel.add(new Option(`${when} · ${formatSize(v.size)} · ${v.id}`, v.id));
+    }
+    const btns = document.createElement("div"); btns.className = "modal-btns";
+    const cancel = document.createElement("button"); cancel.className = "modal-btn"; cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => closeModal(false));
+    const restore = document.createElement("button"); restore.className = "modal-btn primary"; restore.textContent = "Restore Version";
+    restore.addEventListener("click", async () => {
+      try {
+        await invoke("restore_object_version", {
+          serverId: r.id, remotePath: r.path, revisionId: sel.value,
+          expectedEtag: expected.etag || "", expectedVersion: expected.version || null,
+        });
+        closeModal(true);
+        toast("Version restored.");
+        loadCurrent().catch(() => {});
+      } catch (e) { toast(String(e), true); }
+    });
+    btns.append(cancel, restore);
+    card.append(msg, sel, btns);
+    setTimeout(() => restore.focus(), 30);
+  });
+}
+async function offerPendingUploads() {
+  let pending = [];
+  try { pending = await invoke("list_pending_uploads"); } catch (e) { return; }
+  if (!pending || !pending.length) return;
+  for (const t of pending) {
+    const go = await confirmModal({
+      title: `Resume interrupted upload?`,
+      message: `“${baseName(t.source)}” was still uploading when Super Files closed. Resume it now?`,
+      confirmLabel: "Resume",
+    });
+    if (go) {
+      try {
+        await invoke("resume_upload", { ticketId: t.id });
+        toast(`Resumed upload of ${baseName(t.source)}.`);
+      } catch (e) { toast(String(e), true); }
+    } else {
+      try { await invoke("discard_upload", { ticketId: t.id }); } catch (e) { /* already gone */ }
+    }
+  }
+}
 async function downloadRemoteEntries(entries, destDir) {
   const byServer = new Map();
   for (const e of entries) {
@@ -9990,6 +10099,7 @@ function shownAfterClosing(shown, closed, newCount) {
   S.trashPaths = S.places.filter((p) => p.kind === "trash").map((p) => p.path);
   renderSidebar();
   refreshServers().catch(() => {});
+  setTimeout(() => { offerPendingUploads().catch(() => {}); }, 1200);
   refreshIndexStatus().then((st) => {
     if (st === "ready") invoke("start_index_watcher").catch(() => {});
     startLiveSearchPolling();

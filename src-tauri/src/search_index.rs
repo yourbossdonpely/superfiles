@@ -359,6 +359,12 @@ fn keyfile_path() -> Option<PathBuf> {
     })
 }
 
+/// Shared app encryption key (upload tickets reuse the index key so no
+/// second secret is ever stored). None when no cache dir exists.
+pub fn journal_key_hex() -> Option<String> {
+    load_or_create_index_key().ok()
+}
+
 fn load_or_create_index_key() -> Result<String, String> {
     if let Some(existing) = crate::remote::vault_get(INDEX_KEY_ACCOUNT) {
         if is_valid_hex_key(&existing) {

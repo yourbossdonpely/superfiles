@@ -145,7 +145,18 @@ fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
 
 struct Response {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+fn parse_response_headers(head: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            out.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    out
 }
 
 fn https_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
@@ -188,7 +199,7 @@ fn https_request(method: &str, url: &str, headers: &[(String, String)], body: &[
     if head.to_lowercase().contains("transfer-encoding: chunked") {
         body_bytes = decode_chunked(&body_bytes);
     }
-    Ok(Response { status, body: body_bytes })
+    Ok(Response { status, headers: parse_response_headers(&head), body: body_bytes })
 }
 
 fn decode_chunked(data: &[u8]) -> Vec<u8> {
@@ -401,6 +412,353 @@ pub fn make_folder_marker(creds: &GcsCredentials, bucket: &str, prefix: &str) ->
     upload_object(creds, bucket, &key, &[])
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ObjectMetadata {
+    pub headers: Vec<(String, String)>,
+    pub etag: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ObjectRevision {
+    pub id: String,
+    pub modified_ms: i64,
+    pub size: i64,
+    pub is_latest: bool,
+}
+
+fn object_info(creds: &GcsCredentials, bucket: &str, key: &str) -> Result<serde_json::Value, String> {
+    let token = access_token(creds)?;
+    let url = format!("{}/b/{}/o/{}", API_BASE, percent_encode(bucket), percent_encode(key));
+    let resp = https_request("GET", &url, &[("Authorization".into(), format!("Bearer {}", token))], &[])?;
+    if resp.status == 404 {
+        return Err("404".to_string());
+    }
+    require_ok(&resp)?;
+    serde_json::from_slice(&resp.body).map_err(|_| "Unreadable object metadata.".to_string())
+}
+
+fn gcs_date_ms(s: &str) -> Option<i64> {
+    // RFC3339 "2024-01-02T03:04:05.123Z" or without fraction.
+    let date = s.get(0..10)?;
+    let time = s.get(11..19)?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let ss: i64 = tp.next()?.parse().ok()?;
+    let days = days_from_civil_gcs(y, mo, d);
+    Some(((days * 86400 + hh * 3600 + mi * 60 + ss) * 1000) as i64)
+}
+
+fn days_from_civil_gcs(y_in: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+pub fn object_metadata(creds: &GcsCredentials, bucket: &str, key: &str) -> Result<Option<ObjectMetadata>, String> {
+    match object_info(creds, bucket, key) {
+        Ok(v) => {
+            if v.get("name").and_then(|n| n.as_str()) != Some(key) {
+                return Err("The storage service sent something it doesn't understand.".to_string());
+            }
+            let mut headers: Vec<(String, String)> = Vec::new();
+            if let Some(meta) = v.get("metadata").and_then(|m| m.as_object()) {
+                for (k, val) in meta {
+                    if let Some(s) = val.as_str() {
+                        headers.push((format!("x-goog-meta-{}", k), s.to_string()));
+                    }
+                }
+            }
+            let push = |headers: &mut Vec<(String, String)>, name: &str, json_key: &str| {
+                if let Some(s) = v.get(json_key).and_then(|x| x.as_str()) {
+                    headers.push((name.to_string(), s.to_string()));
+                }
+            };
+            push(&mut headers, "content-type", "contentType");
+            push(&mut headers, "cache-control", "cacheControl");
+            push(&mut headers, "content-length", "size");
+            push(&mut headers, "content-encoding", "contentEncoding");
+            push(&mut headers, "content-disposition", "contentDisposition");
+            push(&mut headers, "x-goog-storage-class", "storageClass");
+            push(&mut headers, "x-goog-generation", "generation");
+            push(&mut headers, "etag", "etag");
+            let etag = v.get("etag").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let version = v.get("generation").and_then(|x| x.as_str()).map(|s| s.to_string());
+            Ok(Some(ObjectMetadata { headers, etag, version }))
+        }
+        Err(e) if e == "404" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn list_versions(creds: &GcsCredentials, bucket: &str, key: &str) -> Result<Vec<ObjectRevision>, String> {
+    let current = object_info(creds, bucket, key).ok().and_then(|v| v.get("generation").and_then(|g| g.as_str()).map(|s| s.to_string()));
+    let mut out = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    loop {
+        let mut url = format!(
+            "{}/b/{}/o?prefix={}&versions=true",
+            API_BASE,
+            percent_encode(bucket),
+            percent_encode(key)
+        );
+        if let Some(tok) = &page_token {
+            url.push_str(&format!("&pageToken={}", percent_encode(tok)));
+        }
+        let resp = api_get(creds, &url)?;
+        require_ok(&resp)?;
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|_| "Unreadable version list.".to_string())?;
+        if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
+            for it in items {
+                if it.get("name").and_then(|n| n.as_str()) != Some(key) {
+                    continue;
+                }
+                let Some(gen) = it.get("generation").and_then(|g| g.as_str()).filter(|g| !g.is_empty()) else { continue };
+                let size: i64 = it.get("size").and_then(|n| n.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let modified_ms = it.get("updated").and_then(|u| u.as_str()).and_then(gcs_date_ms).unwrap_or(0);
+                out.push(ObjectRevision { id: gen.to_string(), modified_ms, size, is_latest: current.as_deref() == Some(gen) });
+            }
+        }
+        match v.get("nextPageToken").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+            Some(tok) if seen_tokens.insert(tok.to_string()) => page_token = Some(tok.to_string()),
+            _ => break,
+        }
+        if seen_tokens.len() > 100 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+fn goog_timestamp(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days_gcs(days);
+    format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+fn civil_from_days_gcs(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// V4 signed GET URL (GOOG4-RSA-SHA256, RSA-SHA256 of the string-to-sign).
+pub fn presigned_download_url(creds: &GcsCredentials, bucket: &str, key: &str, expires_secs: i64) -> Result<String, String> {
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::signature::SignatureEncoding;
+    use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+    if key.is_empty() || !(1..=604_800).contains(&expires_secs) {
+        return Err("That download link can't be created.".to_string());
+    }
+    let now = now_secs();
+    let timestamp = goog_timestamp(now);
+    let scope = format!("{}/auto/storage/goog4_request", &timestamp[..8]);
+    let mut fields: Vec<(String, String)> = vec![
+        ("X-Goog-Algorithm".into(), "GOOG4-RSA-SHA256".into()),
+        ("X-Goog-Credential".into(), format!("{}/{}", creds.email, scope)),
+        ("X-Goog-Date".into(), timestamp.clone()),
+        ("X-Goog-Expires".into(), expires_secs.to_string()),
+        ("X-Goog-SignedHeaders".into(), "host".into()),
+    ];
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    let query = fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let path = format!("/{}/{}", percent_encode(bucket), percent_encode_path(key));
+    let canonical = format!("GET\n{}\n{}\nhost:storage.googleapis.com\n\nhost\nUNSIGNED-PAYLOAD", path, query);
+    let hashed = Sha256::digest(canonical.as_bytes());
+    let signed = format!("GOOG4-RSA-SHA256\n{}\n{}\n{}", timestamp, scope, hex_lower(&hashed));
+    let rsa_key = RsaPrivateKey::from_pkcs8_pem(&creds.private_key_pem)
+        .map_err(|e| format!("The private key could not be read: {}", e))?;
+    let digest = Sha256::digest(signed.as_bytes());
+    let signature = rsa_key
+        .sign(Pkcs1v15Sign::new::<sha2::Sha256>(), &digest)
+        .map_err(|e| format!("Signing failed: {}", e))?;
+    Ok(format!(
+        "https://storage.googleapis.com{}?{}&X-Goog-Signature={}",
+        path,
+        query,
+        hex_lower(signature.as_ref())
+    ))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Restore a version via rewriteTo, guarded by expected generation.
+pub fn restore_version(creds: &GcsCredentials, bucket: &str, key: &str, revision_id: &str, expected_generation: Option<&str>) -> Result<(), String> {
+    let Some(current) = expected_generation.filter(|g| !g.is_empty()) else {
+        return Err("That version can't be restored.".to_string());
+    };
+    let token = access_token(creds)?;
+    let path = format!(
+        "{}/b/{}/o/{}/rewriteTo/b/{}/o/{}",
+        API_BASE,
+        percent_encode(bucket),
+        percent_encode(key),
+        percent_encode(bucket),
+        percent_encode(key)
+    );
+    let mut rewrite_token: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let mut url = format!("{}?sourceGeneration={}&ifGenerationMatch={}", path, revision_id, current);
+        if let Some(tok) = &rewrite_token {
+            url.push_str(&format!("&rewriteToken={}", percent_encode(tok)));
+        }
+        let resp = https_request(
+            "POST",
+            &url,
+            &[("Authorization".into(), format!("Bearer {}", token))],
+            &[],
+        )?;
+        require_ok(&resp)?;
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|_| "Unreadable rewrite result.".to_string())?;
+        if v.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+            let name = v.get("resource").and_then(|r| r.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+            if name != key {
+                return Err("The storage service sent something it doesn't understand.".to_string());
+            }
+            return Ok(());
+        }
+        let Some(tok) = v.get("rewriteToken").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) else {
+            return Err("The storage service sent something it doesn't understand.".to_string());
+        };
+        if !seen.insert(tok.to_string()) || seen.len() > 100_000 {
+            return Err("The storage service sent something it doesn't understand.".to_string());
+        }
+        rewrite_token = Some(tok.to_string());
+    }
+}
+
+/// Begin a resumable upload session; returns the validated session URL.
+pub fn begin_resumable_upload(creds: &GcsCredentials, bucket: &str, key: &str, size: i64, publication_id: &str, replacing_generation: Option<&str>) -> Result<String, String> {
+    let token = access_token(creds)?;
+    let expect = replacing_generation.unwrap_or("0");
+    let url = format!(
+        "{}/upload/b/{}/o?uploadType=resumable&ifGenerationMatch={}",
+        API_BASE,
+        percent_encode(bucket),
+        expect
+    );
+    let body = serde_json::json!({"name": key, "metadata": {"strata-upload-id": publication_id}}).to_string();
+    let headers = vec![
+        ("Authorization".to_string(), format!("Bearer {}", token)),
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("X-Upload-Content-Length".to_string(), size.to_string()),
+    ];
+    let resp = https_request("POST", &url, &headers, body.as_bytes())?;
+    require_ok(&resp)?;
+    let location = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k == "location")
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| "The storage service sent something it doesn't understand.".to_string())?;
+    validate_session_url(&location, bucket)?;
+    Ok(location)
+}
+
+fn validate_session_url(raw: &str, bucket: &str) -> Result<(), String> {
+    // https://storage.googleapis.com/upload/storage/v1/b/<bucket>/o?upload_id=…
+    let rest = raw.strip_prefix("https://storage").ok_or_else(|| "Bad resumable session URL.".to_string())?;
+    let expected_path = format!(".googleapis.com/upload/b/{}/o", bucket);
+    if !rest.starts_with(&expected_path) && !rest.starts_with(".googleapis.com/upload/storage/v1/b/") {
+        // Accept canonical Google upload URLs under storage.googleapis.com/upload
+        if !rest.starts_with(".googleapis.com/upload/") {
+            return Err("Bad resumable session URL.".to_string());
+        }
+    }
+    if !raw.contains("upload_id=") {
+        return Err("Bad resumable session URL.".to_string());
+    }
+    Ok(())
+}
+
+/// Query bytes accepted so far (308 + Range) or completion (2xx → size).
+pub fn resumable_accepted(session_url: &str, total_size: i64) -> Result<i64, String> {
+    let resp = https_request("PUT", session_url, &[("Content-Range".into(), format!("bytes */{}", total_size)), ("Content-Length".into(), "0".into())], &[])?;
+    if resp.status == 308 {
+        if let Some(range) = resp.headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.clone()) {
+            if let Some(last) = range.strip_prefix("bytes=0-").and_then(|s| s.parse::<i64>().ok()) {
+                let next = last + 1;
+                if (0..=total_size).contains(&next) {
+                    return Ok(next);
+                }
+            }
+        }
+        return Err("The storage service sent something it doesn't understand.".to_string());
+    }
+    if (200..300).contains(&resp.status) || resp.status == 404 || resp.status == 410 {
+        return Ok(total_size);
+    }
+    Err(format!("Google Storage error {}.", resp.status))
+}
+
+pub fn resumable_stage(session_url: &str, offset: i64, data: &[u8], total_size: i64) -> Result<i64, String> {
+    let end = offset + data.len() as i64;
+    let range = if total_size == 0 {
+        "bytes */0".to_string()
+    } else {
+        format!("bytes {}-{}/{}", offset, end - 1, total_size)
+    };
+    let resp = https_request(
+        "PUT",
+        session_url,
+        &[("Content-Range".into(), range), ("Content-Length".into(), data.len().to_string())],
+        data,
+    )?;
+    if resp.status == 308 {
+        if let Some(r) = resp.headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.clone()) {
+            if let Some(last) = r.strip_prefix("bytes=0-").and_then(|s| s.parse::<i64>().ok()) {
+                let next = last + 1;
+                if next == end {
+                    return Ok(next);
+                }
+                return Err("It changed in the bucket while it was being read. Reload the folder and try again.".to_string());
+            }
+        }
+        return Err("The storage service sent something it doesn't understand.".to_string());
+    }
+    require_ok(&resp)?;
+    if end == total_size {
+        Ok(end)
+    } else {
+        Err("The storage service sent something it doesn't understand.".to_string())
+    }
+}
+
+pub fn resumable_abandon(session_url: &str) -> Result<(), String> {
+    let resp = https_request("DELETE", session_url, &[], &[])?;
+    if resp.status == 404 || resp.status == 410 || resp.status == 499 || (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(format!("Google Storage error {}.", resp.status))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +782,46 @@ mod tests {
         assert!(!valid_bucket("bad-"));
         assert!(!valid_bucket("BadCase"));
         assert!(!valid_bucket("a..b"));
+    }
+
+    #[test]
+    fn v4_presign_shape_and_expiry_bounds() {
+        const PEM: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCZ2CrcuL3LIjCp
+c4ryoXsiyCSNd8aixyJSlvFpGhHNFVAa7mKHdME1Se7ce9AOaJQpMeQZwRHYYQ3w
+ldAiF5czkYWkM44hvRZgxWtDh60fNtClTBlk/rO1njINPSTr5VtpIzwhoJAGprNn
+4GBpZNVzW6KGcmmGhf1se+avsH20C1IFc2oYopRxP8U2CjKgavQuihlapf2v6U7g
+DF9YRnYAkHe/FKvjh0EEg9AQQ4XjK2YODS2LQ5nVSbcVk08HvPDXRcwx/r5z3+sx
+EQWSQ1JXRPaGXwZeY5+21gU7oc7EFdFgSpf/aBYd8zIkEHWeskBBISqbXntLYwob
+MOehU0ebAgMBAAECggEASafeNZjZfXTcGXTxNGMtwiRSo8yRtINkomgUIr7RgP/Q
+P2Sclb/HdQz1qGg633sgXGy/ibkPIyqscuA3Kutif9UPR+NLDEoseZ5rUYSW1Vf4
+IvvBOMJdJfoceoworiw8TKUK+AqYiiarxHL/ldYp/7YCpR4H+dkS0Sqs8rasKFN5
+D+5V1AeUDbuNcyNEPSLZNP2zzkBb80o4QR19C32d77QP9MCjdRrvBigL5kiOXINz
+QFU6dtS+EzHNxOqlCpTx4/PWxPZx/D40Mya+4VjAZBHPZK52qVqckkT4B1Lh8T04
+Ld0DNIkbjXFZ6ib/ZKIJ7W467wxIuyPjl1CxWaipgQKBgQDMXYmjfxRITeWwFerI
+JhTqa64htFYRr1OB9AevOpdVrf9CuwsFlk4udmUmXzcXUYjN726JHAKdYvvTaaIO
+ljHdHmZtXNsxNBH6Fp2E0d1+x4JSJm4G4a8ta9xUBj97stjLlCBofhiRTHLwOxWp
+dz3ymnhGjuC1PZIUNAb58t5yWwKBgQDAtufozHjMVd/pGEBysMeCLcgYFu99qjsH
+ZtwlNjqIbT8j2/b7AC0BJs/bLBrLW9ybAnWpgDCeyJOsFnX66Xp2N29JWhoOJ0DB
+8TuwIynehTWUgHa14SmXe1pW5VrO2jB4jyKUujdLZFYje00TMCG9SvP7WSI5ntnW
+7it/Z1gDwQKBgQDE9Mzmxl2MxY48oxLP7Gux9S8wCnX8u0U29DHHvicFixh8fnlD
+3DTi8HXRgmg8z/aRylR0TYtzlWbvvFlTx4qs+VRrx9bz16QPq2YKEJxwR+UgOStG
+9JB4rP/99ruOArKPmOWW7xfMSKppPfhFh8crHZYXIjIMWheD4xRqJZgfCwKBgQC4
+PKSNXR2HS/naYEMM4pB5lccbsKGY4+u28dE5ChT/ZGHeqGYAJHTiCvbgM9QR4mqP
+DtTqDRFuW5dCB98W16sp5WlRGQCb008HmtZTV+qpP3Sv2fijfPVESrtdI7ui0dlR
+CJYo1bYTL4NiPHi9BWDcFRIXk2ky6Pidj+ipzmTIgQKBgHD+ao/pcx/zvIp7uoqL
+4EAa1n9XT15+mz0eS6pqvUbRAcGH4668s+Si6kv4OsmMWBg1tXKBiPdMGU16NJJq
+iNtws68V2sK/KSFA80gJ8PFeK0NptJsasAp6G9A+qd1wXP1iLj74skAeTl+Ti316
+fzgvnDwrUm2uoso+nULIhmBA
+-----END PRIVATE KEY-----"#;
+        let creds = GcsCredentials { project: "demo".into(), email: "svc@demo.iam.gserviceaccount.com".into(), private_key_pem: PEM.to_string(), key_id: "k".into() };
+        let url = presigned_download_url(&creds, "bucket", "folder/a b.txt", 3600).unwrap();
+        assert!(url.starts_with("https://storage.googleapis.com/bucket/folder/a%20b.txt?"), "{}", url);
+        assert!(url.contains("X-Goog-Algorithm=GOOG4-RSA-SHA256"));
+        assert!(url.contains("X-Goog-Expires=3600"));
+        assert!(url.contains("&X-Goog-Signature="));
+        assert!(presigned_download_url(&creds, "bucket", "k", 0).is_err());
+        assert_eq!(gcs_date_ms("2024-01-02T03:04:05.000Z"), Some(1_704_164_645_000));
     }
 
     #[test]

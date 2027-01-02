@@ -162,6 +162,24 @@ pub struct RemoteEntry {
     pub size: Option<u64>,
     pub modified_ms: Option<i128>,
     pub extension: Option<String>,
+    /// Object version id for cloud objects (S3/Azure/GCS), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectMetadataView {
+    pub headers: Vec<(String, String)>,
+    pub etag: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectRevisionView {
+    pub id: String,
+    pub modified_ms: i64,
+    pub size: i64,
+    pub is_latest: bool,
 }
 
 pub fn default_port(protection: &str) -> u16 {
@@ -731,6 +749,7 @@ fn list_s3(profile: &ServerProfile, dir: &str, password: &str, server_id: &str) 
                 size: None,
                 modified_ms: None,
                 extension: None,
+                version_id: None,
             })
             .collect());
     }
@@ -751,6 +770,7 @@ fn list_s3(profile: &ServerProfile, dir: &str, password: &str, server_id: &str) 
                 size: e.size,
                 modified_ms: e.modified_ms.map(|v| v as i128),
                 extension,
+                version_id: e.version_id,
             }
         })
         .collect())
@@ -775,6 +795,7 @@ fn entry_from_name(server_id: &str, dir: &str, name: &str, is_dir: bool, is_syml
         size,
         modified_ms,
         extension,
+        version_id: None,
     }
 }
 
@@ -809,6 +830,7 @@ fn list_azure(profile: &ServerProfile, dir: &str, password: &str, server_id: &st
                 size: (!is_prefix && size >= 0).then_some(size as u64),
                 modified_ms: None,
                 extension,
+                version_id: None,
             }
         })
         .collect())
@@ -829,6 +851,7 @@ fn list_gcs(profile: &ServerProfile, dir: &str, password: &str, server_id: &str)
                 size: None,
                 modified_ms: None,
                 extension: None,
+                version_id: None,
             })
             .collect());
     }
@@ -846,6 +869,7 @@ fn list_gcs(profile: &ServerProfile, dir: &str, password: &str, server_id: &str)
                 size: (!is_prefix && size >= 0).then_some(size as u64),
                 modified_ms: None,
                 extension,
+                version_id: None,
             }
         })
         .collect())
@@ -1254,9 +1278,162 @@ pub(crate) fn upload_into_force(server_id: &str, local_paths: &[PathBuf], dest_d
     upload_into_inner(server_id, local_paths, dest_dir, password, true)
 }
 
+/// Object metadata for one cloud object (S3/Azure/GCS only).
+pub fn object_details(server_id: &str, remote_path: &str, password: &str) -> Result<ObjectMetadataView, String> {
+    check_remote_path(remote_path)?;
+    let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        let cfg = s3_config(&profile, password);
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        let meta = crate::s3::object_metadata(&cfg, &bucket, &key, None)?
+            .ok_or_else(|| "That object is no longer there.".to_string())?;
+        return Ok(ObjectMetadataView { headers: meta.headers, etag: meta.etag, version: meta.version });
+    }
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(remote_path);
+        if container.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        let meta = crate::azure::object_metadata(&cfg, &container, &key, None)?
+            .ok_or_else(|| "That object is no longer there.".to_string())?;
+        return Ok(ObjectMetadataView { headers: meta.headers, etag: meta.etag, version: meta.version });
+    }
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        let meta = crate::gcs::object_metadata(&creds, &bucket, &key)?
+            .ok_or_else(|| "That object is no longer there.".to_string())?;
+        return Ok(ObjectMetadataView { headers: meta.headers, etag: meta.etag, version: meta.version });
+    }
+    Err("Object details are available for cloud storage servers.".to_string())
+}
+
+/// Previous versions of one cloud object (newest first; latest flagged).
+pub fn object_versions(server_id: &str, remote_path: &str, password: &str) -> Result<Vec<ObjectRevisionView>, String> {
+    check_remote_path(remote_path)?;
+    let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        let cfg = s3_config(&profile, password);
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        return Ok(crate::s3::list_versions(&cfg, &bucket, &key)?
+            .into_iter()
+            .map(|v| ObjectRevisionView { id: v.id, modified_ms: v.modified_ms, size: v.size, is_latest: v.is_latest })
+            .collect());
+    }
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(remote_path);
+        if container.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        return Ok(crate::azure::list_versions(&cfg, &container, &key)?
+            .into_iter()
+            .map(|v| ObjectRevisionView { id: v.id, modified_ms: v.modified_ms, size: v.size, is_latest: v.is_latest })
+            .collect());
+    }
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        return Ok(crate::gcs::list_versions(&creds, &bucket, &key)?
+            .into_iter()
+            .map(|v| ObjectRevisionView { id: v.id, modified_ms: v.modified_ms, size: v.size, is_latest: v.is_latest })
+            .collect());
+    }
+    Err("Version history is available for cloud storage servers.".to_string())
+}
+
+/// Restore a previous version as current (ETag/generation-guarded).
+pub fn restore_object_version(server_id: &str, remote_path: &str, revision_id: &str, expected_etag: &str, expected_version: Option<&str>, password: &str) -> Result<(), String> {
+    check_remote_path(remote_path)?;
+    let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        let cfg = s3_config(&profile, password);
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        return crate::s3::restore_version(&cfg, &bucket, &key, revision_id, expected_etag, expected_version);
+    }
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(remote_path);
+        return crate::azure::restore_version(&cfg, &container, &key, revision_id, expected_etag, expected_version);
+    }
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        return crate::gcs::restore_version(&creds, &bucket, &key, revision_id, expected_version);
+    }
+    Err("Version restore is available for cloud storage servers.".to_string())
+}
+
+/// Expiring download link (1h / 1d / 7d upstream choices enforced server-side).
+pub fn object_download_link(server_id: &str, remote_path: &str, expires_secs: i64, password: &str) -> Result<String, String> {
+    check_remote_path(remote_path)?;
+    let profile = find_server(server_id)?;
+    if is_s3(&profile) {
+        let cfg = s3_config(&profile, password);
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        return crate::s3::presigned_download_url(&cfg, &bucket, &key, expires_secs);
+    }
+    if is_azure(&profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(remote_path);
+        if container.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        return crate::azure::presigned_download_url(&cfg, &container, &key, expires_secs, None);
+    }
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(remote_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose an object first.".to_string());
+        }
+        return crate::gcs::presigned_download_url(&creds, &bucket, &key, expires_secs);
+    }
+    Err("Download links are available for cloud storage servers.".to_string())
+}
+
 fn upload_into_inner(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, password: &str, overwrite: bool) -> Result<Vec<String>, String> {
     check_remote_path(dest_dir)?;
     let probe = find_server(server_id)?;
+    if is_gcs(&probe) || is_azure(&probe) {
+        if overwrite {
+            return Err("Save-back overwrite is not available for cloud storage servers.".to_string());
+        }
+        let mut landed = Vec::new();
+        for local in local_paths {
+            let meta = fs::symlink_metadata(local).map_err(|_| format!("'{}' does not exist.", local.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = local.file_name().and_then(|s| s.to_str()).ok_or_else(|| format!("'{}' has no usable name.", local.display()))?;
+            if meta.is_dir() {
+                let base = format!("{}/{}", dest_dir.trim_end_matches('/'), name);
+                upload_object_tree(server_id, &probe, password, local, &base)?;
+                landed.push(format!("{}://{}/{}/", if is_gcs(&probe) { "gs" } else { "azure" }, server_id, base.trim_start_matches('/')));
+            } else if meta.is_file() {
+                let keydest = if dest_dir == "/" { format!("/{}", name) } else { format!("{}/{}", dest_dir.trim_end_matches('/'), name) };
+                upload_object_file(server_id, &probe, password, local, &keydest)?;
+                landed.push(format!("{}://{}/{}", if is_gcs(&probe) { "gs" } else { "azure" }, server_id, keydest.trim_start_matches('/')));
+            }
+        }
+        return Ok(landed);
+    }
     if is_s3(&probe) {
         if overwrite {
             return Err("Save-back overwrite is not available for S3 servers.".to_string());
@@ -1273,12 +1450,12 @@ fn upload_into_inner(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, p
             if meta.is_dir() {
                 // Recurse with prefix joins; upload_object refuses overwrites per-object.
                 let base = format!("{}/{}", prefix.trim_end_matches('/'), name);
-                upload_s3_tree(&cfg, &bucket, local, &base)?;
+                upload_s3_tree(server_id, &probe, password, local, &format!("{}/{}", bucket, base))?;
                 landed.push(format!("s3://{}/{}/", server_id, base));
             } else if meta.is_file() {
                 let key = if prefix.is_empty() { name.to_string() } else { format!("{}/{}", prefix.trim_end_matches('/'), name) };
-                let data = fs::read(local).map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
-                crate::s3::upload_object(&cfg, &bucket, &key, &data)?;
+                let dest_path = format!("/{}/{}", bucket, key);
+                upload_object_file(server_id, &probe, password, local, &dest_path)?;
                 landed.push(format!("s3://{}/{}", server_id, key));
             }
         }
@@ -1326,7 +1503,329 @@ fn upload_into_inner(server_id: &str, local_paths: &[PathBuf], dest_dir: &str, p
     Ok(landed)
 }
 
-fn upload_s3_tree(cfg: &crate::s3::S3Config, bucket: &str, local_dir: &Path, prefix: &str) -> Result<(), String> {
+fn read_slice(path: &Path, offset: i64, len: usize) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("Could not read '{}': {}", path.display(), e))?;
+    f.seek(SeekFrom::Start(offset as u64)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).map_err(|e| format!("Could not read '{}': {}", path.display(), e))?;
+    Ok(buf)
+}
+
+fn upload_object_tree(server_id: &str, profile: &ServerProfile, password: &str, local_dir: &Path, dest_prefix: &str) -> Result<(), String> {
+    let read = fs::read_dir(local_dir).map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
+    for entry in read {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
+        let key = format!("{}/{}", dest_prefix.trim_end_matches('/'), name);
+        if meta.is_dir() {
+            upload_object_tree(server_id, profile, password, &entry.path(), &key)?;
+        } else if meta.is_file() {
+            upload_object_file(server_id, profile, password, &entry.path(), &key)?;
+        }
+        let _ = server_id;
+    }
+    Ok(())
+}
+
+/// Upload one file to S3/Azure/GCS. Files ≥32 MiB go resumable-multipart
+/// with a sealed ticket so an interrupted upload resumes after relaunch;
+/// smaller files use the existing no-overwrite single PUT.
+pub fn upload_object_file(server_id: &str, profile: &ServerProfile, password: &str, local: &Path, dest_path: &str) -> Result<(), String> {
+    let fingerprint = crate::upload_journal::fingerprint_of(local)?;
+    if fingerprint.size < crate::upload_journal::MULTIPART_THRESHOLD {
+        let data = fs::read(local).map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
+        if is_s3(profile) {
+            let cfg = s3_config(profile, password);
+            let (bucket, key) = s3_bucket_prefix(dest_path);
+            return crate::s3::upload_object(&cfg, &bucket, &key, &data);
+        }
+        if is_azure(profile) {
+            let cfg = azure_config(password)?;
+            let (container, key) = azure_container_prefix(dest_path);
+            return crate::azure::upload_blob(&cfg, &container, &key, &data);
+        }
+        if is_gcs(profile) {
+            let creds = gcs_credentials(password)?;
+            let (bucket, key) = s3_bucket_prefix(dest_path);
+            return crate::gcs::upload_object(&creds, &bucket, &key, &data);
+        }
+        return Err("Resumable uploads are available for cloud storage servers.".to_string());
+    }
+    upload_object_resumable(server_id, profile, password, local, dest_path, None)
+}
+
+/// Upload (or resume) one large file. `ticket_id` resumes a sealed ticket;
+/// None creates a fresh ticket (returned via the receipt path on success).
+pub fn upload_object_resumable(
+    server_id: &str,
+    profile: &ServerProfile,
+    password: &str,
+    local: &Path,
+    dest_path: &str,
+    ticket_id: Option<&str>,
+) -> Result<(), String> {
+    let dest_dir = dest_path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/");
+    let ticket = match ticket_id {
+        Some(id) => {
+            let t = crate::upload_journal::load_ticket(id)?;
+            crate::upload_journal::validate_ticket(&t)?;
+            if t.server_id != server_id || t.dest_dir != dest_dir {
+                return Err("That upload ticket belongs to a different destination.".to_string());
+            }
+            Some(t)
+        }
+        None => crate::upload_journal::create_ticket(local, server_id, dest_dir, false)?,
+    };
+    let Some(ticket) = ticket else {
+        // Below threshold after all: single PUT.
+        let data = fs::read(local).map_err(|e| format!("Could not read '{}': {}", local.display(), e))?;
+        if is_s3(profile) {
+            let cfg = s3_config(profile, password);
+            let (bucket, key) = s3_bucket_prefix(dest_path);
+            return crate::s3::upload_object(&cfg, &bucket, &key, &data);
+        }
+        if is_azure(profile) {
+            let cfg = azure_config(password)?;
+            let (container, key) = azure_container_prefix(dest_path);
+            return crate::azure::upload_blob(&cfg, &container, &key, &data);
+        }
+        if is_gcs(profile) {
+            let creds = gcs_credentials(password)?;
+            let (bucket, key) = s3_bucket_prefix(dest_path);
+            return crate::gcs::upload_object(&creds, &bucket, &key, &data);
+        }
+        return Err("Resumable uploads are available for cloud storage servers.".to_string());
+    };
+    let result = upload_with_ticket(server_id, profile, password, local, dest_path, &ticket);
+    match &result {
+        Ok(()) => {
+            let _ = crate::upload_journal::retire_ticket(&ticket.id);
+        }
+        Err(_) => {
+            // Keep the sealed ticket + receipt: the next run resumes.
+        }
+    }
+    result
+}
+
+fn upload_with_ticket(server_id: &str, profile: &ServerProfile, password: &str, local: &Path, dest_path: &str, ticket: &crate::upload_journal::UploadTicket) -> Result<(), String> {
+    use crate::upload_journal::{load_receipt, save_receipt, UploadReceipt};
+    let size = ticket.fingerprint.size;
+    let part_size: i64 = 8 << 20;
+    let mut receipt = load_receipt(&ticket.id)?;
+    if is_s3(profile) {
+        let cfg = s3_config(profile, password);
+        let (bucket, key) = s3_bucket_prefix(dest_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose a bucket and object first.".to_string());
+        }
+        if let Some(r) = &receipt {
+            if r.completed {
+                return Ok(());
+            }
+        }
+        let (upload_id, publication_id, dest_etag) = match &receipt {
+            Some(r) => (r.upload_id.clone(), r.publication_id.clone(), r.destination_etag.clone()),
+            None => {
+                // Destination precondition: refuse replacing an existing object.
+                if crate::s3::object_metadata(&cfg, &bucket, &key, None)?.is_some() {
+                    return Err(format!("“{}” already exists in the bucket. Nothing was overwritten.", key.rsplit('/').next().unwrap_or(&key)));
+                }
+                let publication_id = crate::upload_journal::new_ticket_id();
+                let upload_id = crate::s3::begin_multipart(&cfg, &bucket, &key, &publication_id)?;
+                let r = UploadReceipt {
+                    ticket_id: ticket.id.clone(),
+                    publication_id: publication_id.clone(),
+                    upload_id: upload_id.clone(),
+                    part_size,
+                    destination_etag: None,
+                    completed: false,
+                };
+                save_receipt(&r)?;
+                (upload_id, publication_id, None)
+            }
+        };
+        let _ = dest_etag;
+        // Resume: trust only parts the service lists for this upload ID.
+        let previous = match crate::s3::list_parts(&cfg, &bucket, &key, &upload_id) {
+            Ok(parts) => parts,
+            Err(e) if e == "NoSuchUpload" => {
+                // The commit may have landed before we crashed: verify by metadata marker.
+                if let Some(meta) = crate::s3::object_metadata(&cfg, &bucket, &key, None)? {
+                    let marker = meta.headers.iter().find(|(k, _)| k == "x-amz-meta-strata-upload-id").map(|(_, v)| v.clone());
+                    let len = meta.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse::<i64>().ok());
+                    if marker.as_deref() == Some(publication_id.as_str()) && len == Some(size) {
+                        save_receipt(&UploadReceipt { ticket_id: ticket.id.clone(), publication_id, upload_id, part_size, destination_etag: None, completed: true })?;
+                        return Ok(());
+                    }
+                }
+                return Err("It changed in the bucket while it was being read. Reload the folder and try again.".to_string());
+            }
+            Err(e) => return Err(e),
+        };
+        let done: std::collections::HashMap<i64, crate::s3::MultipartPart> = previous.into_iter().map(|p| (p.number, p)).collect();
+        let mut completed_parts: Vec<crate::s3::MultipartPart> = Vec::new();
+        let count = ((size - 1) / part_size + 1).max(1);
+        for part in 1..=count {
+            let offset = (part - 1) * part_size;
+            let length = (size - offset).min(part_size) as usize;
+            if let Some(existing) = done.get(&part) {
+                if existing.size != length as i64 {
+                    return Err("It changed in the bucket while it was being read. Reload the folder and try again.".to_string());
+                }
+                completed_parts.push(existing.clone());
+                continue;
+            }
+            let data = read_slice(local, offset, length)?;
+            let etag = crate::s3::upload_part(&cfg, &bucket, &key, &upload_id, part, &data)?;
+            completed_parts.push(crate::s3::MultipartPart { number: part, etag, size: length as i64 });
+        }
+        crate::upload_journal::verify_fingerprint(local, &ticket.fingerprint)?;
+        crate::s3::complete_multipart(&cfg, &bucket, &key, &upload_id, &completed_parts, None)?;
+        receipt = Some(UploadReceipt { ticket_id: ticket.id.clone(), publication_id, upload_id, part_size, destination_etag: None, completed: true });
+        save_receipt(receipt.as_ref().unwrap())?;
+        return Ok(());
+    }
+    if is_azure(profile) {
+        let cfg = azure_config(password)?;
+        let (container, key) = azure_container_prefix(dest_path);
+        if container.is_empty() || key.is_empty() {
+            return Err("Choose a container and object first.".to_string());
+        }
+        if let Some(r) = &receipt {
+            if r.completed {
+                return Ok(());
+            }
+        }
+        // Published-marker check (crash after Put Block List).
+        if let Some(r) = &receipt {
+            if let Some(meta) = crate::azure::object_metadata(&cfg, &container, &key, None)? {
+                let marker = meta.headers.iter().find(|(k, _)| k == "x-ms-meta-stratauploadid").map(|(_, v)| v.clone());
+                let len = meta.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse::<i64>().ok());
+                if marker.as_deref() == Some(r.publication_id.as_str()) && len == Some(size) {
+                    save_receipt(&UploadReceipt { ticket_id: ticket.id.clone(), publication_id: r.publication_id.clone(), upload_id: r.upload_id.clone(), part_size, destination_etag: None, completed: true })?;
+                    return Ok(());
+                }
+            }
+        }
+        let (publication_id, upload_id) = match &receipt {
+            Some(r) => (r.publication_id.clone(), r.upload_id.clone()),
+            None => {
+                if crate::azure::object_metadata(&cfg, &container, &key, None)?.is_some() {
+                    return Err(format!("“{}” already exists in the container. Nothing was overwritten.", key.rsplit('/').next().unwrap_or(&key)));
+                }
+                let publication_id = crate::upload_journal::new_ticket_id();
+                let upload_id = publication_id.clone();
+                save_receipt(&UploadReceipt {
+                    ticket_id: ticket.id.clone(),
+                    publication_id: publication_id.clone(),
+                    upload_id: upload_id.clone(),
+                    part_size,
+                    destination_etag: None,
+                    completed: false,
+                })?;
+                (publication_id, upload_id)
+            }
+        };
+        let block_id_for = |n: i64| -> String {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            STANDARD.encode(format!("{}-{:08}", upload_id, n))
+        };
+        let staged = crate::azure::list_uncommitted_blocks(&cfg, &container, &key)?;
+        let staged_map: std::collections::HashMap<String, i64> = staged.into_iter().collect();
+        let count = ((size - 1) / part_size + 1).max(1);
+        let mut block_ids: Vec<String> = Vec::new();
+        for part in 0..count {
+            let offset = part * part_size;
+            let length = (size - offset).min(part_size) as usize;
+            let bid = block_id_for(part);
+            if staged_map.get(&bid) != Some(&(length as i64)) {
+                let data = read_slice(local, offset, length)?;
+                crate::azure::put_block(&cfg, &container, &key, &bid, &data)?;
+            }
+            block_ids.push(bid);
+        }
+        crate::upload_journal::verify_fingerprint(local, &ticket.fingerprint)?;
+        crate::azure::commit_block_list(&cfg, &container, &key, &block_ids, None, &publication_id)?;
+        save_receipt(&UploadReceipt { ticket_id: ticket.id.clone(), publication_id, upload_id, part_size, destination_etag: None, completed: true })?;
+        return Ok(());
+    }
+    if is_gcs(profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(dest_path);
+        if bucket.is_empty() || key.is_empty() {
+            return Err("Choose a bucket and object first.".to_string());
+        }
+        if let Some(r) = &receipt {
+            if r.completed {
+                return Ok(());
+            }
+            // Resume: query accepted bytes; 404/410/2xx means published-or-expired.
+            match crate::gcs::resumable_accepted(&r.upload_id, size) {
+                Ok(accepted) if accepted >= size => {
+                    // Verify published marker before declaring done.
+                    if let Some(meta) = crate::gcs::object_metadata(&creds, &bucket, &key)? {
+                        let marker = meta.headers.iter().find(|(k, _)| k == "x-goog-meta-strata-upload-id").map(|(_, v)| v.clone());
+                        let len = meta.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse::<i64>().ok());
+                        if marker.as_deref() == Some(r.publication_id.as_str()) && len == Some(size) {
+                            save_receipt(&UploadReceipt { ticket_id: ticket.id.clone(), publication_id: r.publication_id.clone(), upload_id: r.upload_id.clone(), part_size, destination_etag: None, completed: true })?;
+                            return Ok(());
+                        }
+                    }
+                    return Err("It changed in the bucket while it was being read. Reload the folder and try again.".to_string());
+                }
+                Ok(start) => {
+                    let mut offset = start;
+                    while offset < size {
+                        let length = (size - offset).min(part_size) as usize;
+                        let data = read_slice(local, offset, length)?;
+                        offset = crate::gcs::resumable_stage(&r.upload_id, offset, &data, size)?;
+                    }
+                    crate::upload_journal::verify_fingerprint(local, &ticket.fingerprint)?;
+                    save_receipt(&UploadReceipt { ticket_id: ticket.id.clone(), publication_id: r.publication_id.clone(), upload_id: r.upload_id.clone(), part_size, destination_etag: None, completed: true })?;
+                    return Ok(());
+                }
+                Err(_) => {
+                    // Session expired: fall through to a fresh ticket receipt below.
+                }
+            }
+        }
+        if crate::gcs::object_metadata(&creds, &bucket, &key)?.is_some() {
+            return Err(format!("“{}” already exists in the bucket. Nothing was overwritten.", key.rsplit('/').next().unwrap_or(&key)));
+        }
+        let publication_id = crate::upload_journal::new_ticket_id();
+        let session_url = crate::gcs::begin_resumable_upload(&creds, &bucket, &key, size, &publication_id, None)?;
+        save_receipt(&UploadReceipt {
+            ticket_id: ticket.id.clone(),
+            publication_id: publication_id.clone(),
+            upload_id: session_url.clone(),
+            part_size,
+            destination_etag: None,
+            completed: false,
+        })?;
+        let mut offset: i64 = 0;
+        if size == 0 {
+            crate::gcs::resumable_stage(&session_url, 0, &[], 0)?;
+        }
+        while offset < size {
+            let length = (size - offset).min(part_size) as usize;
+            let data = read_slice(local, offset, length)?;
+            offset = crate::gcs::resumable_stage(&session_url, offset, &data, size)?;
+        }
+        crate::upload_journal::verify_fingerprint(local, &ticket.fingerprint)?;
+        save_receipt(&UploadReceipt { ticket_id: ticket.id.clone(), publication_id, upload_id: session_url, part_size, destination_etag: None, completed: true })?;
+        let _ = server_id;
+        return Ok(());
+    }
+    Err("Resumable uploads are available for cloud storage servers.".to_string())
+}
+
+fn upload_s3_tree(server_id: &str, profile: &ServerProfile, password: &str, local_dir: &Path, prefix: &str) -> Result<(), String> {
     let read = fs::read_dir(local_dir).map_err(|e| format!("Could not read '{}': {}", local_dir.display(), e))?;
     for entry in read {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -1337,10 +1836,11 @@ fn upload_s3_tree(cfg: &crate::s3::S3Config, bucket: &str, local_dir: &Path, pre
         let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
         let key = format!("{}/{}", prefix.trim_end_matches('/'), name);
         if meta.is_dir() {
-            upload_s3_tree(cfg, bucket, &entry.path(), &key)?;
+            upload_s3_tree(server_id, profile, password, &entry.path(), &key)?;
         } else if meta.is_file() {
-            let data = fs::read(entry.path()).map_err(|e| format!("Could not read '{}': {}", entry.path().display(), e))?;
-            crate::s3::upload_object(cfg, bucket, &key, &data)?;
+            let bucket = prefix.split('/').next().unwrap_or("").to_string();
+            let dest_path = format!("/{}/{}", bucket, key);
+            upload_object_file(server_id, profile, password, &entry.path(), &dest_path)?;
         }
     }
     Ok(())

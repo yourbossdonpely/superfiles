@@ -447,6 +447,7 @@ fn entry_from_name(server_id: &str, dir: &str, name: &str, meta: &FileMeta) -> R
         extension: (!meta.is_dir)
             .then(|| name.rsplit('.').next().filter(|_| name.contains('.')).map(|s| s.to_lowercase()))
             .flatten(),
+        version_id: None,
     }
 }
 

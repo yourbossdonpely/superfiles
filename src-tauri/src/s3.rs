@@ -121,7 +121,18 @@ fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
 
 struct Response {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+fn parse_response_headers(head: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            out.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    out
 }
 
 fn http_request(cfg: &S3Config, method: &str, canonical_uri: &str, query: &str, body: &[u8], extra_headers: &[(String, String)]) -> Result<Response, String> {
@@ -194,7 +205,7 @@ fn http_request(cfg: &S3Config, method: &str, canonical_uri: &str, query: &str, 
     if header_is_chunked(&head) {
         body_bytes = decode_chunked(&body_bytes);
     }
-    Ok(Response { status, body: body_bytes })
+    Ok(Response { status, headers: parse_response_headers(&head), body: body_bytes })
 }
 
 fn find_header_end(raw: &[u8]) -> Option<usize> {
@@ -302,6 +313,8 @@ pub struct S3Entry {
     pub is_dir: bool,
     pub size: Option<u64>,
     pub modified_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
 }
 
 fn error_message(resp: &Response) -> String {
@@ -358,7 +371,7 @@ pub fn list_objects(cfg: &S3Config, bucket: &str, prefix: &str) -> Result<Vec<S3
             let p = xml_unescape(p);
             let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
             if !name.is_empty() {
-                out.push(S3Entry { name, key: p, is_dir: true, size: None, modified_ms: None });
+                out.push(S3Entry { name, key: p, is_dir: true, size: None, modified_ms: None, version_id: None });
             }
         }
     }
@@ -373,7 +386,8 @@ pub fn list_objects(cfg: &S3Config, bucket: &str, prefix: &str) -> Result<Vec<S3
         }
         let size: Option<u64> = xml_tag(&block, "Size").into_iter().next().and_then(|s| s.parse().ok());
         let modified = xml_tag(&block, "LastModified").into_iter().next().and_then(parse_iso_ms);
-        out.push(S3Entry { name, key, is_dir: false, size, modified_ms: modified });
+        let version_id = xml_tag(&block, "VersionId").into_iter().next().map(xml_unescape).filter(|v| !v.is_empty() && v != "null");
+        out.push(S3Entry { name, key, is_dir: false, size, modified_ms: modified, version_id });
     }
     out.sort_by(|a, b| (!a.is_dir, a.name.to_lowercase()).cmp(&(!b.is_dir, b.name.to_lowercase())));
     Ok(out)
@@ -418,6 +432,282 @@ pub fn delete_object(cfg: &S3Config, bucket: &str, key: &str) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectMetadata {
+    pub headers: Vec<(String, String)>,
+    pub etag: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectRevision {
+    pub id: String,
+    pub modified_ms: i64,
+    pub size: i64,
+    pub is_latest: bool,
+}
+
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn s3_object_uri(cfg: &S3Config, bucket: &str, key: &str) -> String {
+    // S3Config is path-style in this app (MinIO/custom endpoints).
+    let _ = cfg.use_path_style;
+    format!("/{}/{}", uri_encode(bucket), uri_encode(key))
+}
+
+/// HEAD metadata for one object (version-aware when requested).
+pub fn object_metadata(cfg: &S3Config, bucket: &str, key: &str, version: Option<&str>) -> Result<Option<ObjectMetadata>, String> {
+    let uri = s3_object_uri(cfg, bucket, key);
+    let query = match version {
+        Some(v) if !v.is_empty() => format!("versionId={}", uri_encode(v)),
+        _ => String::new(),
+    };
+    let resp = http_request(cfg, "HEAD", &uri, &query, &[], &[])?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if resp.status != 200 {
+        // HEAD errors often have no body; keep status honest.
+        return Err(format!("S3 request failed with HTTP {}.", resp.status));
+    }
+    let etag = header_value(&resp.headers, "etag");
+    let ver = header_value(&resp.headers, "x-amz-version-id").or_else(|| version.map(|v| v.to_string()));
+    Ok(Some(ObjectMetadata { headers: resp.headers, etag, version: ver }))
+}
+
+/// List object versions (newest first). Empty when versioning is off/unknown.
+pub fn list_versions(cfg: &S3Config, bucket: &str, key: &str) -> Result<Vec<ObjectRevision>, String> {
+    let uri = format!("/{}", uri_encode(bucket));
+    let mut marker_key: Option<String> = None;
+    let mut marker_version: Option<String> = None;
+    let mut out: Vec<ObjectRevision> = Vec::new();
+    let mut seen_markers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        let mut query = format!("versions&prefix={}", uri_encode(key));
+        // max-keys plus exact key filter helps most services; still filter below.
+        query.push_str("&max-keys=1000");
+        if let (Some(k), Some(v)) = (&marker_key, &marker_version) {
+            query.push_str(&format!("&key-marker={}&version-id-marker={}", uri_encode(k), uri_encode(v)));
+        }
+        let resp = http_request(cfg, "GET", &uri, &query, &[], &[])?;
+        if resp.status != 200 {
+            return Err(error_message(&resp));
+        }
+        let xml = String::from_utf8_lossy(&resp.body).into_owned();
+        for block in xml_blocks(&xml, "Version") {
+            let k = xml_tag(&block, "Key").into_iter().next().map(xml_unescape).unwrap_or_default();
+            if k != key {
+                continue;
+            }
+            let Some(id) = xml_tag(&block, "VersionId").into_iter().next().map(xml_unescape) else { continue };
+            if id.is_empty() || id == "null" {
+                continue;
+            }
+            let modified_ms = xml_tag(&block, "LastModified").into_iter().next().and_then(parse_iso_ms).unwrap_or(0);
+            let size: i64 = xml_tag(&block, "Size").into_iter().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let is_latest = xml_tag(&block, "IsLatest").into_iter().next().map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
+            out.push(ObjectRevision { id, modified_ms, size, is_latest });
+        }
+        let truncated = xml_tag(&xml, "IsTruncated").into_iter().next().map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
+        if !truncated {
+            break;
+        }
+        let next_key = xml_tag(&xml, "NextKeyMarker").into_iter().next().map(xml_unescape);
+        let next_ver = xml_tag(&xml, "NextVersionIdMarker").into_iter().next().map(xml_unescape);
+        let (Some(nk), Some(nv)) = (next_key, next_ver) else { break };
+        if nk != key || !seen_markers.insert(nv.clone()) {
+            break;
+        }
+        marker_key = Some(nk);
+        marker_version = Some(nv);
+        if seen_markers.len() > 100 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+/// Restore a version as current via server-side copy, guarded by the
+/// expected current ETag/version (upstream `restore`).
+pub fn restore_version(cfg: &S3Config, bucket: &str, key: &str, revision_id: &str, expected_etag: &str, expected_version: Option<&str>) -> Result<(), String> {
+    if revision_id.is_empty() || revision_id == "null" || expected_etag.trim().is_empty() {
+        return Err("That version can't be restored.".to_string());
+    }
+    let current = object_metadata(cfg, bucket, key, None)?
+        .ok_or_else(|| "The object is no longer there.".to_string())?;
+    if current.etag.as_deref() != Some(expected_etag) || current.version.as_deref() != expected_version {
+        return Err("It changed in the bucket while it was being read. Reload the folder and try again.".to_string());
+    }
+    let prior = object_metadata(cfg, bucket, key, Some(revision_id))?
+        .ok_or_else(|| "That version is no longer available.".to_string())?;
+    if prior.version.as_deref() != Some(revision_id) {
+        return Err("That version is no longer available.".to_string());
+    }
+    let uri = s3_object_uri(cfg, bucket, key);
+    let source = format!("/{}/{}?versionId={}", uri_encode(bucket), uri_encode(key), uri_encode(revision_id));
+    let headers = [("x-amz-copy-source".to_string(), source), ("If-Match".to_string(), expected_etag.to_string())];
+    let resp = http_request(cfg, "PUT", &uri, "", &[], &headers)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(&resp));
+    }
+    let xml = String::from_utf8_lossy(&resp.body).into_owned();
+    if xml_tag(&xml, "ETag").into_iter().next().map(|s| s.trim().is_empty()).unwrap_or(true) {
+        return Err("The storage service sent something it doesn't understand.".to_string());
+    }
+    Ok(())
+}
+
+/// Presigned GET URL (SigV4 query auth, UNSIGNED-PAYLOAD). Expiry 1..604800 s.
+pub fn presigned_download_url(cfg: &S3Config, bucket: &str, key: &str, expires_secs: i64) -> Result<String, String> {
+    if !(1..=604_800).contains(&expires_secs) {
+        return Err("Expiry must be between 1 second and 7 days.".to_string());
+    }
+    let path = s3_object_uri(cfg, bucket, key);
+    let (date, amzdate) = iso_now();
+    let scope = format!("{}/{}/s3/aws4_request", date, cfg.region);
+    let mut fields: Vec<(String, String)> = vec![
+        ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
+        ("X-Amz-Credential".into(), format!("{}/{}", cfg.access_key, scope)),
+        ("X-Amz-Date".into(), amzdate.clone()),
+        ("X-Amz-Expires".into(), expires_secs.to_string()),
+        ("X-Amz-SignedHeaders".into(), "host".into()),
+    ];
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    let query = fields
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_encode(k), uri_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical = format!("GET\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD", path, query, cfg.endpoint);
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", amzdate, scope, sha256_hex(canonical.as_bytes()));
+    let key = signing_key(&cfg.secret_key, &date, &cfg.region);
+    let signature = hex(&hmac_sha256(&key, string_to_sign.as_bytes()));
+    Ok(format!("http://{}{}?{}&X-Amz-Signature={}", cfg.endpoint, path, query, signature))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartPart {
+    pub number: i64,
+    pub etag: String,
+    pub size: i64,
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+pub fn begin_multipart(cfg: &S3Config, bucket: &str, key: &str, publication_id: &str) -> Result<String, String> {
+    let uri = s3_object_uri(cfg, bucket, key);
+    let headers = [("x-amz-meta-strata-upload-id".to_string(), publication_id.to_string())];
+    let resp = http_request(cfg, "POST", &uri, "uploads", &[], &headers)?;
+    if resp.status != 200 {
+        return Err(error_message(&resp));
+    }
+    let xml = String::from_utf8_lossy(&resp.body).into_owned();
+    let got_key = xml_tag(&xml, "Key").into_iter().next().map(xml_unescape).unwrap_or_default();
+    let got_bucket = xml_tag(&xml, "Bucket").into_iter().next().map(xml_unescape).unwrap_or_default();
+    let upload_id = xml_tag(&xml, "UploadId").into_iter().next().map(xml_unescape).unwrap_or_default();
+    if got_key != key || got_bucket != bucket || upload_id.is_empty() {
+        return Err("The storage service sent something it doesn't understand.".to_string());
+    }
+    Ok(upload_id)
+}
+
+pub fn upload_part(cfg: &S3Config, bucket: &str, key: &str, upload_id: &str, part_number: i64, data: &[u8]) -> Result<String, String> {
+    let uri = s3_object_uri(cfg, bucket, key);
+    let query = format!("partNumber={}&uploadId={}", part_number, uri_encode(upload_id));
+    let resp = http_request(cfg, "PUT", &uri, &query, data, &[])?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(&resp));
+    }
+    let etag = resp.headers.iter().find(|(k, _)| k == "etag").map(|(_, v)| v.clone())
+        .ok_or_else(|| "The storage service sent something it doesn't understand.".to_string())?;
+    Ok(etag)
+}
+
+pub fn list_parts(cfg: &S3Config, bucket: &str, key: &str, upload_id: &str) -> Result<Vec<MultipartPart>, String> {
+    let mut out = Vec::new();
+    let uri = s3_object_uri(cfg, bucket, key);
+    let mut marker: Option<i64> = None;
+    loop {
+        let mut query = format!("uploadId={}", uri_encode(upload_id));
+        if let Some(m) = marker {
+            query.push_str(&format!("&part-number-marker={}", m));
+        }
+        let resp = http_request(cfg, "GET", &uri, &query, &[], &[])?;
+        if resp.status == 404 {
+            return Err("NoSuchUpload".to_string());
+        }
+        if resp.status != 200 {
+            return Err(error_message(&resp));
+        }
+        let xml = String::from_utf8_lossy(&resp.body).into_owned();
+        let got_key = xml_tag(&xml, "Key").into_iter().next().map(xml_unescape).unwrap_or_default();
+        let got_bucket = xml_tag(&xml, "Bucket").into_iter().next().map(xml_unescape).unwrap_or_default();
+        let got_id = xml_tag(&xml, "UploadId").into_iter().next().map(xml_unescape).unwrap_or_default();
+        if got_key != key || got_bucket != bucket || got_id != upload_id {
+            return Err("The storage service sent something it doesn't understand.".to_string());
+        }
+        let truncated = xml_tag(&xml, "IsTruncated").into_iter().next().map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
+        for block in xml_blocks(&xml, "Part") {
+            let number: i64 = xml_tag(&block, "PartNumber").into_iter().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let size: i64 = xml_tag(&block, "Size").into_iter().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let etag = xml_tag(&block, "ETag").into_iter().next().map(xml_unescape).unwrap_or_default();
+            if number >= 1 && size > 0 && etag.len() > 2 {
+                out.push(MultipartPart { number, etag, size });
+            }
+        }
+        if !truncated {
+            break;
+        }
+        let next: i64 = match xml_tag(&xml, "NextPartNumberMarker").into_iter().next().and_then(|s| s.parse().ok()) {
+            Some(n) if n > marker.unwrap_or(0) => n,
+            _ => break,
+        };
+        marker = Some(next);
+    }
+    out.sort_by_key(|p| p.number);
+    Ok(out)
+}
+
+pub fn complete_multipart(cfg: &S3Config, bucket: &str, key: &str, upload_id: &str, parts: &[MultipartPart], expected_etag: Option<&str>) -> Result<(), String> {
+    let uri = s3_object_uri(cfg, bucket, key);
+    let mut body = String::from("<CompleteMultipartUpload>");
+    for p in parts {
+        body.push_str(&format!("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", p.number, xml_escape(&p.etag)));
+    }
+    body.push_str("</CompleteMultipartUpload>");
+    let mut headers: Vec<(String, String)> = vec![("Content-Type".into(), "application/xml".into())];
+    if let Some(etag) = expected_etag {
+        headers.push(("If-Match".into(), etag.to_string()));
+    } else {
+        headers.push(("If-None-Match".into(), "*".into()));
+    }
+    let query = format!("uploadId={}", uri_encode(upload_id));
+    let resp = http_request(cfg, "POST", &uri, &query, body.as_bytes(), &headers)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(error_message(&resp));
+    }
+    let xml = String::from_utf8_lossy(&resp.body).into_owned();
+    if xml_tag(&xml, "ETag").into_iter().next().map(|s| s.trim().is_empty()).unwrap_or(true) {
+        return Err("The storage service sent something it doesn't understand.".to_string());
+    }
+    Ok(())
+}
+
+pub fn abort_multipart(cfg: &S3Config, bucket: &str, key: &str, upload_id: &str) -> Result<(), String> {
+    let uri = s3_object_uri(cfg, bucket, key);
+    let query = format!("uploadId={}", uri_encode(upload_id));
+    let resp = http_request(cfg, "DELETE", &uri, &query, &[], &[])?;
+    if resp.status == 404 || (200..300).contains(&resp.status) {
+        return Ok(());
+    }
+    Err(error_message(&resp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +727,27 @@ mod tests {
     fn uri_encode_and_parse() {
         assert_eq!(uri_encode("a b/c+d.txt"), "a%20b/c%2Bd.txt");
         assert_eq!(parse_iso_ms("2009-10-12T17:50:30.000Z"), Some(1255369830000));
+    }
+
+    #[test]
+    fn presigned_url_and_headers_shape() {
+        let cfg = S3Config {
+            endpoint: "minio.local:9000".into(),
+            region: "us-east-1".into(),
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "secret".into(),
+            use_path_style: true,
+        };
+        let url = presigned_download_url(&cfg, "bucket", "folder/a b.txt", 3600).unwrap();
+        assert!(url.starts_with("http://minio.local:9000/bucket/folder/a%20b.txt?"), "{}", url);
+        assert!(url.contains("X-Amz-Expires=3600"));
+        assert!(url.contains("X-Amz-SignedHeaders=host"));
+        assert!(url.contains("&X-Amz-Signature="));
+        assert!(presigned_download_url(&cfg, "bucket", "k", 0).is_err());
+        assert!(presigned_download_url(&cfg, "bucket", "k", 604_801).is_err());
+        let headers = parse_response_headers("HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 12\r\n");
+        assert_eq!(header_value(&headers, "etag").as_deref(), Some("\"abc\""));
+        assert_eq!(header_value(&headers, "content-length").as_deref(), Some("12"));
     }
 
     #[test]

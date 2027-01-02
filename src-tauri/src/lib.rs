@@ -38,6 +38,7 @@ pub mod summarizer;
 pub mod open_terminal;
 pub mod azure;
 pub mod gcs;
+pub mod upload_journal;
 pub mod system_preview;
 pub mod s3;
 pub mod share_mount;
@@ -629,6 +630,77 @@ async fn download_into(server_id: String, remote_paths: Vec<String>, dest_dir: S
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn object_details(server_id: String, remote_path: String) -> Result<remote::ObjectMetadataView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::object_details(&server_id, &remote_path, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn object_versions(server_id: String, remote_path: String) -> Result<Vec<remote::ObjectRevisionView>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::object_versions(&server_id, &remote_path, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn restore_object_version(
+    server_id: String,
+    remote_path: String,
+    revision_id: String,
+    expected_etag: String,
+    expected_version: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::restore_object_version(&server_id, &remote_path, &revision_id, &expected_etag, expected_version.as_deref(), &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn object_download_link(server_id: String, remote_path: String, expires_secs: i64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pw = remote::vault_get(&server_id).unwrap_or_default();
+        remote::object_download_link(&server_id, &remote_path, expires_secs, &pw)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_pending_uploads() -> Vec<upload_journal::UploadTicket> {
+    upload_journal::pending_tickets()
+}
+
+#[tauri::command]
+async fn resume_upload(ticket_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ticket = upload_journal::load_ticket(&ticket_id)?;
+        upload_journal::validate_ticket(&ticket)?;
+        let profile = remote::find_server(&ticket.server_id)?;
+        let pw = remote::vault_get(&ticket.server_id).unwrap_or_default();
+        let dest_path = format!("{}/{}", ticket.dest_dir.trim_end_matches('/'), Path::new(&ticket.source).file_name().and_then(|n| n.to_str()).unwrap_or("file"));
+        remote::upload_object_resumable(&ticket.server_id, &profile, &pw, Path::new(&ticket.source), &dest_path, Some(&ticket.id))?;
+        Ok(dest_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn discard_upload(ticket_id: String) -> Result<(), String> {
+    upload_journal::retire_ticket(&ticket_id)
 }
 
 #[tauri::command]
@@ -1347,6 +1419,13 @@ pub fn run() {
             close_remote_shell,
             download_into,
             upload_into,
+            object_details,
+            object_versions,
+            restore_object_version,
+            object_download_link,
+            list_pending_uploads,
+            resume_upload,
+            discard_upload,
             trash_paths,
             delete_permanent,
             trash_stats,

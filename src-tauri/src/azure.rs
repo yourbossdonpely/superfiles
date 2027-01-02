@@ -22,6 +22,7 @@
 //! Transport: HTTPS via rustls (Azure requires TLS) — the first TLS
 //! client in the app; S3 keeps its plain-HTTP honesty rule.
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -225,7 +226,18 @@ fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
 
 struct Response {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+fn parse_response_headers(head: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            out.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    out
 }
 
 fn azure_request(
@@ -292,7 +304,7 @@ fn azure_request(
         let short: String = msg.chars().take(300).collect();
         return Err(format!("Azure error {}: {}", status, short.trim()));
     }
-    Ok(Response { status, body: body_bytes })
+    Ok(Response { status, headers: parse_response_headers(&head), body: body_bytes })
 }
 
 fn percent_encode(s: &str) -> String {
@@ -434,6 +446,245 @@ pub fn make_folder_marker(cfg: &AzureConfig, container: &str, prefix: &str) -> R
     upload_blob(cfg, container, prefix, &[])
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectMetadata {
+    pub headers: Vec<(String, String)>,
+    pub etag: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectRevision {
+    pub id: String,
+    pub modified_ms: i64,
+    pub size: i64,
+    pub is_latest: bool,
+}
+
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn parse_http_date_ms(s: &str) -> Option<i64> {
+    // "Mon, 01 Jan 2024 00:00:00 GMT" (RFC 1123) — enough for header dates.
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month = months.iter().position(|m| *m == parts[2]).map(|i| i as u32 + 1)?;
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<i64> = parts[4].split(':').filter_map(|p| p.parse().ok()).collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let days = days_from_civil_azure(year, month, day as u32);
+    Some(((days * 86400 + hms[0] * 3600 + hms[1] * 60 + hms[2]) * 1000) as i64)
+}
+
+fn days_from_civil_azure(y_in: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+fn iso_ms(s: &str) -> Option<i64> {
+    // "2024-01-02T03:04:05.000Z" / "...Z"
+    let date = s.get(0..10)?;
+    let time = s.get(11..19)?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let ss: i64 = tp.next()?.parse().ok()?;
+    Some(((days_from_civil_azure(y, mo, d) * 86400 + hh * 3600 + mi * 60 + ss) * 1000) as i64)
+}
+
+/// HEAD metadata (optionally for one version).
+pub fn object_metadata(cfg: &AzureConfig, container: &str, key: &str, version: Option<&str>) -> Result<Option<ObjectMetadata>, String> {
+    let path = format!("/{}/{}", container, key);
+    let mut q = BTreeMap::new();
+    if let Some(v) = version.filter(|v| !v.is_empty()) {
+        q.insert("versionid".to_string(), vec![v.to_string()]);
+    }
+    match azure_request(cfg, "HEAD", &path, &q, &[], &[]) {
+        Ok(resp) => {
+            let etag = header_value(&resp.headers, "etag");
+            let ver = header_value(&resp.headers, "x-ms-version-id").or_else(|| version.map(|v| v.to_string()));
+            Ok(Some(ObjectMetadata { headers: resp.headers, etag, version: ver }))
+        }
+        Err(e) if e.contains("404") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// List blob versions (requires container version-level policy; empty otherwise).
+pub fn list_versions(cfg: &AzureConfig, container: &str, key: &str) -> Result<Vec<ObjectRevision>, String> {
+    let mut q = query(&[("restype", "container"), ("comp", "list"), ("prefix", key), ("include", "versions")]);
+    let mut out = Vec::new();
+    let mut marker: Option<String> = None;
+    for _ in 0..100 {
+        if let Some(m) = &marker {
+            q.insert("marker".into(), vec![m.clone()]);
+        }
+        let resp = azure_request(cfg, "GET", &format!("/{}", container), &q, &[], &[])?;
+        let xml = String::from_utf8_lossy(&resp.body).into_owned();
+        let mut rest = xml.as_str();
+        while let Some(at) = rest.find("<Blob>") {
+            let Some(end_rel) = rest[at..].find("</Blob>") else { break };
+            let block = &rest[at..at + end_rel];
+            let name = xml_tag_all(block, "Name").first().map(|s| s.trim().to_string()).unwrap_or_default();
+            if name == key {
+                if let Some(v) = xml_tag_all(block, "VersionId").first() {
+                    let v = v.trim().to_string();
+                    if !v.is_empty() {
+                        let size: i64 = xml_tag_all(block, "Content-Length").first().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                        let modified_ms = xml_tag_all(block, "Last-Modified").first().and_then(|s| parse_http_date_ms(s.trim())).unwrap_or(0);
+                        let is_latest = xml_tag_all(block, "IsCurrentVersion").first().map(|s| s.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
+                        out.push(ObjectRevision { id: v, modified_ms, size, is_latest });
+                    }
+                }
+            }
+            rest = &rest[at + end_rel + 7..];
+        }
+        let next = xml_tag_all(&xml, "NextMarker").into_iter().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        match next {
+            Some(n) if marker.as_deref() != Some(n.as_str()) => marker = Some(n),
+            _ => break,
+        }
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+fn sas_expiry_stamp(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// Read-only service SAS URL for one blob (upstream `downloadQuery`).
+pub fn presigned_download_url(cfg: &AzureConfig, container: &str, key: &str, expires_secs: i64, version: Option<&str>) -> Result<String, String> {
+    if !(1..=604_800).contains(&expires_secs) || container.is_empty() || key.is_empty() {
+        return Err("That download link can't be created.".to_string());
+    }
+    let expiry = sas_expiry_stamp(now_secs() + expires_secs);
+    let resource = format!("/blob/{}/{}/{}", cfg.account, container, key);
+    let typ = if version.is_some() { "bv" } else { "b" };
+    let fields = [
+        "r".to_string(), String::new(), expiry.clone(), resource.clone(), String::new(),
+        String::new(), "https".to_string(), AZURE_VERSION.to_string(), typ.to_string(),
+        version.unwrap_or("").to_string(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(),
+    ];
+    let sig = base64_encode(&hmac_sha256(&cfg.key, fields.join("\n").as_bytes()));
+    let mut url = format!(
+        "https://{}/{}/{}?sv={}&spr=https&se={}&sr={}&sp=r&sig={}",
+        cfg.endpoint,
+        percent_encode(container),
+        percent_encode(key),
+        AZURE_VERSION,
+        percent_encode(&expiry),
+        typ,
+        percent_encode(&sig)
+    );
+    if let Some(v) = version {
+        url.push_str(&format!("&versionid={}", percent_encode(v)));
+    }
+    Ok(url)
+}
+
+/// Restore a version by copying it over the current blob (ETag-guarded).
+pub fn restore_version(cfg: &AzureConfig, container: &str, key: &str, revision_id: &str, expected_etag: &str, expected_version: Option<&str>) -> Result<(), String> {
+    if revision_id.is_empty() || expected_etag.trim().is_empty() {
+        return Err("That version can't be restored.".to_string());
+    }
+    let current = object_metadata(cfg, container, key, None)?
+        .ok_or_else(|| "The object is no longer there.".to_string())?;
+    if current.etag.as_deref() != Some(expected_etag) || current.version.as_deref() != expected_version {
+        return Err("It changed in the bucket while it was being read. Reload the folder and try again.".to_string());
+    }
+    let prior = object_metadata(cfg, container, key, Some(revision_id))?
+        .ok_or_else(|| "That version is no longer available.".to_string())?;
+    if prior.version.as_deref() != Some(revision_id) {
+        return Err("That version is no longer available.".to_string());
+    }
+    let source = presigned_download_url(cfg, container, key, 3600, Some(revision_id))?;
+    let src_etag = prior.etag.clone().ok_or_else(|| "That version is no longer available.".to_string())?;
+    let headers = [
+        ("x-ms-copy-source".to_string(), source),
+        ("x-ms-source-if-match".to_string(), src_etag),
+        ("If-Match".to_string(), expected_etag.to_string()),
+        ("x-ms-blob-type".to_string(), "BlockBlob".to_string()),
+        ("x-ms-copy-source-blob-properties".to_string(), "true".to_string()),
+    ];
+    azure_request(cfg, "PUT", &format!("/{}/{}", container, key), &BTreeMap::new(), &headers, &[])?;
+    Ok(())
+}
+
+/// Stage one block (`comp=block`) for a resumable upload.
+pub fn put_block(cfg: &AzureConfig, container: &str, key: &str, block_id: &str, data: &[u8]) -> Result<(), String> {
+    let mut q = BTreeMap::new();
+    q.insert("comp".to_string(), vec!["block".to_string()]);
+    q.insert("blockid".to_string(), vec![block_id.to_string()]);
+    azure_request(cfg, "PUT", &format!("/{}/{}", container, key), &q, &[], data)?;
+    Ok(())
+}
+
+/// List uncommitted block sizes for a key (resume probe).
+pub fn list_uncommitted_blocks(cfg: &AzureConfig, container: &str, key: &str) -> Result<Vec<(String, i64)>, String> {
+    let mut q = BTreeMap::new();
+    q.insert("comp".to_string(), vec!["blocklist".to_string()]);
+    q.insert("blocklisttype".to_string(), vec!["uncommitted".to_string()]);
+    match azure_request(cfg, "GET", &format!("/{}/{}", container, key), &q, &[], &[]) {
+        Ok(resp) => {
+            let xml = String::from_utf8_lossy(&resp.body).into_owned();
+            let mut out = Vec::new();
+            let mut rest = xml.as_str();
+            while let Some(at) = rest.find("<Block>") {
+                let Some(end_rel) = rest[at..].find("</Block>") else { break };
+                let block = &rest[at..at + end_rel];
+                if let (Some(name), Some(size)) = (
+                    xml_tag_all(block, "Name").first().map(|s| s.trim().to_string()),
+                    xml_tag_all(block, "Size").first().and_then(|s| s.trim().parse::<i64>().ok()),
+                ) {
+                    out.push((name, size));
+                }
+                rest = &rest[at + end_rel + 8..];
+            }
+            Ok(out)
+        }
+        Err(e) if e.contains("404") => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Commit a Put Block List (publish) with the publication marker.
+pub fn commit_block_list(cfg: &AzureConfig, container: &str, key: &str, block_ids: &[String], expected_etag: Option<&str>, publication_id: &str) -> Result<(), String> {
+    let mut body = String::from("<BlockList>");
+    for id in block_ids {
+        body.push_str(&format!("<Uncommitted>{}</Uncommitted>", id.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")));
+    }
+    body.push_str("</BlockList>");
+    let mut headers: Vec<(String, String)> = vec![("x-ms-meta-stratauploadid".into(), publication_id.to_string())];
+    match expected_etag {
+        Some(etag) => headers.push(("If-Match".into(), etag.to_string())),
+        None => headers.push(("If-None-Match".into(), "*".into())),
+    }
+    let mut q = BTreeMap::new();
+    q.insert("comp".to_string(), vec!["blocklist".to_string()]);
+    azure_request(cfg, "PUT", &format!("/{}/{}", container, key), &q, &headers, body.as_bytes())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +727,20 @@ mod tests {
     fn http_date_format() {
         assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
         assert!(http_date(1_700_000_000).ends_with("GMT"));
+    }
+
+    #[test]
+    fn sas_url_and_http_date_parse() {
+        let cfg = AzureConfig { account: "mystorage".into(), key: vec![7u8; 64], endpoint: "mystorage.blob.core.windows.net".into() };
+        let url = presigned_download_url(&cfg, "photos", "a b.jpg", 3600, None).unwrap();
+        assert!(url.starts_with("https://mystorage.blob.core.windows.net/photos/a%20b.jpg?"), "{}", url);
+        assert!(url.contains("&sp=r&sig="));
+        assert!(url.contains("sr=b"));
+        let vurl = presigned_download_url(&cfg, "photos", "a.jpg", 3600, Some("2024-01-01T00:00:00.000Z")).unwrap();
+        assert!(vurl.contains("sr=bv&"));
+        assert!(vurl.contains("&versionid="));
+        assert_eq!(parse_http_date_ms("Mon, 01 Jan 2024 00:00:00 GMT"), Some(1_704_067_200_000));
+        assert_eq!(iso_ms("2024-01-02T03:04:05.000Z"), Some(1_704_164_645_000));
     }
 
     #[test]
