@@ -92,6 +92,15 @@ pub fn is_azure(profile: &ServerProfile) -> bool {
     profile.kind == "azure"
 }
 
+pub fn is_gcs(profile: &ServerProfile) -> bool {
+    profile.kind == "googleStorage"
+}
+
+/// GCS credentials from a profile: `password` arg = service-account JSON (vault).
+pub fn gcs_credentials(secret: &str) -> Result<crate::gcs::GcsCredentials, String> {
+    crate::gcs::parse_credentials(secret)
+}
+
 /// Azure config from a profile: `password` arg = connection string
 /// (vault), path = "container/prefix". Host is ignored (the endpoint
 /// comes from the connection string, upstream rule).
@@ -240,14 +249,15 @@ pub fn validate_profile(p: &ServerProfile) -> Result<(), String> {
     if p.host.contains([' ', '\0', '/', '?', '#']) {
         return Err("That host name isn’t valid.".to_string());
     }
-    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb" | "s3" | "azure") {
+    if !matches!(p.kind.as_str(), "ftp" | "sftp" | "smb" | "s3" | "azure" | "googleStorage") {
         return Err("Unknown server kind.".to_string());
     }
     let protection_ok = (p.kind == "ftp" && matches!(p.protection.as_str(), "explicit" | "implicit" | "plain"))
         || (p.kind == "sftp" && p.protection == "sftp")
         || (p.kind == "smb" && p.protection == "smb")
         || (p.kind == "s3" && p.protection == "s3")
-        || (p.kind == "azure" && p.protection == "azure");
+        || (p.kind == "azure" && p.protection == "azure")
+        || (p.kind == "googleStorage" && p.protection == "googleStorage");
     if !protection_ok {
         return Err("Unknown protection mode.".to_string());
     }
@@ -662,6 +672,16 @@ pub fn test_connection(
     jump_key_passphrases: &[Option<String>],
 ) -> Result<String, String> {
     validate_profile(profile)?;
+    if is_gcs(profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, _prefix) = s3_bucket_prefix(profile.path.as_deref().unwrap_or(""));
+        if bucket.is_empty() {
+            let buckets = crate::gcs::list_buckets(&creds)?;
+            return Ok(format!("Connected to Google Cloud project {} ({} bucket(s))", creds.project, buckets.len()));
+        }
+        let items = crate::gcs::list_objects(&creds, &bucket, "")?;
+        return Ok(format!("Connected to bucket {} ({} object(s) at top level)", bucket, items.len()));
+    }
     if is_azure(profile) {
         let cfg = azure_config(password)?;
         let (container, _prefix) = azure_container_prefix(profile.path.as_deref().unwrap_or(""));
@@ -794,9 +814,49 @@ fn list_azure(profile: &ServerProfile, dir: &str, password: &str, server_id: &st
         .collect())
 }
 
+fn list_gcs(profile: &ServerProfile, dir: &str, password: &str, server_id: &str) -> Result<Vec<RemoteEntry>, String> {
+    let creds = gcs_credentials(password)?;
+    let (bucket, prefix) = s3_bucket_prefix(dir);
+    if bucket.is_empty() {
+        let buckets = crate::gcs::list_buckets(&creds)?;
+        return Ok(buckets
+            .into_iter()
+            .map(|b| RemoteEntry {
+                name: b.clone(),
+                path: format!("gs://{}/{}", server_id, b),
+                is_dir: true,
+                is_symlink: false,
+                size: None,
+                modified_ms: None,
+                extension: None,
+            })
+            .collect());
+    }
+    let entries = crate::gcs::list_objects(&creds, &bucket, &prefix)?;
+    Ok(entries
+        .into_iter()
+        .map(|(name, size, is_prefix)| {
+            let leaf = name.trim_end_matches('/').rsplit('/').next().unwrap_or(&name).to_string();
+            let extension = if is_prefix { None } else { leaf.rsplit('.').next().filter(|_| leaf.contains('.')).map(|s| s.to_lowercase()) };
+            RemoteEntry {
+                path: format!("gs://{}/{}", server_id, name.trim_start_matches('/')),
+                name: leaf,
+                is_dir: is_prefix,
+                is_symlink: false,
+                size: (!is_prefix && size >= 0).then_some(size as u64),
+                modified_ms: None,
+                extension,
+            }
+        })
+        .collect())
+}
+
 pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<RemoteEntry>, String> {
     check_remote_path(dir)?;
     let profile = find_server(server_id)?;
+    if is_gcs(&profile) {
+        return list_gcs(&profile, dir, password, server_id);
+    }
     if is_azure(&profile) {
         return list_azure(&profile, dir, password, server_id);
     }
@@ -859,6 +919,15 @@ pub fn list_remote(server_id: &str, dir: &str, password: &str) -> Result<Vec<Rem
 pub fn mkdir_remote(server_id: &str, path: &str, password: &str) -> Result<(), String> {
     check_remote_path(path)?;
     let profile = find_server(server_id)?;
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, prefix) = s3_bucket_prefix(path);
+        if bucket.is_empty() {
+            return Err("Google Cloud Storage: choose a bucket first.".to_string());
+        }
+        let key = format!("{}/", prefix.trim_end_matches('/'));
+        return crate::gcs::make_folder_marker(&creds, &bucket, &key);
+    }
     if is_azure(&profile) {
         let cfg = azure_config(password)?;
         let (container, prefix) = azure_container_prefix(path);
@@ -894,6 +963,14 @@ pub fn delete_remote(server_id: &str, path: &str, is_dir: bool, password: &str) 
         return Err("The server’s root folder can’t be deleted.".to_string());
     }
     let profile = find_server(server_id)?;
+    if is_gcs(&profile) {
+        let creds = gcs_credentials(password)?;
+        let (bucket, key) = s3_bucket_prefix(path);
+        if bucket.is_empty() {
+            return Err("Google Cloud Storage: choose a bucket first.".to_string());
+        }
+        return crate::gcs::delete_object(&creds, &bucket, &key);
+    }
     if is_azure(&profile) {
         let cfg = azure_config(password)?;
         let (container, key) = azure_container_prefix(path);
@@ -1027,6 +1104,25 @@ pub fn download_into(server_id: &str, remote_paths: &[String], dest_dir: &Path, 
     }
     {
         let profile = find_server(server_id)?;
+        if is_gcs(&profile) {
+            let creds = gcs_credentials(password)?;
+            let mut landed = Vec::new();
+            for remote in remote_paths {
+                check_remote_path(remote)?;
+                let name = remote.rsplit('/').next().filter(|s| !s.is_empty()).ok_or_else(|| "That path isn’t valid.".to_string())?;
+                let dest = dest_dir.join(sanitize_local_name(name));
+                if dest.exists() {
+                    return Err(format!("“{}” already exists there. Nothing was overwritten.", name));
+                }
+                let (bucket, key) = s3_bucket_prefix(remote);
+                if bucket.is_empty() {
+                    return Err("Google Cloud Storage: choose a bucket first.".to_string());
+                }
+                crate::gcs::download_object(&creds, &bucket, &key, &dest)?;
+                landed.push(dest.to_string_lossy().into_owned());
+            }
+            return Ok(landed);
+        }
         if is_azure(&profile) {
             let cfg = azure_config(password)?;
             let mut landed = Vec::new();

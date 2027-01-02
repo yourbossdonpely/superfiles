@@ -37,6 +37,7 @@ pub mod share;
 pub mod summarizer;
 pub mod open_terminal;
 pub mod azure;
+pub mod gcs;
 pub mod system_preview;
 pub mod s3;
 pub mod share_mount;

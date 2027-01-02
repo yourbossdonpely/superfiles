@@ -6785,7 +6785,7 @@ function previewTrack(entry, wrap, note) {
    so tabs, history, panes and selection flow through the existing string plumbing.
    Profiles (no secrets) persist in Rust; passwords stay in the OS vault. */
 function isRemotePath(p) {
-  return typeof p === "string" && (p.startsWith("ftp://") || p.startsWith("sftp://") || p.startsWith("s3://") || p.startsWith("azure://"));
+  return typeof p === "string" && (p.startsWith("ftp://") || p.startsWith("sftp://") || p.startsWith("s3://") || p.startsWith("azure://") || p.startsWith("gs://"));
 }
 function parseRemoteUrl(url) {
   if (typeof url !== "string") return null;
@@ -6794,6 +6794,7 @@ function parseRemoteUrl(url) {
   else if (url.startsWith("sftp://")) { scheme = "sftp"; rest = url.slice(7); }
   else if (url.startsWith("s3://")) { scheme = "s3"; rest = url.slice(5); }
   else if (url.startsWith("azure://")) { scheme = "azure"; rest = url.slice(8); }
+  else if (url.startsWith("gs://")) { scheme = "gs"; rest = url.slice(5); }
   else return null;
   if (!rest) return null;
   const i = rest.indexOf("/");
@@ -6801,7 +6802,7 @@ function parseRemoteUrl(url) {
   if (!rest.slice(0, i)) return null;
   return { scheme, id: rest.slice(0, i), path: rest.slice(i) || "/" };
 }
-function serverKind(id) { const s = serverById(id); return s && ["sftp", "smb", "s3", "azure"].includes(s.kind) ? s.kind : "ftp"; }
+function serverKind(id) { const s = serverById(id); return s && ["sftp", "smb", "s3", "azure", "googleStorage"].includes(s.kind) ? s.kind : "ftp"; }
 function jumpFieldText(ed) {
   const jumps = (ed && ed.jumps) || [];
   return jumps.map((j) => {
@@ -6873,7 +6874,7 @@ async function connectServerModal(existing) {
   };
   const nameI = mkInput(ed.name || "", "Office server");
   const protoSel = document.createElement("select"); protoSel.className = "modal-input";
-  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"], ["smb", "SMB (network share)"], ["s3", "S3-compatible (cloud storage)"], ["azure", "Azure Blob Storage"]]) {
+  for (const [v, t] of [["ftp", "FTP / FTPS"], ["sftp", "SFTP (SSH)"], ["smb", "SMB (network share)"], ["s3", "S3-compatible (cloud storage)"], ["azure", "Azure Blob Storage"], ["googleStorage", "Google Cloud Storage (GCS)"]]) {
     const o = document.createElement("option"); o.value = v; o.textContent = t;
     if ((ed.kind || "ftp") === v) o.selected = true;
     protoSel.appendChild(o);
@@ -6978,18 +6979,20 @@ async function connectServerModal(existing) {
     const isSmb = protoSel.value === "smb";
     const isS3 = protoSel.value === "s3";
     const isAzure = protoSel.value === "azure";
+    const isGcs = protoSel.value === "googleStorage";
     const isSftp = protoSel.value === "sftp";
     shareLabel.style.display = isSmb ? "" : "none";
     shareI.style.display = isSmb ? "" : "none";
-    shareLabel.style.display = (isS3 || isAzure) ? "" : shareLabel.style.display;
-    shareI.style.display = (isS3 || isAzure) ? "" : shareI.style.display;
-    shareLabel.textContent = isAzure ? "Container / prefix (Azure only; blank = account only)" : isS3 ? "Bucket / prefix (S3 only; blank = list buckets)" : "Share name (SMB only)";
+    shareLabel.style.display = (isS3 || isAzure || isGcs) ? "" : shareLabel.style.display;
+    shareI.style.display = (isS3 || isAzure || isGcs) ? "" : shareI.style.display;
+    shareLabel.textContent = isGcs ? "Bucket / prefix (GCS only; blank = list buckets)" : isAzure ? "Container / prefix (Azure only; blank = account only)" : isS3 ? "Bucket / prefix (S3 only; blank = list buckets)" : "Share name (SMB only)";
     if (isS3) shareI.placeholder = "my-bucket/photos (blank = list buckets)";
     if (isAzure) shareI.placeholder = "mycontainer/photos (blank = account only)";
-    pathI.style.display = (isSmb || isS3 || isAzure) ? "none" : "";
-    protLabel.style.display = (isSftp || isS3 || isAzure) ? "none" : "";
-    protSel.style.display = (isSftp || isS3 || isAzure) ? "none" : "";
-    plainWarn.style.display = (!isSftp && !isS3 && !isAzure && protSel.value === "plain") ? "" : "none";
+    if (isGcs) shareI.placeholder = "my-bucket/photos (blank = list buckets)";
+    pathI.style.display = (isSmb || isS3 || isAzure || isGcs) ? "none" : "";
+    protLabel.style.display = (isSftp || isS3 || isAzure || isGcs) ? "none" : "";
+    protSel.style.display = (isSftp || isS3 || isAzure || isGcs) ? "none" : "";
+    plainWarn.style.display = (!isSftp && !isS3 && !isAzure && !isGcs && protSel.value === "plain") ? "" : "none";
     keyLabel.style.display = isSftp ? "" : "none";
     keyI.style.display = isSftp ? "" : "none";
     keyPassLabel.style.display = isSftp ? "" : "none";
@@ -7001,9 +7004,9 @@ async function connectServerModal(existing) {
     fillB.style.display = isSftp ? "" : "none";
     if (isSftp) addrI.setAttribute("list", "ssh-alias-list");
     else addrI.removeAttribute("list");
-    userLabel.textContent = isAzure ? "Account name (from connection string)" : isS3 ? "Access key ID" : isSmb ? "Username (blank = Windows login, or guest)" : isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
-    addrI.placeholder = isAzure ? "Storage account (e.g. mystorage) — key goes in Password" : isS3 ? "s3.amazonaws.com or minio.local:9000 (HTTP/custom endpoints)" : isSmb ? "nas.local or smb://user@host/Share" : isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
-    passI.placeholder = isAzure ? "Connection string (vault)" : isS3 ? "Secret access key" : (ed.id ? "(unchanged — type to replace)" : "Password");
+    userLabel.textContent = isGcs ? "Project (from JSON key)" : isAzure ? "Account name (from connection string)" : isS3 ? "Access key ID" : isSmb ? "Username (blank = Windows login, or guest)" : isSftp ? "Username (blank = your login name)" : "Username (blank = anonymous)";
+    addrI.placeholder = isGcs ? "Google Cloud Storage (any name; auth via JSON key)" : isAzure ? "Storage account (e.g. mystorage) — key goes in Password" : isS3 ? "s3.amazonaws.com or minio.local:9000 (HTTP/custom endpoints)" : isSmb ? "nas.local or smb://user@host/Share" : isSftp ? "example.com or sftp://user@host:22/path" : "ftp.example.com or ftp://user@host:21/path";
+    passI.placeholder = isGcs ? "Service Account JSON (vault)" : isAzure ? "Connection string (vault)" : isS3 ? "Secret access key" : (ed.id ? "(unchanged — type to replace)" : "Password");
   };
   protoSel.addEventListener("change", syncProto);
   protSel.addEventListener("change", syncProto);
@@ -7020,7 +7023,7 @@ async function connectServerModal(existing) {
   function readProfile() {
     const addrText = addrI.value.trim();
     if (!addrText) { toast("Enter a host name or URL first.", true); return null; }
-    const kind = protoSel.value === "sftp" ? "sftp" : protoSel.value === "smb" ? "smb" : protoSel.value === "s3" ? "s3" : protoSel.value === "azure" ? "azure" : "ftp";
+    const kind = protoSel.value === "sftp" ? "sftp" : protoSel.value === "smb" ? "smb" : protoSel.value === "s3" ? "s3" : protoSel.value === "azure" ? "azure" : protoSel.value === "googleStorage" ? "googleStorage" : "ftp";
     return {
       id: ed.id || "",
       name: nameI.value.trim(),
@@ -7028,8 +7031,8 @@ async function connectServerModal(existing) {
       user: userI.value.trim() || null,
       port: null,
       kind,
-      protection: kind === "sftp" ? "sftp" : kind === "smb" ? "smb" : kind === "s3" ? "s3" : kind === "azure" ? "azure" : protSel.value,
-      path: (kind === "smb" || kind === "s3" || kind === "azure") ? (shareI.value.trim().replace(/^\/+/, "") || null) : (pathI.value.trim() || null),
+      protection: kind === "sftp" ? "sftp" : kind === "smb" ? "smb" : kind === "s3" ? "s3" : kind === "azure" ? "azure" : kind === "googleStorage" ? "googleStorage" : protSel.value,
+      path: (kind === "smb" || kind === "s3" || kind === "azure" || kind === "googleStorage") ? (shareI.value.trim().replace(/^\/+/, "") || null) : (pathI.value.trim() || null),
       key_path: kind === "sftp" ? (keyI.value.trim() || null) : null,
       agent: kind === "sftp" ? agentI.checked : true,
       jump_raw: kind === "sftp" ? jumpI.value.trim() : "",

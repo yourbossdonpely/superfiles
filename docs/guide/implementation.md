@@ -75,6 +75,8 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 
 | IMP-110 | Azure Blob Storage (connection string with account key) | Done | `Remote/AzureBlobClient.swift`, `Remote/AzureBlobSigning.swift`, `Connections/AzureBlobCredentials.swift` | `src-tauri/src/azure.rs` (connection-string parser with 64-byte key validation, SharedKey HMAC-SHA256 signer x-ms-version 2023-11-03, rustls HTTPS transport, container/prefix browse with BlobPrefix folders, upload If-None-Match no-overwrite, download no-overwrite, delete, folder markers), `src-tauri/Cargo.toml` (rustls 0.23 + webpki-roots), `src-tauri/src/remote.rs` (`kind=azure` wiring: test/list/mkdir/delete/download, vault-held connection string), `ui/app.js` (`azure://` scheme + connect-sheet Azure fields) | GitHub #51. First TLS client in the app (rustls+webpki-roots) since Azure requires HTTPS; S3 keeps its plain-HTTP honesty rule. 5 Rust tests (connection-string validation, base64 round-trip, signature shape, HTTP date, list-XML parsing); 213/213 cargo tests. Live-account verification pending (no Azure account available); block-upload chunking for large files pending (single PUT) |
 
+| IMP-111 | Google Cloud Storage (service-account JSON key, browse project buckets) | Done | `Remote/GoogleStorageClient.swift`, `Remote/GoogleStorageService.swift`, `Remote/GoogleStorageAuth.swift`, `Connections/GoogleStorageCredentials.swift` | `src-tauri/src/gcs.rs` (service-account JSON validation, RS256 JWT assertion via `rsa` crate, cached OAuth token exchange at Google's fixed endpoint, JSON-API bucket/object browse, media upload with ifGenerationMatch=0 no-overwrite, download, delete), `src-tauri/Cargo.toml` (rsa 0.9), `src-tauri/src/remote.rs` (`kind=googleStorage` wiring, vault JSON key), `ui/app.js` (`gs://` scheme + connect-sheet GCS fields) | GitHub #52. Upstream security rule kept: JSON-supplied token endpoints are never contacted (token endpoint is hardcoded to Google's). 3 Rust tests (credential rules, bucket rules, JWT assertion shape with a fixture key); 216/216 cargo tests. Live-project verification pending (no GCS account available); resumable uploads land with #53 |
+
 ## 3. Search, index, operations, previews (Phase 2 core → Phase 3)
 
 | ID | Feature | Status | Upstream source | Our code | Evidence / notes |
@@ -110,7 +112,7 @@ Statuses: **Done** = implemented + verified by running it. **Partial** = reduced
 1. **No commit without a ledger update** when behavior/code changes: update the feature row (status, code path, evidence) in the same commit. `tools/verify-foundation.py` checks this file exists and contains the gate.
 2. **Every unimplemented item gets a GitHub issue** once the remote exists (IMP-092): issue title = `IMP-### — <feature>`, body links this row + upstream source. Until then the row itself is the issue record; do not delete rows when issues are created — append the issue number/link.
 3. **Work the backlog in ID order within each phase** (100x pipeline: core → build → depth → polish → must-not-break → review → ship). Heavy jobs spawn sub-agents per `docs/RUNBOOK.md` §1; each sub-agent task references its IMP IDs.
-4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 58, Partial 5, Not started 0 as of 2026-12-24 (recounted)
+4. **Parity counts** (from `docs/PARITY_CHECKLIST.md`, 158 rows): Done 59, Partial 5, Not started 0 as of 2026-12-24 (recounted)
 
 Progress log:
 - 2026-12-23 Phase 2 core: five views, search index, dual pane/tabs, palette (commits `687b407`, `10e71c9`, `3a631de`)
